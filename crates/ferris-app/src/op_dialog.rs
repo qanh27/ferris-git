@@ -483,24 +483,6 @@ impl OpDialog {
     }
 }
 
-fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
 /// A radio: the checkbox's 16px box, round, with a dot when chosen.
 fn radio_mark(t: &Theme, chosen: bool) -> Div {
     div()
@@ -720,16 +702,21 @@ impl Render for OpDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                button(&t, "op-cancel", &self.cancel, "Cancel")
-                                    .bg(t.raised)
-                                    .border_color(t.rule)
-                                    .text_color(t.text)
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(OpDialogEvent::Cancelled)
-                                    })),
+                                crate::controls::button(
+                                    &t,
+                                    "op-cancel",
+                                    "Cancel",
+                                    Some(&self.cancel),
+                                )
+                                .bg(t.raised)
+                                .border_color(t.rule)
+                                .text_color(t.text)
+                                .on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled),
+                                )),
                             )
                             .child(
-                                button(&t, "op-ok", &self.ok, action)
+                                crate::controls::button(&t, "op-ok", action, Some(&self.ok))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .map(|b| match (enabled, force) {
                                         // As the commit form's disabled Commit.

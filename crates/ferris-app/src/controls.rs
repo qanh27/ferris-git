@@ -1,4 +1,5 @@
-//! Small controls shared by the screens: the segmented control and checkboxes.
+//! Small controls shared by the screens: buttons, the segmented control and
+//! checkboxes.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,34 @@ pub fn focus_ring(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
         .border_2()
         .border_color(transparent_black())
         .focus_visible(move |s| s.border_color(ring))
+}
+
+/// A text button: role and label for VoiceOver, and the focus ring. With
+/// `focus` it tracks that handle (dialogs check which button has focus);
+/// without, it is a plain Tab stop. Callers set its colours.
+pub fn button(
+    t: &Theme,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    focus: Option<&FocusHandle>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let ring = t.cobalt;
+    let d = div().id(id).role(Role::Button).aria_label(label.clone());
+    match focus {
+        Some(f) => d.track_focus(f),
+        None => d.tab_index(0),
+    }
+    .h(px(28.))
+    .px(px(14.))
+    .flex()
+    .items_center()
+    .rounded(metrics::RADIUS)
+    .border_2()
+    .border_color(transparent_black())
+    .focus_visible(move |s| s.border_color(ring))
+    .cursor_pointer()
+    .child(label)
 }
 
 /// Keep Tab and Shift-Tab inside a dialog. GPUI's Tab order runs through

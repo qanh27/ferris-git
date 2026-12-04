@@ -435,7 +435,6 @@ impl FileStatusView {
 
     /// Ways to settle the selected conflicted file.
     fn resolve_panel(&self, t: &Theme, item: &Item, cx: &mut Context<Self>) -> Div {
-        use crate::op_banner::button;
         use crate::resolve::{Choice, button_label, git_side, help_line};
         let path = item.path.clone();
         let run = |op: GitOp| {
@@ -444,7 +443,7 @@ impl FileStatusView {
             })
         };
         let secondary = |id, label: String| {
-            button(t, id, label)
+            crate::controls::button(t, id, label, None)
                 .bg(t.panel)
                 .border_color(t.rule)
                 .text_color(t.text)
@@ -513,7 +512,7 @@ impl FileStatusView {
                         )),
                     )
                     .child(
-                        button(t, "resolve-mark", "Mark Resolved")
+                        crate::controls::button(t, "resolve-mark", "Mark Resolved", None)
                             .bg(t.cobalt)
                             .text_color(t.on_cobalt)
                             .on_click(run(GitOp::Stage {
