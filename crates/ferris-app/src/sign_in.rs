@@ -281,25 +281,19 @@ impl Render for SignIn {
                     })
                     .when(save_offered, |d| {
                         d.child(
-                            div()
-                                .id("signin-save")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(2.))
-                                .rounded(metrics::RADIUS)
-                                .tab_index(0)
-                                .border_2()
-                                .border_color(transparent_black())
-                                .focus_visible(|s| s.border_color(t.cobalt))
-                                .cursor_pointer()
-                                .text_color(t.text)
-                                .child(check_mark(&t, self.save))
-                                .child("Save to Keychain")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            crate::controls::option_row(
+                                &t,
+                                "signin-save",
+                                (Role::CheckBox, self.save),
+                                check_mark(&t, self.save),
+                                "Save to Keychain".to_owned(),
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
                                     this.save = !this.save;
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     })
                     .child(

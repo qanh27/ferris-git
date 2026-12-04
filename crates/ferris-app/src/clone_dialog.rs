@@ -421,25 +421,19 @@ impl Render for CloneDialog {
                             .child(branch_field),
                     )
                     .child(
-                        div()
-                            .id("clone-shallow")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(2.))
-                            .rounded(metrics::RADIUS)
-                            .tab_index(0)
-                            .border_2()
-                            .border_color(transparent_black())
-                            .focus_visible(|s| s.border_color(t.cobalt))
-                            .cursor_pointer()
-                            .text_color(t.text)
-                            .child(check_mark(&t, self.shallow))
-                            .child("Only the latest commit (shallow)")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        crate::controls::option_row(
+                            &t,
+                            "clone-shallow",
+                            (Role::CheckBox, self.shallow),
+                            check_mark(&t, self.shallow),
+                            "Only the latest commit (shallow)".to_owned(),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
                                 this.shallow = !this.shallow;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .when_some(problem, |d, p| {
                         d.child(div().text_size(px(12.)).text_color(t.del_fg).child(p))

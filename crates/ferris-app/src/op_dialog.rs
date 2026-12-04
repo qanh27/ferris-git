@@ -8,9 +8,9 @@ use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
 use crate::commit_form::CommitForm;
-use crate::controls::check_mark;
+use crate::controls::{check_mark, option_row, radio_mark};
 use crate::fonts;
-use crate::theme::{self, Theme, metrics};
+use crate::theme::{self, metrics};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
@@ -481,52 +481,6 @@ impl OpDialog {
     fn forcing(&self) -> bool {
         self.opts.iter().any(|(k, _, v)| *k == Opt::Force && *v)
     }
-}
-
-/// A radio: the checkbox's 16px box, round, with a dot when chosen.
-fn radio_mark(t: &Theme, chosen: bool) -> Div {
-    div()
-        .size(px(16.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .when(chosen, |d| {
-            d.bg(t.cobalt)
-                .border_color(t.cobalt)
-                .child(div().size(px(6.)).rounded_full().bg(t.on_cobalt))
-        })
-        .when(!chosen, |d| d.bg(t.raised).border_color(t.rule))
-}
-
-/// A radio or checkbox row; `role` and `on` say which, and whether it is set.
-fn option_row(
-    t: &Theme,
-    id: impl Into<ElementId>,
-    (role, on): (Role, bool),
-    mark: Div,
-    label: String,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(role)
-        .aria_label(label.clone())
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(2.))
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .tab_index(0)
-        .cursor_pointer()
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .text_color(t.text)
-        .child(mark)
-        .child(label)
 }
 
 impl Render for OpDialog {
