@@ -2385,6 +2385,7 @@ impl RepoView {
             staged: 0,
             head_message: self.head_message.clone(),
             push_unavailable: toolbar::push_after_commit(&self.facts()).err(),
+            pushed_to: toolbar::head_is_pushed(&self.facts()),
         }
     }
 

@@ -161,11 +161,39 @@ pub fn push_after_commit_op(facts: &RepoFacts) -> Option<ferris_service::GitOp> 
     })
 }
 
+/// The upstream's name when the branch is not ahead of it, so its last
+/// commit is already pushed. `None` with no upstream.
+pub fn head_is_pushed(facts: &RepoFacts) -> Option<String> {
+    facts
+        .upstream
+        .as_ref()
+        .filter(|(_, ahead, _)| *ahead == 0)
+        .map(|(name, _, _)| name.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use ferris_core::{Head, Oid};
 
-    use super::{Command, NO_REPO, RepoFacts, state};
+    use super::{Command, NO_REPO, RepoFacts, head_is_pushed, state};
+
+    #[test]
+    fn pushed_when_not_ahead_of_the_upstream() {
+        assert_eq!(
+            head_is_pushed(&on_main(Some((0, 0)))).as_deref(),
+            Some("origin/main")
+        );
+        assert_eq!(
+            head_is_pushed(&on_main(Some((0, 3)))).as_deref(),
+            Some("origin/main")
+        );
+        assert_eq!(
+            head_is_pushed(&on_main(Some((1, 0)))),
+            None,
+            "ahead: not pushed yet"
+        );
+        assert_eq!(head_is_pushed(&on_main(None)), None, "no upstream");
+    }
 
     fn on_main(upstream: Option<(u32, u32)>) -> RepoFacts {
         RepoFacts {
