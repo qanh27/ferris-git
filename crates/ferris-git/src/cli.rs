@@ -362,11 +362,13 @@ pub(crate) fn command_line(args: &[OsString]) -> String {
     std::iter::once("git".to_owned())
         .chain(STANDARD_FLAGS.iter().map(|s| (*s).to_owned()))
         .chain(args.iter().map(|a| {
-            let a = a.to_string_lossy();
+            // A URL can carry a token (`https://x:ghp_…@github.com`), and this
+            // line goes in the command log and error details.
+            let a = ferris_core::redact(&a.to_string_lossy()).into_owned();
             if a.is_empty() || a.contains(char::is_whitespace) {
                 format!("'{a}'")
             } else {
-                a.into_owned()
+                a
             }
         }))
         .collect::<Vec<_>>()
@@ -424,6 +426,17 @@ mod tests {
 
     use super::{CancelToken, GitCommand, Request, split_lines};
     use crate::GitEnv;
+
+    #[test]
+    fn command_lines_hide_url_credentials() {
+        let args: Vec<std::ffi::OsString> = ["clone", "--", "https://x:ghp_s3cret@github.com/a/b"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let line = super::command_line(&args);
+        assert!(!line.contains("ghp_s3cret"), "{line}");
+        assert!(line.ends_with("https://***@github.com/a/b"), "{line}");
+    }
 
     fn git(fixture: &ferris_testutil::Fixture) -> GitCommand {
         GitCommand::new(GitEnv::detect().unwrap(), fixture.path())

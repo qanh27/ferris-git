@@ -410,9 +410,14 @@ impl RepoService {
     /// Back up, then discard. Sends `Discarded` with the backups.
     pub fn discard(&self, what: Discard) {
         run_write(&self.inner, "discard", move |inner| {
-            let backups = inner.repo.discard(&what, &OpContext::default())?;
-            inner.send(Event::Discarded(backups));
-            Ok(())
+            let ctx = OpContext::default();
+            // Recorded before anything is discarded: if a later step fails,
+            // what the earlier ones discarded is still in the list.
+            let backups = inner.repo.back_up_for(&what, &ctx)?;
+            if !backups.is_empty() {
+                inner.send(Event::Discarded(backups));
+            }
+            inner.repo.discard_backed_up(&what, &ctx)
         });
     }
 

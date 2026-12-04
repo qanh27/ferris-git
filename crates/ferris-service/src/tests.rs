@@ -348,6 +348,43 @@ fn every_op_adds_one_command_log_entry() {
 }
 
 #[test]
+fn a_discard_that_fails_partway_still_sends_its_backups() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fx, svc, rx) = service("linear");
+    std::fs::write(fx.path().join("file1.txt"), "mine\n").unwrap();
+    // `git clean` can't delete a file in a read-only folder, so the second
+    // step fails after the first reverted file1.txt.
+    let locked = fx.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    std::fs::write(locked.join("new.txt"), "new\n").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+    svc.discard(Discard::Files {
+        tracked: vec!["file1.txt".into()],
+        untracked: vec!["locked/new.txt".into()],
+    });
+    let events = drain(&rx, Duration::from_millis(1_000));
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        events.iter().any(|e| matches!(e, Event::JobFailed { .. })),
+        "{events:?}"
+    );
+    let saved: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Discarded(b) => Some(b.clone()),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    assert!(
+        saved
+            .iter()
+            .any(|b| b.path == std::path::Path::new("file1.txt")),
+        "the reverted file is recoverable: {saved:?}"
+    );
+}
+
+#[test]
 fn discard_sends_backups_and_restore_puts_them_back() {
     let (fx, svc, rx) = service("linear");
     std::fs::write(fx.path().join("file1.txt"), "mine\n").unwrap();
@@ -356,11 +393,14 @@ fn discard_sends_backups_and_restore_puts_them_back() {
         tracked: vec!["file1.txt".into()],
         untracked: vec!["new.txt".into()],
     });
+    // The backups come first, before anything is discarded...
     let backups = match next_event(&rx) {
         Event::Discarded(b) => b,
         other => panic!("unexpected {other:?}"),
     };
     assert_eq!(backups.len(), 2);
+    // ...and the status reload after the write says the discard is done.
+    while !matches!(rx.recv_timeout(WAIT).unwrap(), Event::StatusChanged(_)) {}
     assert_eq!(
         std::fs::read_to_string(fx.path().join("file1.txt")).unwrap(),
         "content 1\n"
