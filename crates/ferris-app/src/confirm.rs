@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use ferris_service::{Discard, GitOp};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
@@ -29,6 +30,8 @@ pub struct ConfirmDialog {
     danger: bool,
     cancel: FocusHandle,
     ok: FocusHandle,
+    /// Tracked on the dialog, to keep Tab inside it.
+    root: FocusHandle,
 }
 
 impl ConfirmDialog {
@@ -46,6 +49,7 @@ impl ConfirmDialog {
             danger: true,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
         }
     }
 
@@ -70,6 +74,7 @@ impl ConfirmDialog {
             danger: false,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
         }
     }
 
@@ -88,6 +93,7 @@ impl ConfirmDialog {
             danger: true,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
         }
     }
 
@@ -106,6 +112,7 @@ impl ConfirmDialog {
             danger: true,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
         }
     }
 
@@ -166,6 +173,7 @@ impl Render for ConfirmDialog {
         }
         div()
             .id("confirm-scrim")
+            .map(|d| crate::controls::trap_tab(d, &self.root))
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()

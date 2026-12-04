@@ -84,6 +84,8 @@ pub struct CloneDialog {
     running: Option<Running>,
     cancel: FocusHandle,
     ok: FocusHandle,
+    /// Tracked on the dialog, to keep Tab inside it.
+    root: FocusHandle,
     /// Answers git's sign-in prompts while cloning.
     asker: Asker,
     askpass: Option<Askpass>,
@@ -138,6 +140,7 @@ impl CloneDialog {
             running: None,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
             _subs: subs,
         }
     }
@@ -363,6 +366,7 @@ impl Render for CloneDialog {
         );
         div()
             .id("clone-scrim")
+            .map(|d| crate::controls::trap_tab(d, &self.root))
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()
