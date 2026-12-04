@@ -345,6 +345,29 @@ fn every_op_adds_one_command_log_entry() {
 }
 
 #[test]
+fn a_failed_working_tree_diff_is_named_apart_from_commit_diffs() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fx, svc, rx) = service("linear");
+    let file = fx.path().join("file1.txt");
+    std::fs::write(&file, "mine\n").unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000)).unwrap();
+    svc.load_diff(
+        DiffSpec::Unstaged { path: None },
+        ferris_core::DiffOptions::default(),
+    );
+    let events = drain(&rx, Duration::from_millis(1_000));
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let jobs: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::JobFailed { job, .. } => Some(*job),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(jobs, ["working diff"], "{events:?}");
+}
+
+#[test]
 fn discard_sends_backups_and_restore_puts_them_back() {
     let (fx, svc, rx) = service("linear");
     std::fs::write(fx.path().join("file1.txt"), "mine\n").unwrap();
