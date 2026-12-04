@@ -350,12 +350,14 @@ impl FileStatusView {
 
     pub fn set_status(&mut self, status: &[StatusEntry], cx: &mut Context<Self>) {
         let (staged, unstaged) = split(status);
+        // Taken before the items change: the rows index into them.
+        let keep = self.selected_path(cx);
         self.loaded = true;
         self.staged = Rc::new(staged);
         self.unstaged = Rc::new(unstaged);
         // Untracked contents may have changed with the status.
         self.untracked_diffs.clear();
-        self.rebuild(cx);
+        self.rebuild(keep, cx);
         self.push_target(cx);
     }
 
@@ -379,7 +381,7 @@ impl FileStatusView {
             }
             _ => return,
         }
-        self.rebuild(cx);
+        self.rebuild(self.selected_path(cx), cx);
     }
 
     /// Called when the screen is shown: select the first file if nothing is
@@ -639,7 +641,28 @@ impl FileStatusView {
         self.show_selected(cx);
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    /// The selected row's side and path, to find it again after a rebuild.
+    fn selected_path(&self, cx: &App) -> Option<(Side, PathBuf)> {
+        let (side, _, row) = self.selected_row(cx)?;
+        let path = match row {
+            Row::Folder { path, .. } => path,
+            Row::File { item, .. } => self.items(side).get(item)?.path.clone(),
+        };
+        Some((side, path))
+    }
+
+    /// Where `path` is now in `side`'s rows.
+    fn row_of(&self, side: Side, path: &Path) -> Option<usize> {
+        self.row_list(side).iter().position(|row| match row {
+            Row::Folder { path: p, .. } => p == path,
+            Row::File { item, .. } => self.items(side).get(*item).is_some_and(|i| i.path == path),
+        })
+    }
+
+    /// `keep`: the row to keep selected, found by path, so a file added
+    /// above it (or a folder closed) doesn't move the selection to another
+    /// file. Gone from its list (just staged, say), the position holds.
+    fn rebuild(&mut self, keep: Option<(Side, PathBuf)>, cx: &mut Context<Self>) {
         self.staged_rows = Rc::new(rows(&self.staged, self.tree, &self.closed));
         self.unstaged_rows = Rc::new(rows(&self.unstaged, self.tree, &self.closed));
         for side in [Side::Staged, Side::Unstaged] {
@@ -655,6 +678,12 @@ impl FileStatusView {
                 l.set_renderer(renderer, cx);
                 l.set_a11y(name, spoken);
             });
+        }
+        if let Some((side, path)) = keep
+            && let Some(ix) = self.row_of(side, &path)
+        {
+            self.list(side)
+                .update(cx, |l, cx| l.keep_selection_at(Some(ix), cx));
         }
         if let Some(side) = self.side
             && self.list(side).read(cx).selected().is_none()
@@ -776,13 +805,13 @@ impl FileStatusView {
         if !self.closed.remove(&path) {
             self.closed.insert(path);
         }
-        self.rebuild(cx);
+        self.rebuild(self.selected_path(cx), cx);
     }
 
     fn set_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
         if self.tree != tree {
             self.tree = tree;
-            self.rebuild(cx);
+            self.rebuild(self.selected_path(cx), cx);
         }
     }
 
@@ -1717,6 +1746,37 @@ mod tests {
         });
         cx.simulate_keystrokes("space");
         assert!(take(&host, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_selection_follows_its_file_when_rows_shift(cx: &mut TestAppContext) {
+        use FileState::*;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileStatusView::new(PathBuf::new(), Arc::new(|_| Ok(Vec::new())), cx)
+        });
+        let status = |paths: &[&str]| -> Vec<StatusEntry> {
+            paths
+                .iter()
+                .map(|p| entry(p, Unmodified, Modified))
+                .collect()
+        };
+        let selected = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| v.selected_path(cx).map(|(_, p)| p))
+        };
+        view.update(cx, |v, cx| {
+            v.set_status(&status(&["b.txt", "c.txt"]), cx);
+            v.unstaged_list.update(cx, |l, cx| l.select(0, cx));
+            v.take_selection(super::Side::Unstaged, cx);
+        });
+        assert_eq!(selected(cx), Some(PathBuf::from("b.txt")));
+        // A new file sorts above it: still b.txt, not whatever is at row 0.
+        view.update(cx, |v, cx| {
+            v.set_status(&status(&["a.txt", "b.txt", "c.txt"]), cx)
+        });
+        assert_eq!(selected(cx), Some(PathBuf::from("b.txt")));
+        // Gone from the list (staged elsewhere): the position holds.
+        view.update(cx, |v, cx| v.set_status(&status(&["a.txt", "c.txt"]), cx));
+        assert_eq!(selected(cx), Some(PathBuf::from("c.txt")));
     }
 
     #[gpui_kit::test]
