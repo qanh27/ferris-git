@@ -114,10 +114,18 @@ impl Workspace {
             state: state.clone(),
         };
         for path in &state.tabs {
-            // A saved tab that no longer opens is dropped; it stays in recents.
-            if let Ok(repo) = RepoView::open(path, cx) {
-                this.watch(&repo, cx);
-                this.repos.push(repo);
+            // A saved tab that no longer opens is dropped; it stays in
+            // recents. Say why, or a wrong git setting closes every tab
+            // without a word.
+            match RepoView::open(path, cx) {
+                Ok(repo) => {
+                    this.watch(&repo, cx);
+                    this.repos.push(repo);
+                }
+                Err(err) => {
+                    tracing::warn!("could not reopen {}: {err:#}", path.display());
+                    this.error.get_or_insert_with(|| open_problem(path, &err));
+                }
             }
         }
         this.active = state.active.min(this.repos.len().saturating_sub(1));
@@ -177,11 +185,7 @@ impl Workspace {
             }
             Err(err) => {
                 tracing::warn!("could not open {}: {err:#}", path.display());
-                self.error = Some(if path.exists() {
-                    format!("Not a Git repository: {}", display_path(&path))
-                } else {
-                    format!("Folder not found: {}", display_path(&path))
-                });
+                self.error = Some(open_problem(&path, &err));
                 cx.notify();
             }
         }
@@ -1097,6 +1101,19 @@ fn same_path(a: &Path, b: &Path) -> bool {
 }
 
 /// A path with the home folder shown as `~`.
+/// Why `path` didn't open, for the banner. Not every failure means "not a
+/// repository": git itself may be missing (the Git setting, say).
+fn open_problem(path: &Path, err: &anyhow::Error) -> String {
+    let shown = display_path(path);
+    if !path.exists() {
+        return format!("Folder not found: {shown}");
+    }
+    match err.root_cause().downcast_ref::<ferris_core::GitError>() {
+        Some(ferris_core::GitError::NotARepository(_)) => format!("Not a Git repository: {shown}"),
+        _ => format!("Couldn't open {shown}: {}", err.root_cause()),
+    }
+}
+
 fn display_path(path: &Path) -> String {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(home) => match path.strip_prefix(&home) {
@@ -1137,6 +1154,27 @@ fn oid(hex: &str) -> Option<ferris_core::Oid> {
 mod tests {
     use super::path_from_file_url;
     use std::path::PathBuf;
+
+    #[test]
+    fn open_problems_name_the_real_cause() {
+        use super::open_problem;
+        use anyhow::Context as _;
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let here = dir.path();
+        let not_repo = Err::<(), _>(ferris_core::GitError::NotARepository(here.into()))
+            .context("open")
+            .unwrap_err();
+        assert!(open_problem(here, &not_repo).starts_with("Not a Git repository: "));
+        let no_git = anyhow::anyhow!("git not found at /nope/git").context("find git");
+        assert_eq!(
+            open_problem(here, &no_git),
+            format!(
+                "Couldn't open {}: git not found at /nope/git",
+                super::display_path(here)
+            )
+        );
+        assert!(open_problem(&here.join("gone"), &no_git).starts_with("Folder not found: "));
+    }
 
     #[test]
     fn toolbar_buttons_say_their_badge() {
