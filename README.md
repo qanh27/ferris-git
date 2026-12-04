@@ -58,6 +58,8 @@ make app                           # universal, ad-hoc signed ferris-git.app in 
 make dmg                           # ...and the .dmg with its checksum
 ```
 
+`make app` also writes the third-party license notices into the app (ferris-git › About ferris-git › Third-party notices), which needs [cargo-about](https://github.com/EmbarkStudios/cargo-about): `cargo install cargo-about --locked --features cli`.
+
 An app you build yourself isn't quarantined, so it opens without the steps above.
 
 Logs are in `~/Library/Application Support/ferris-git/logs/` (Help › Reveal Logs). Credentials in remote URLs are masked there.

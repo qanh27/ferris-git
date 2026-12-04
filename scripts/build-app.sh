@@ -28,6 +28,14 @@ if [[ -f packaging/macos/AppIcon.icns ]]; then
 fi
 printf 'APPL????' >"$APP/Contents/PkgInfo"
 
+# Third-party notices for the About window (MIT and Apache need the texts).
+if ! command -v cargo-about >/dev/null; then
+    echo "cargo-about is needed for the license notices: cargo install cargo-about --locked --features cli" >&2
+    exit 1
+fi
+cargo about generate --locked -c packaging/about.toml -m crates/ferris-app/Cargo.toml \
+    packaging/about.hbs -o "$APP/Contents/Resources/THIRD-PARTY-NOTICES.html"
+
 # lipo drops the linker's ad-hoc signatures, and Apple Silicon won't run an
 # unsigned binary: sign the bundle ad hoc (no Developer ID yet).
 codesign --force --deep --sign - "$APP"

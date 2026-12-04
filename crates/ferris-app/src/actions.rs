@@ -35,7 +35,8 @@ actions!(
         Cancel,
         Confirm,
         ToggleCommandLog,
-        OpenSettings
+        OpenSettings,
+        About
     ]
 );
 
@@ -269,6 +270,8 @@ pub fn repo_command(command: Command) -> &'static RepoCommand {
 pub fn menus() -> Vec<Menu> {
     vec![
         Menu::new("ferris-git").items([
+            MenuItem::action("About ferris-git", About),
+            MenuItem::separator(),
             MenuItem::action("Settings…", OpenSettings),
             MenuItem::separator(),
             MenuItem::action("Quit ferris-git", Quit),
@@ -363,6 +366,7 @@ pub fn bind_keys(cx: &mut App) {
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &OpenSettings, cx| crate::settings_window::open(cx));
+    cx.on_action(|_: &About, cx| crate::about_window::open(cx));
     cx.on_action(|_: &RevealLogs, _| crate::logs::reveal());
 }
 
@@ -518,6 +522,7 @@ mod tests {
             ShowHistory.name(),
             ToggleCommandLog.name(),
             OpenSettings.name(),
+            About.name(),
         ];
         for name in all {
             assert!(in_menus.contains(&name), "{name} has no menu item");
