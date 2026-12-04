@@ -1,0 +1,4 @@
+CONFLICT (modify/delete): f.txt deleted in HEAD and modified in feat.  Version feat of f.txt left in tree.
+Auto-merging in it.txt
+CONFLICT (content): Merge conflict in in it.txt
+Automatic merge failed; fix conflicts and then commit the result.

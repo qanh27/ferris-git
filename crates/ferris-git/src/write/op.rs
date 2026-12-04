@@ -1021,6 +1021,17 @@ impl Repository {
                 stderr: format!("'{name}' is not a valid name"),
             });
         }
+        // `git clean --` with no paths cleans the whole tree, and `checkout
+        // --` with none is not a discard: never run these without paths.
+        if let GitOp::BackUp { paths } | GitOp::Discard { paths } | GitOp::DeleteUntracked { paths } =
+            op
+            && paths.is_empty()
+        {
+            return Err(GitError::Other {
+                command: op.command_line(),
+                stderr: "no files given".to_owned(),
+            });
+        }
         if let Some(stash) = op.stash() {
             self.check_stash(stash)?;
         }
