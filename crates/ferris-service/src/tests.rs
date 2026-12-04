@@ -367,7 +367,7 @@ fn discard_sends_backups_and_restore_puts_them_back() {
     // Restoring file1.txt saves what is there now, then writes the backup.
     svc.restore(backups[0].clone());
     match next_event(&rx) {
-        Event::Discarded(saved) => assert_eq!(saved[0].reason, "Restore file1.txt"),
+        Event::Discarded(saved) => assert_eq!(saved[0].reason, "Before restoring file1.txt"),
         other => panic!("unexpected {other:?}"),
     }
     assert!(matches!(next_event(&rx), Event::Restored(_)));

@@ -28,11 +28,11 @@ Discard changes to 2 files
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs checkout -q -- a.txt b.txt
 Delete src/main.rs
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs clean -f -q -- src/main.rs
-Stage selected lines in src/main.rs
+Stage lines in src/main.rs
     git -c color.ui=false -c core.quotePath=false apply --cached --recount -
-Unstage selected lines in src/main.rs
+Unstage lines in src/main.rs
     git -c color.ui=false -c core.quotePath=false apply --cached --reverse --recount -
-Discard selected lines in src/main.rs
+Discard lines in src/main.rs
     git -c color.ui=false -c core.quotePath=false apply --reverse --recount -
 Create branch feature/login and check it out
     git -c color.ui=false -c core.quotePath=false switch -q -c feature/login

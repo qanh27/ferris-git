@@ -818,6 +818,7 @@ impl RepoView {
                 remote: facts.push_remote().unwrap_or("origin").to_owned(),
                 upstream: facts.upstream.as_ref().map(|u| u.0.clone()),
                 ahead: facts.upstream.as_ref().map_or(0, |u| u.1),
+                behind: facts.upstream.as_ref().map_or(0, |u| u.2),
                 branch,
             },
             Command::Merge => self.merge_kind(branch, None),
