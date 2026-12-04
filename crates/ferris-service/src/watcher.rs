@@ -13,6 +13,8 @@ use crossbeam_channel::{RecvTimeoutError, unbounded};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 pub(crate) const DEBOUNCE: Duration = Duration::from_millis(150);
+/// The longest a burst of changes waits before the reload runs anyway.
+const MAX_WAIT: Duration = Duration::from_secs(1);
 
 /// What a burst of file events invalidated.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -128,7 +130,10 @@ pub(crate) fn start(
             // Ends when the watcher (holding the only sender) is dropped.
             while let Ok(first) = rx.recv() {
                 let mut pending = first;
-                loop {
+                // A build writing all the time would otherwise put off the
+                // reload until it ends.
+                let flush_by = std::time::Instant::now() + MAX_WAIT;
+                while std::time::Instant::now() < flush_by {
                     match rx.recv_timeout(DEBOUNCE) {
                         Ok(more) => pending.add(more),
                         Err(RecvTimeoutError::Timeout) => break,

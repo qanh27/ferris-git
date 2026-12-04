@@ -38,10 +38,13 @@ impl CloneJob {
         let spawned = thread::Builder::new().name("clone".into()).spawn({
             let tx = tx.clone();
             move || {
-                let event = match clone_repo(&env, &opts, &ctx) {
-                    Ok(_) => CloneEvent::Done(opts.into),
-                    Err(GitError::Cancelled) => CloneEvent::Cancelled,
-                    Err(err) => CloneEvent::Failed(err.to_string()),
+                // A panic must still end the dialog's wait with a failure.
+                let run = std::panic::AssertUnwindSafe(|| clone_repo(&env, &opts, &ctx));
+                let event = match std::panic::catch_unwind(run) {
+                    Ok(Ok(_)) => CloneEvent::Done(opts.into),
+                    Ok(Err(GitError::Cancelled)) => CloneEvent::Cancelled,
+                    Ok(Err(err)) => CloneEvent::Failed(err.to_string()),
+                    Err(_) => CloneEvent::Failed("the clone stopped on an internal error".into()),
                 };
                 let _ = tx.send(event);
             }

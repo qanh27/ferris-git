@@ -57,6 +57,9 @@ pub enum Event {
     },
     /// An op from `run_op` succeeded.
     OpFinished(GitOp),
+    /// A background fetch from `auto_fetch_tick` succeeded. Not an
+    /// `OpFinished`: it isn't the user's write.
+    AutoFetched,
     /// A network op (fetch, pull, push) reported progress.
     Progress(GitOp, Progress),
     /// A network op was cancelled with `cancel_job`; nothing to report.
@@ -122,8 +125,8 @@ struct Inner {
     status: RwLock<Option<Arc<Vec<StatusEntry>>>>,
     /// Bumped as each status load starts; the newest published one is kept so
     /// an older load that finishes late never replaces a newer result.
-    status_generation: AtomicU64,
-    status_published: Mutex<u64>,
+    status_latest: Latest,
+    refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
     /// Taken as Clean until read.
@@ -156,8 +159,8 @@ impl RepoService {
             history_generation: AtomicU64::new(0),
             history_opts: Mutex::default(),
             status: RwLock::default(),
-            status_generation: AtomicU64::new(0),
-            status_published: Mutex::new(0),
+            status_latest: Latest::default(),
+            refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
             job_cancel: Mutex::new(None),
             state: Mutex::new(RepoState::Clean),
@@ -267,33 +270,18 @@ impl RepoService {
                 return Ok(());
             }
             if !op.is_network() {
-                // A merge that stops on conflicts fails but starts a state.
-                let result = inner.repo.run_op(&op, &OpContext::default());
-                check_state(inner)?;
-                result?;
-                inner.send(Event::OpFinished(op));
-                return Ok(());
+                return finish_op(inner, op, &OpContext::default());
             }
             // Fetch, pull, push: report progress, and can be cancelled.
-            let cancel = CancelToken::new();
-            *inner.job_cancel.lock() = Some(cancel.clone());
             let events = inner.events.clone();
             let reported = op.clone();
             let ctx = OpContext {
                 progress: Some(progress_sink(move |p| {
                     let _ = events.send(Event::Progress(reported.clone(), p));
                 })),
-                cancel,
+                cancel: cancellable(inner),
             };
-            let result = inner.repo.run_op(&op, &ctx);
-            *inner.job_cancel.lock() = None;
-            check_state(inner)?;
-            match result {
-                Ok(_) => inner.send(Event::OpFinished(op)),
-                Err(GitError::Cancelled) => inner.send(Event::OpCancelled(op)),
-                Err(err) => return Err(err),
-            }
-            Ok(())
+            finish_op(inner, op, &ctx)
         });
     }
 
@@ -313,7 +301,12 @@ impl RepoService {
                 target: record.from,
                 mode: record.mode,
             };
-            inner.repo.run_op(&op, &ctx)?;
+            // Through `reset_to`, so a hard undo backs up what was edited
+            // since the reset instead of overwriting it.
+            let undo = inner.repo.reset_to(record.from, record.mode, &ctx)?;
+            if !undo.backups.is_empty() {
+                inner.send(Event::Discarded(undo.backups));
+            }
             for backup in &record.backups {
                 if let Some(replaced) = inner.repo.restore(backup, &ctx)? {
                     inner.send(Event::Discarded(vec![replaced]));
@@ -383,9 +376,21 @@ impl RepoService {
                 remote: None,
                 prune: false,
             };
+            // Cancellable like any fetch: a stalled one would otherwise hold
+            // up every write queued behind it. Quiet: no progress, and its
+            // own event, so the app doesn't take it for the user's write.
             run_write(&self.inner, "auto-fetch", move |inner| {
-                inner.repo.run_op(&op, &OpContext::default())?;
-                inner.send(Event::OpFinished(op));
+                let ctx = OpContext {
+                    progress: None,
+                    cancel: cancellable(inner),
+                };
+                let result = inner.repo.run_op(&op, &ctx);
+                *inner.job_cancel.lock() = None;
+                match result {
+                    Ok(_) => inner.send(Event::AutoFetched),
+                    Err(GitError::Cancelled) => {}
+                    Err(err) => return Err(err),
+                }
                 Ok(())
             });
         }
@@ -485,9 +490,38 @@ impl RepoService {
     }
 }
 
+/// A new cancel token that `cancel_job` reaches.
+fn cancellable(inner: &Inner) -> CancelToken {
+    let cancel = CancelToken::new();
+    *inner.job_cancel.lock() = Some(cancel.clone());
+    cancel
+}
+
+/// Run `op`, check the repo state (a merge that stops on conflicts fails
+/// but starts one), then report the op's own outcome. The op's error wins
+/// over a failed state check: it is the one the user needs to see.
+fn finish_op(inner: &Inner, op: GitOp, ctx: &OpContext) -> Result<()> {
+    let result = inner.repo.run_op(&op, ctx);
+    *inner.job_cancel.lock() = None;
+    let state = check_state(inner);
+    match result {
+        Ok(_) => inner.send(Event::OpFinished(op)),
+        Err(GitError::Cancelled) => inner.send(Event::OpCancelled(op)),
+        Err(err) => {
+            if let Err(state) = state {
+                tracing::warn!("repo state unreadable after a failed op: {state}");
+            }
+            return Err(err);
+        }
+    }
+    state
+}
+
 fn check_state(inner: &Inner) -> Result<()> {
-    let now = inner.repo.state()?;
+    // Read under the lock: two checks at once (a write's and the watcher's)
+    // then publish in the order they read, so the last read wins.
     let mut known = inner.state.lock();
+    let now = inner.repo.state()?;
     if *known != now {
         *known = now;
         inner.send(Event::RepoStateChanged(now));
@@ -497,22 +531,31 @@ fn check_state(inner: &Inner) -> Result<()> {
 
 fn reload_refs(inner: &Arc<Inner>) {
     run(inner, "refs", |inner| {
+        // Refs reload after every write and on every watcher change, so two
+        // can overlap: without this an older read could land last.
+        let generation = inner.refs_latest.begin();
         let head = inner.repo.head()?;
         let refs = Arc::new(inner.repo.refs()?);
         let stashes = Arc::new(inner.repo.stashes()?);
         let remotes = Arc::new(inner.repo.remotes()?);
-        *inner.head.write() = Some(head);
-        *inner.remotes.write() = remotes;
-        *inner.stashes.write() = stashes;
-        *inner.refs.write() = refs.clone();
-        inner.send(Event::RefsChanged(refs));
+        inner.refs_latest.publish(generation, || {
+            *inner.head.write() = Some(head);
+            *inner.remotes.write() = remotes;
+            *inner.stashes.write() = stashes;
+            *inner.refs.write() = refs.clone();
+            inner.send(Event::RefsChanged(refs));
+        });
         Ok(())
     });
 }
 
 fn reload_history(inner: &Arc<Inner>, opts: LogOptions) {
-    let generation = inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1;
-    *inner.history_opts.lock() = opts.clone();
+    // Numbered and saved together, so the saved filter is the newest walk's.
+    let generation = {
+        let mut saved = inner.history_opts.lock();
+        *saved = opts.clone();
+        inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1
+    };
     run(inner, "history", move |inner| {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
         let mut builder = HistoryBuilder::new();
@@ -591,28 +634,50 @@ impl Drop for Pending<'_> {
 
 /// Load status and publish it if it is the newest load and differs from what
 /// was sent last.
+/// Keeps the newest of several loads of the same thing that run at once on
+/// the pool: a load that started earlier but finished later is dropped.
+#[derive(Default)]
+struct Latest {
+    next: AtomicU64,
+    published: Mutex<u64>,
+}
+
+impl Latest {
+    /// Call before reading; the number orders this load against the others.
+    fn begin(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// Runs `publish` unless a newer load already published. It runs under
+    /// the lock, so the events it sends arrive in load order.
+    fn publish(&self, generation: u64, publish: impl FnOnce()) {
+        let mut published = self.published.lock();
+        if generation < *published {
+            return;
+        }
+        *published = generation;
+        publish();
+    }
+}
+
 fn load_status(inner: &Inner) -> Result<()> {
-    let generation = inner.status_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let generation = inner.status_latest.begin();
     let status = inner.repo.status()?;
     publish_status(inner, generation, status);
     Ok(())
 }
 
 fn publish_status(inner: &Inner, generation: u64, status: Vec<StatusEntry>) {
-    let mut published = inner.status_published.lock();
-    if generation < *published {
-        return;
-    }
-    *published = generation;
-    let mut current = inner.status.write();
-    if current.as_deref() == Some(&status) {
-        return;
-    }
-    let status = Arc::new(status);
-    *current = Some(status.clone());
-    drop(current);
-    // Sent while `published` is held, so events arrive in publish order.
-    inner.send(Event::StatusChanged(status));
+    inner.status_latest.publish(generation, || {
+        let mut current = inner.status.write();
+        if current.as_deref() == Some(&status) {
+            return;
+        }
+        let status = Arc::new(status);
+        *current = Some(status.clone());
+        drop(current);
+        inner.send(Event::StatusChanged(status));
+    });
 }
 
 /// The last git run since `started` that did not succeed.
