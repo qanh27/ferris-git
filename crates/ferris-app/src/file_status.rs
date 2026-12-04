@@ -227,6 +227,9 @@ pub struct FileStatusView {
     /// The shown conflicted file's clashes; `None` inside when it can't be
     /// read as text.
     clashes: Option<(PathBuf, Option<Vec<crate::resolve::Clash>>)>,
+    /// The clash read in flight. Replacing it drops (cancels) the older
+    /// one, so a slow read can't land over a newer one.
+    clash_read: Task<()>,
     staged: Rc<Vec<Item>>,
     unstaged: Rc<Vec<Item>>,
     staged_rows: Rc<Vec<Row>>,
@@ -287,6 +290,7 @@ impl FileStatusView {
         Self {
             workdir,
             clashes: None,
+            clash_read: Task::ready(()),
             staged: Rc::default(),
             unstaged: Rc::default(),
             staged_rows: Rc::default(),
@@ -721,15 +725,14 @@ impl FileStatusView {
             let text = std::str::from_utf8(&bytes).ok()?;
             Some(crate::resolve::clashes(text))
         });
-        cx.spawn(async move |this, cx| {
+        self.clash_read = cx.spawn(async move |this, cx| {
             let found = job.await;
             this.update(cx, |this, cx| {
                 this.clashes = Some((path, found));
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
     }
 
     fn show_selected(&mut self, cx: &mut Context<Self>) {
