@@ -741,6 +741,12 @@ impl Render for Workspace {
             let focus = dialog.read(cx).initial_focus(cx);
             window.focus(&focus, cx);
         }
+        // A closed dialog drops its focus handle. With nothing focused, keys
+        // stop at the window's root wrapper and never reach our actions, so
+        // every shortcut goes dead until a click. Take focus back.
+        if window.focused(cx).is_none() {
+            self.focus_active(window, cx);
+        }
         div()
             .track_focus(&self.focus)
             .size_full()
