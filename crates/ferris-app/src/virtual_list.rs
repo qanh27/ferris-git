@@ -101,6 +101,16 @@ impl VirtualList {
         }
     }
 
+    /// Move the highlight without emitting, when the rows under it changed
+    /// (new commits arrived above) but the selected item did not.
+    pub fn keep_selection_at(&mut self, ix: Option<usize>, cx: &mut Context<Self>) {
+        let ix = ix.filter(|&i| i < self.len);
+        if self.selected != ix {
+            self.selected = ix;
+            cx.notify();
+        }
+    }
+
     /// Select `ix` (clamped), scroll it into view and emit `Selected` if it changed.
     pub fn select(&mut self, ix: usize, cx: &mut Context<Self>) {
         if self.len == 0 {
@@ -324,6 +334,32 @@ mod tests {
                 ListEvent::Activated(0),
             ],
             "the clamped `up` at row 0 emits nothing"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_highlight_follows_an_item_when_rows_shift(cx: &mut TestAppContext) {
+        let (host, cx) = host(cx, 3);
+        cx.simulate_keystrokes("down down");
+        // Two rows arrive above the selected one.
+        host.update(cx, |h, cx| {
+            h.list.update(cx, |l, cx| {
+                l.set_len(5, cx);
+                l.keep_selection_at(Some(3), cx);
+            })
+        });
+        assert_eq!(selected(&host, cx), Some(3));
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(&host, cx), Some(4), "keys go on from the new row");
+        let events = host.read_with(cx, |h, _| h.events.borrow().clone());
+        assert_eq!(
+            events,
+            vec![
+                ListEvent::Selected(0),
+                ListEvent::Selected(1),
+                ListEvent::Selected(4),
+            ],
+            "following the item is not a new selection"
         );
     }
 
