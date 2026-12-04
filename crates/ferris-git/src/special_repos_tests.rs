@@ -222,15 +222,15 @@ fn lfs_repo_pulls_content() {
     let fx = fixture("lfs");
     let home = home(&fx);
     let filter = home.join("lfs-filter");
-    let clean = format!("filter.lfs.clean=\"{}\" clean", filter.display());
-    let smudge = format!("filter.lfs.smudge=\"{}\" smudge", filter.display());
+    let clean = format!("filter.lfs-standin.clean=\"{}\" clean", filter.display());
+    let smudge = format!("filter.lfs-standin.smudge=\"{}\" smudge", filter.display());
     let (_dir, other) = with_origin(&fx, &["-c", &clean, "-c", &smudge]);
     for (key, cmd) in [("clean", "clean"), ("smudge", "smudge")] {
         let value = format!("\"{}\" {cmd}", filter.display());
         git(
             &other,
             &home,
-            &["config", &format!("filter.lfs.{key}"), &value],
+            &["config", &format!("filter.lfs-standin.{key}"), &value],
         );
     }
     assert_eq!(
