@@ -208,7 +208,7 @@ pub fn op_banner(
         .when_some(content.sequence, |d, _| {
             d.child(
                 secondary("op-abort", "Abort")
-                    .text_color(t.danger)
+                    .text_color(t.del_fg)
                     .on_click(press(SequencerAction::Abort)),
             )
             .when(content.can_skip(), |d| {

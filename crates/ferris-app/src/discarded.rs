@@ -96,7 +96,7 @@ pub fn screen(
                     .border_2()
                     .border_color(transparent_black())
                     .focus_visible(|s| s.border_color(t.cobalt))
-                    .text_color(t.cobalt)
+                    .text_color(t.link)
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
                     .hover(|s| s.bg(t.raised))

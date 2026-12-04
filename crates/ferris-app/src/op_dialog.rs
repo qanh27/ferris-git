@@ -548,7 +548,7 @@ impl Render for OpDialog {
                                     )
                                     .when_some(problem.clone(), |d, p| {
                                         d.child(
-                                            div().text_size(px(12.)).text_color(t.danger).child(p),
+                                            div().text_size(px(12.)).text_color(t.del_fg).child(p),
                                         )
                                     }),
                             )

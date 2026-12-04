@@ -2452,7 +2452,7 @@ impl RepoView {
             .children(toolbar::state_label(self.repo_state).map(|label| {
                 div()
                     .flex_none()
-                    .text_color(t.cobalt)
+                    .text_color(t.link)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label)
             }))

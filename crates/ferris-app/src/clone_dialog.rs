@@ -456,7 +456,7 @@ impl Render for CloneDialog {
                             })),
                     )
                     .when_some(problem, |d, p| {
-                        d.child(div().text_size(px(12.)).text_color(t.danger).child(p))
+                        d.child(div().text_size(px(12.)).text_color(t.del_fg).child(p))
                     })
                     .map(|d| match &self.running {
                         Some(r) => d.child(div().flex().justify_end().child(job_progress(

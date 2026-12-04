@@ -838,7 +838,7 @@ impl FileStatusView {
                     .child(
                         div()
                             .text_size(px(type_scale::SMALL_SIZE))
-                            .text_color(t.cobalt)
+                            .text_color(t.link)
                             .font_weight(FontWeight::SEMIBOLD)
                             .when(loaded, |d| d.child(thousands(count))),
                     )
