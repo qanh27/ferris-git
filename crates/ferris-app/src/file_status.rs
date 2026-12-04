@@ -222,6 +222,11 @@ impl EventEmitter<FileStatusEvent> for FileStatusView {}
 type Diffs = Rc<HashMap<PathBuf, Arc<FileDiff>>>;
 
 pub struct FileStatusView {
+    /// The working tree, to read a conflicted file's markers.
+    workdir: PathBuf,
+    /// The shown conflicted file's clashes; `None` inside when it can't be
+    /// read as text.
+    clashes: Option<(PathBuf, Option<Vec<crate::resolve::Clash>>)>,
     staged: Rc<Vec<Item>>,
     unstaged: Rc<Vec<Item>>,
     staged_rows: Rc<Vec<Row>>,
@@ -250,7 +255,7 @@ pub struct FileStatusView {
 }
 
 impl FileStatusView {
-    pub fn new(read_blob: BlobReader, cx: &mut Context<Self>) -> Self {
+    pub fn new(workdir: PathBuf, read_blob: BlobReader, cx: &mut Context<Self>) -> Self {
         let empty: RowRenderer = Rc::new(|_, _, _, _| div().into_any_element());
         let staged_list = cx.new(|cx| VirtualList::new("staged-files", empty.clone(), cx));
         let unstaged_list = cx.new(|cx| VirtualList::new("unstaged-files", empty, cx));
@@ -280,6 +285,8 @@ impl FileStatusView {
             }),
         ];
         Self {
+            workdir,
+            clashes: None,
             staged: Rc::default(),
             unstaged: Rc::default(),
             staged_rows: Rc::default(),
@@ -518,6 +525,94 @@ impl FileStatusView {
                 "Mark Resolved stages the file as it is now. \
                          Fix the conflict markers in your editor first.",
             ))
+            .children(self.clash_section(t, item))
+    }
+
+    /// The clashing lines of the shown conflicted file, Mine and Theirs as
+    /// the panel's help line means them.
+    fn clash_section(&self, t: &Theme, item: &Item) -> Option<Div> {
+        const SHOWN: usize = 3;
+        const LINES: usize = 8;
+        let (path, found) = self.clashes.as_ref()?;
+        if *path != item.path
+            || !matches!(
+                item.conflict,
+                Some(ConflictKind::BothModified | ConflictKind::BothAdded)
+            )
+        {
+            return None;
+        }
+        let clashes = found.as_ref()?;
+        let small = |ink, text: String| div().text_size(px(12.)).text_color(ink).child(text);
+        if clashes.is_empty() {
+            return Some(small(
+                t.add_fg,
+                "No conflict markers left. Mark Resolved when it looks right.".to_owned(),
+            ));
+        }
+        let side = |label: &'static str, lines: &[String]| {
+            let more = lines.len().saturating_sub(LINES);
+            div()
+                .p(px(8.))
+                .rounded(metrics::RADIUS)
+                .bg(t.raised)
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .font(fonts::heading())
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(label),
+                )
+                .when(lines.is_empty(), |d| {
+                    d.child(small(t.faint, "(nothing)".to_owned()))
+                })
+                .children(lines.iter().take(LINES).map(|l| {
+                    div()
+                        .font(fonts::mono())
+                        .text_size(px(12.))
+                        .text_color(t.code)
+                        .whitespace_nowrap()
+                        .overflow_hidden()
+                        .child(l.clone())
+                }))
+                .when(more > 0, |d| {
+                    d.child(small(t.faint, format!("…and {more} more lines")))
+                })
+        };
+        let rest = clashes.len().saturating_sub(SHOWN);
+        Some(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .children(clashes.iter().take(SHOWN).map(|c| {
+                    // Markers put HEAD first; in a rebase HEAD is theirs.
+                    let (mine, theirs) = if self.rebasing {
+                        (&c.theirs, &c.ours)
+                    } else {
+                        (&c.ours, &c.theirs)
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(small(t.faint, format!("Line {}", c.line)))
+                        .child(side("MINE", mine))
+                        .child(side("THEIRS", theirs))
+                }))
+                .when(rest > 0, |d| {
+                    d.child(small(
+                        t.faint,
+                        format!(
+                            "{rest} more {} further down.",
+                            if rest == 1 { "clash" } else { "clashes" }
+                        ),
+                    ))
+                }),
+        )
     }
 
     fn items(&self, side: Side) -> &Rc<Vec<Item>> {
@@ -582,11 +677,35 @@ impl FileStatusView {
         Some((side, ix, self.row_list(side).get(ix)?.clone()))
     }
 
+    /// Read the conflicted file at `path` off the UI thread and find its
+    /// clashes. Runs on each status refresh, so fixing markers in an editor
+    /// shows here.
+    fn load_clashes(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let full = self.workdir.join(&path);
+        let job = cx.background_executor().spawn(async move {
+            let bytes = std::fs::read(&full).ok()?;
+            let text = std::str::from_utf8(&bytes).ok()?;
+            Some(crate::resolve::clashes(text))
+        });
+        cx.spawn(async move |this, cx| {
+            let found = job.await;
+            this.update(cx, |this, cx| {
+                this.clashes = Some((path, found));
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn show_selected(&mut self, cx: &mut Context<Self>) {
         let mut stage = None;
         let file = match self.selected_row(cx) {
             Some((side, _, Row::File { item, .. })) => {
                 let item = self.items(side)[item].clone();
+                if item.state == FileState::Conflicted {
+                    self.load_clashes(item.path.clone(), cx);
+                }
                 // Untracked files are staged whole, from their row; conflicts
                 // are resolved elsewhere.
                 if !matches!(item.state, FileState::Untracked | FileState::Conflicted) {
@@ -1201,7 +1320,17 @@ impl Render for FileStatusView {
                                     d.child(self.diff.clone())
                                 })
                                 .when_some(resolve, |d, panel| {
-                                    d.flex().items_center().justify_center().child(panel)
+                                    d.child(
+                                        div()
+                                            .id("resolve-scroll")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .py(px(24.))
+                                            .child(panel.my_auto()),
+                                    )
                                 })
                                 .when(self.loaded && !has_selection, |d| {
                                     d.flex()
@@ -1444,7 +1573,7 @@ mod tests {
         cx.update(bind_keys);
         cx.add_window_view(|window, cx| {
             let view = cx.new(|cx| {
-                let mut v = FileStatusView::new(Arc::new(|_| Ok(Vec::new())), cx);
+                let mut v = FileStatusView::new(PathBuf::new(), Arc::new(|_| Ok(Vec::new())), cx);
                 v.set_status(
                     &[
                         entry("a.txt", Modified, Unmodified),
@@ -1473,6 +1602,47 @@ mod tests {
 
     fn take(host: &Entity<Host>, cx: &mut VisualTestContext) -> Vec<GitOp> {
         host.read_with(cx, |h, _| h.ops.borrow_mut().drain(..).collect())
+    }
+
+    /// Selecting a conflicted file reads its clashes from the working tree,
+    /// and a refresh after the markers are fixed finds none.
+    #[gpui_kit::test]
+    fn a_conflicted_file_shows_its_clashes(cx: &mut TestAppContext) {
+        let fx = ferris_testutil::fixture("conflict");
+        let conflicted = StatusEntry {
+            conflict: Some(ferris_core::ConflictKind::BothModified),
+            ..entry(
+                "both_modified.txt",
+                FileState::Conflicted,
+                FileState::Conflicted,
+            )
+        };
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileStatusView::new(fx.path().to_owned(), Arc::new(|_| Ok(Vec::new())), cx)
+        });
+        let show = |cx: &mut VisualTestContext| {
+            view.update(cx, |v, cx| {
+                v.set_status(std::slice::from_ref(&conflicted), cx);
+                v.unstaged_list.update(cx, |l, cx| l.select(0, cx));
+                v.take_selection(super::Side::Unstaged, cx);
+            });
+            cx.run_until_parked();
+            view.read_with(cx, |v, _| v.clashes.clone())
+        };
+        let (path, found) = show(cx).unwrap();
+        assert_eq!(path, PathBuf::from("both_modified.txt"));
+        let found = found.unwrap();
+        assert_eq!(
+            (
+                found.len(),
+                found[0].ours.as_slice(),
+                found[0].theirs.as_slice()
+            ),
+            (1, &["main".to_owned()][..], &["side".to_owned()][..])
+        );
+
+        std::fs::write(fx.path().join("both_modified.txt"), "fixed\n").unwrap();
+        assert_eq!(show(cx).unwrap().1, Some(Vec::new()), "no markers left");
     }
 
     #[gpui_kit::test]

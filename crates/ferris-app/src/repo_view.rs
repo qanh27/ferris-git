@@ -211,7 +211,7 @@ impl RepoView {
                     }
                 });
             let read_blob = Arc::new(service.blob_reader());
-            let file_status = cx.new(|cx| FileStatusView::new(read_blob.clone(), cx));
+            let file_status = cx.new(|cx| FileStatusView::new(path.clone(), read_blob.clone(), cx));
             let file_status_events = cx.subscribe(
                 &file_status,
                 |this: &mut Self, _, event: &FileStatusEvent, cx| match event {

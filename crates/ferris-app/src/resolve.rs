@@ -58,6 +58,35 @@ mod tests {
 
     use super::{Choice, button_label, git_side, help_line};
 
+    /// The markers git itself writes, in both conflict styles.
+    #[test]
+    fn clashes_come_from_gits_markers() {
+        let fx = ferris_testutil::fixture("conflict");
+        let read = || std::fs::read_to_string(fx.path().join("both_modified.txt")).unwrap();
+        let want = vec![super::Clash {
+            line: 1,
+            ours: vec!["main".to_owned()],
+            theirs: vec!["side".to_owned()],
+        }];
+        assert_eq!(super::clashes(&read()), want, "merge style");
+        fx.git(&["checkout", "--conflict=diff3", "both_modified.txt"]);
+        assert!(read().contains("|||||||"), "diff3 markers written");
+        assert_eq!(super::clashes(&read()), want, "diff3: the base is left out");
+    }
+
+    #[test]
+    fn clashes_skip_text_outside_and_unfinished_regions() {
+        let text = "a\n<<<<<<< HEAD\nx\ny\n=======\n>>>>>>> side\nb\n<<<<<<<< not a marker\n=======\n<<<<<<< HEAD\nleft open\n";
+        assert_eq!(
+            super::clashes(text),
+            [super::Clash {
+                line: 2,
+                ours: vec!["x".to_owned(), "y".to_owned()],
+                theirs: vec![],
+            }]
+        );
+    }
+
     #[test]
     fn mine_is_ours_except_in_a_rebase() {
         assert_eq!(git_side(Choice::Mine, false), ConflictSide::Ours);
@@ -94,4 +123,74 @@ mod tests {
         );
         assert_eq!(button_label(Choice::Theirs, None, false), "Use Theirs");
     }
+}
+
+/// One conflicted region of a file, as git wrote it with markers. `ours`
+/// is the section after `<<<<<<<` (HEAD's), `theirs` the one after
+/// `=======`; a diff3 base section is left out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Clash {
+    /// The 1-based line of the `<<<<<<<` marker.
+    pub line: usize,
+    pub ours: Vec<String>,
+    pub theirs: Vec<String>,
+}
+
+/// The clashes in a file's text. An unfinished region at the end is
+/// dropped.
+pub fn clashes(text: &str) -> Vec<Clash> {
+    enum In {
+        Outside,
+        Ours,
+        Base,
+        Theirs,
+    }
+    // Git's markers are 7 characters, then a space and a label, or nothing.
+    let marker = |line: &str, c: char| {
+        line.strip_prefix(&c.to_string().repeat(7))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(' '))
+    };
+    let mut out = Vec::new();
+    let mut state = In::Outside;
+    let mut current = Clash {
+        line: 0,
+        ours: Vec::new(),
+        theirs: Vec::new(),
+    };
+    for (i, line) in text.lines().enumerate() {
+        state = match state {
+            In::Outside if marker(line, '<') => {
+                current = Clash {
+                    line: i + 1,
+                    ours: Vec::new(),
+                    theirs: Vec::new(),
+                };
+                In::Ours
+            }
+            In::Outside => In::Outside,
+            In::Ours | In::Base if line.trim_end() == "=======" => In::Theirs,
+            In::Ours if marker(line, '|') => In::Base,
+            In::Ours => {
+                current.ours.push(line.to_owned());
+                In::Ours
+            }
+            In::Base => In::Base,
+            In::Theirs if marker(line, '>') => {
+                out.push(std::mem::replace(
+                    &mut current,
+                    Clash {
+                        line: 0,
+                        ours: Vec::new(),
+                        theirs: Vec::new(),
+                    },
+                ));
+                In::Outside
+            }
+            In::Theirs => {
+                current.theirs.push(line.to_owned());
+                In::Theirs
+            }
+        };
+    }
+    out
 }
