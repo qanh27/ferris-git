@@ -55,6 +55,15 @@ impl Repository {
             .any(|key| config.string(key.as_str()).is_some())
     }
 
+    /// One commit's full message, without the tree diff `commit` does.
+    pub fn message(&self, id: Oid) -> Result<String> {
+        let repo = self.local();
+        let commit = repo.find_commit(id).map_err(|_| GitError::NotFound {
+            what: format!("commit {id}"),
+        })?;
+        Ok(commit.message_raw_sloppy().to_string())
+    }
+
     /// Full message and changed files for one commit. Changes are against the
     /// first parent (the root commit diffs against the empty tree), with rename
     /// detection as configured for the repository (`diff.renames`, default on).
@@ -168,6 +177,11 @@ mod tests {
         assert_eq!(d.summary.summary, "Merge branch 'feature/graph-lanes'");
         assert!(d.summary.is_merge());
         assert!(d.message.starts_with("Merge branch"));
+        assert_eq!(
+            repo.message(merge).unwrap(),
+            d.message,
+            "same message, no diff"
+        );
     }
 
     #[test]
