@@ -192,6 +192,17 @@ fn rows(file: &FileDiff, words: bool) -> Vec<Row> {
     out
 }
 
+/// Highlighted blobs kept for flipping between files. Each holds a span
+/// list per line, so a long session must not keep them all.
+const SPANS_KEPT: usize = 32;
+
+/// Past `SPANS_KEPT`, keep only the open file's blobs.
+fn evict<V>(spans: &mut HashMap<Oid, V>, open: &[Option<Oid>]) {
+    if spans.len() > SPANS_KEPT {
+        spans.retain(|id, _| open.contains(&Some(*id)));
+    }
+}
+
 pub struct DiffView {
     file: Option<Arc<FileDiff>>,
     rows: Arc<Vec<Row>>,
@@ -459,8 +470,10 @@ impl DiffView {
         if file.binary || file.hunks.is_empty() || self.is_held_back() {
             return;
         }
+        let ids = [file.old_id, file.new_id];
+        evict(&mut self.spans, &ids);
         let path: PathBuf = file.path().cloned().unwrap_or_default();
-        for id in [file.old_id, file.new_id].into_iter().flatten() {
+        for id in ids.into_iter().flatten() {
             if self.spans.contains_key(&id) || !self.pending.insert(id) {
                 continue;
             }
@@ -1074,6 +1087,20 @@ impl Render for DiffView {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn the_highlight_cache_keeps_only_the_open_file_once_full() {
+        use ferris_core::Oid;
+        let id = |n: u8| Oid::from_hex(format!("{n:040x}").as_bytes()).unwrap();
+        let mut spans: std::collections::HashMap<Oid, ()> =
+            (0..=super::SPANS_KEPT as u8).map(|n| (id(n), ())).collect();
+        let open = [Some(id(3)), None];
+        super::evict(&mut spans, &open);
+        assert_eq!(spans.keys().copied().collect::<Vec<_>>(), [id(3)]);
+        spans.extend((10..20).map(|n| (id(n), ())));
+        super::evict(&mut spans, &open);
+        assert_eq!(spans.len(), 11, "under the cap, nothing goes");
+    }
+
     // Not `super::*`: gpui_kit's `test` macro would shadow `#[test]`.
     use std::cell::RefCell;
     use std::rc::Rc;
