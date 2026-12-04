@@ -434,6 +434,11 @@ impl RepoService {
         self.inner.repo.identity()
     }
 
+    /// Whether the repository says how `git pull` joins diverged branches.
+    pub fn pull_is_configured(&self) -> bool {
+        self.inner.repo.pull_is_configured()
+    }
+
     /// Every git command run for this repository, oldest first.
     pub fn command_log(&self) -> Vec<CommandLogEntry> {
         self.inner.repo.command_log()
