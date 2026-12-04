@@ -1,0 +1,384 @@
+//! The sidebar's ref sections: BRANCHES (a line legend), REMOTES, TAGS and
+//! STASHES. Building the rows is plain data, so it is tested without a window;
+//! `RepoView` renders them.
+
+use std::collections::HashSet;
+
+use ferris_core::{Oid, RefInfo, RefKind, StashInfo};
+
+/// What a ref row's swatch looks like.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Swatch {
+    /// Filled in a line ink (local branch whose tip is in the list).
+    Line(usize),
+    /// Outlined `rule`: a local branch whose tip is not in the list.
+    Missing,
+    Remote,
+    Tag,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Row {
+    Section(&'static str),
+    Folder {
+        /// Unique key for collapsing, e.g. "b/feature" or "r/origin".
+        key: String,
+        name: String,
+        depth: usize,
+        open: bool,
+    },
+    Ref {
+        /// The leaf name shown (`login` under a `feature` folder).
+        name: String,
+        /// The ref's short name (`feature/login`, `origin/main`).
+        full: String,
+        target: Oid,
+        depth: usize,
+        swatch: Swatch,
+        current: bool,
+        note: Option<String>,
+    },
+    Stash {
+        index: usize,
+        message: String,
+    },
+}
+
+/// What double-clicking a ref row does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Open {
+    /// Check out this local branch.
+    Checkout(String),
+    /// Make a local branch tracking this remote branch, and check it out.
+    Track(String),
+}
+
+/// `full` is the row's short ref name; `locals` are the local branch names.
+/// The remote's local branch is its name without the remote (`origin/a/b`
+/// gives `a/b`).
+pub fn open_action(swatch: Swatch, full: &str, current: bool, locals: &[&str]) -> Option<Open> {
+    match swatch {
+        Swatch::Line(_) | Swatch::Missing if !current => Some(Open::Checkout(full.to_owned())),
+        Swatch::Remote => {
+            let (_, local) = full.split_once('/')?;
+            Some(if locals.contains(&local) {
+                Open::Checkout(local.to_owned())
+            } else {
+                Open::Track(full.to_owned())
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Input for [`rows`].
+pub struct Refs<'a> {
+    pub refs: &'a [RefInfo],
+    pub stashes: &'a [StashInfo],
+    /// Short name of the checked-out branch.
+    pub head_branch: Option<&'a str>,
+    /// Line ink index for a commit in the list, if it is loaded.
+    pub ink_of: &'a dyn Fn(&Oid) -> Option<usize>,
+    /// Folder keys the user closed.
+    pub closed: &'a HashSet<String>,
+}
+
+/// "2 ahead, 1 behind", "current" or "merged", in that priority.
+fn note(r: &RefInfo, current: bool) -> Option<String> {
+    if current {
+        return Some("current".into());
+    }
+    if let Some(u) = &r.upstream {
+        let parts: Vec<String> = [(u.ahead, "ahead"), (u.behind, "behind")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, w)| format!("{n} {w}"))
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(", "));
+        }
+    }
+    r.merged.then(|| "merged".into())
+}
+
+/// Fold `(name, ref)` pairs into folders by `/` prefix, appending rows.
+/// Names arrive sorted, so each folder's members are contiguous.
+fn fold<'r>(
+    items: &[(&str, &'r RefInfo)],
+    key: &str,
+    depth: usize,
+    closed: &HashSet<String>,
+    leaf: &dyn Fn(&str, &'r RefInfo, usize) -> Row,
+    out: &mut Vec<Row>,
+) {
+    let mut i = 0;
+    while i < items.len() {
+        let (name, r) = items[i];
+        match name.split_once('/') {
+            None => {
+                out.push(leaf(name, r, depth));
+                i += 1;
+            }
+            Some((folder, _)) => {
+                let end = items[i..]
+                    .iter()
+                    .position(|(n, _)| n.split_once('/').map(|(f, _)| f) != Some(folder))
+                    .map_or(items.len(), |p| i + p);
+                let child_key = format!("{key}/{folder}");
+                let open = !closed.contains(&child_key);
+                out.push(Row::Folder {
+                    key: child_key.clone(),
+                    name: folder.to_owned(),
+                    depth,
+                    open,
+                });
+                if open {
+                    let inner: Vec<(&str, &RefInfo)> = items[i..end]
+                        .iter()
+                        .map(|(n, r)| (&n[folder.len() + 1..], *r))
+                        .collect();
+                    fold(&inner, &child_key, depth + 1, closed, leaf, out);
+                }
+                i = end;
+            }
+        }
+    }
+}
+
+pub fn rows(input: &Refs<'_>) -> Vec<Row> {
+    let mut out = vec![Row::Section("BRANCHES")];
+    let local: Vec<(&str, &RefInfo)> = input
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::LocalBranch)
+        .map(|r| (r.short_name.as_str(), r))
+        .collect();
+    let leaf_local = |name: &str, r: &RefInfo, depth| {
+        let current = input.head_branch == Some(r.short_name.as_str());
+        Row::Ref {
+            name: name.to_owned(),
+            full: r.short_name.clone(),
+            target: r.target,
+            depth,
+            swatch: (input.ink_of)(&r.target).map_or(Swatch::Missing, Swatch::Line),
+            current,
+            note: note(r, current),
+        }
+    };
+    fold(&local, "b", 0, input.closed, &leaf_local, &mut out);
+
+    let remotes: Vec<&RefInfo> = input
+        .refs
+        .iter()
+        .filter(|r| matches!(r.kind, RefKind::RemoteBranch { .. }))
+        .collect();
+    if !remotes.is_empty() {
+        out.push(Row::Section("REMOTES"));
+        // Every remote branch name is "<remote>/<branch>", so folding the
+        // short names gives one folder per remote.
+        let items: Vec<(&str, &RefInfo)> = remotes
+            .iter()
+            .map(|r| (r.short_name.as_str(), *r))
+            .collect();
+        let leaf = |name: &str, r: &RefInfo, depth| Row::Ref {
+            name: name.to_owned(),
+            full: r.short_name.clone(),
+            target: r.target,
+            depth,
+            swatch: Swatch::Remote,
+            current: false,
+            note: None,
+        };
+        fold(&items, "r", 0, input.closed, &leaf, &mut out);
+    }
+
+    let tags: Vec<&RefInfo> = input
+        .refs
+        .iter()
+        .filter(|r| r.kind == RefKind::Tag)
+        .collect();
+    if !tags.is_empty() {
+        out.push(Row::Section("TAGS"));
+        out.extend(tags.iter().map(|r| Row::Ref {
+            name: r.short_name.clone(),
+            full: r.short_name.clone(),
+            target: r.target,
+            depth: 0,
+            swatch: Swatch::Tag,
+            current: false,
+            note: None,
+        }));
+    }
+
+    if !input.stashes.is_empty() {
+        out.push(Row::Section("STASHES"));
+        out.extend(input.stashes.iter().map(|s| Row::Stash {
+            index: s.index,
+            message: s.message.clone(),
+        }));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::{Refs, Row, rows};
+    use ferris_core::{Oid, RefInfo, RefKind, StashInfo, Upstream};
+
+    fn oid(b: u8) -> Oid {
+        Oid::from_hex(format!("{b:02x}").repeat(20).as_bytes()).unwrap()
+    }
+
+    fn r(name: &str, kind: RefKind, target: u8) -> RefInfo {
+        RefInfo {
+            name: name.into(),
+            short_name: name.into(),
+            kind,
+            target: oid(target),
+            upstream: None,
+            merged: false,
+        }
+    }
+
+    /// One line per row: indentation, then a compact description.
+    fn render(rows: &[Row]) -> Vec<String> {
+        rows.iter()
+            .map(|row| match row {
+                Row::Section(s) => s.to_string(),
+                Row::Folder {
+                    name, depth, open, ..
+                } => format!(
+                    "{}{} {name}/",
+                    "  ".repeat(*depth),
+                    if *open { "v" } else { ">" }
+                ),
+                Row::Ref {
+                    name,
+                    depth,
+                    swatch,
+                    note,
+                    ..
+                } => format!(
+                    "{}{name} [{swatch:?}]{}",
+                    "  ".repeat(*depth),
+                    note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()
+                ),
+                Row::Stash { index, message } => format!("stash@{{{index}}} {message}"),
+            })
+            .collect()
+    }
+
+    fn refs() -> Vec<RefInfo> {
+        let remote = || RefKind::RemoteBranch {
+            remote: "origin".into(),
+        };
+        let mut main = r("main", RefKind::LocalBranch, 1);
+        main.upstream = Some(Upstream {
+            name: "refs/remotes/origin/main".into(),
+            ahead: 2,
+            behind: 1,
+        });
+        let mut done = r("feature/done", RefKind::LocalBranch, 3);
+        done.merged = true;
+        vec![
+            r("dev", RefKind::LocalBranch, 4),
+            done,
+            r("feature/ui/tabs", RefKind::LocalBranch, 2),
+            main,
+            r("origin/feature/x", remote(), 5),
+            r("origin/main", remote(), 1),
+            r("v1.0", RefKind::Tag, 1),
+        ]
+    }
+
+    #[test]
+    fn sections_folders_and_notes() {
+        let refs = refs();
+        let stashes = [StashInfo {
+            index: 0,
+            message: "On main: wip".into(),
+            target: oid(9),
+        }];
+        let ink = |id: &Oid| (*id != oid(4)).then_some(1);
+        let closed = HashSet::new();
+        let out = rows(&Refs {
+            refs: &refs,
+            stashes: &stashes,
+            head_branch: Some("dev"),
+            ink_of: &ink,
+            closed: &closed,
+        });
+        assert_eq!(
+            render(&out),
+            [
+                "BRANCHES",
+                "dev [Missing] (current)",
+                "v feature/",
+                "  done [Line(1)] (merged)",
+                "  v ui/",
+                "    tabs [Line(1)]",
+                "main [Line(1)] (2 ahead, 1 behind)",
+                "REMOTES",
+                "v origin/",
+                "  v feature/",
+                "    x [Remote]",
+                "  main [Remote]",
+                "TAGS",
+                "v1.0 [Tag]",
+                "STASHES",
+                "stash@{0} On main: wip",
+            ]
+        );
+    }
+
+    #[test]
+    fn closed_folders_hide_children_and_empty_sections_hide() {
+        let refs = refs();
+        let ink = |_: &Oid| Some(0);
+        let closed: HashSet<String> = ["b/feature".to_owned(), "r/origin".to_owned()].into();
+        let out = rows(&Refs {
+            refs: &refs[..4],
+            stashes: &[],
+            head_branch: None,
+            ink_of: &ink,
+            closed: &closed,
+        });
+        assert_eq!(
+            render(&out),
+            [
+                "BRANCHES",
+                "dev [Line(0)]",
+                "> feature/",
+                "main [Line(0)] (2 ahead, 1 behind)",
+            ]
+        );
+        assert!(matches!(&out[2], Row::Folder { key, .. } if key == "b/feature"));
+    }
+
+    #[test]
+    fn double_click_checks_out_or_tracks() {
+        use super::{Open, Swatch, open_action};
+        let locals = ["main", "feature/a"];
+        assert_eq!(
+            open_action(Swatch::Line(0), "feature/a", false, &locals),
+            Some(Open::Checkout("feature/a".into()))
+        );
+        assert_eq!(
+            open_action(Swatch::Line(0), "main", true, &locals),
+            None,
+            "current"
+        );
+        assert_eq!(
+            open_action(Swatch::Remote, "origin/feature/a", false, &locals),
+            Some(Open::Checkout("feature/a".into())),
+            "a local branch of that name exists"
+        );
+        assert_eq!(
+            open_action(Swatch::Remote, "origin/feature/b", false, &locals),
+            Some(Open::Track("origin/feature/b".into()))
+        );
+        assert_eq!(open_action(Swatch::Tag, "v1.0", false, &locals), None);
+    }
+}

@@ -1,0 +1,42 @@
+[package]
+name = "ferris-app"
+description = "The ferris-git desktop app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferris-core.workspace = true
+ferris-diff.workspace = true
+ferris-graph.workspace = true
+ferris-service.workspace = true
+gpui-kit.workspace = true
+anyhow.workspace = true
+crossbeam-channel.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+directories.workspace = true
+syntect.workspace = true
+image = { workspace = true, optional = true }
+
+[features]
+# Lets the app save a PNG of its window: FERRIS_SNAPSHOT=out.png cargo run -p ferris-app --features snapshot
+snapshot = ["gpui-kit/test-support", "dep:image"]
+
+[[bin]]
+name = "ferris-git"
+path = "src/main.rs"
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }
+ferris-core.workspace = true
+ferris-testutil = { path = "../ferris-testutil" }

@@ -1,0 +1,132 @@
+---
+source: crates/ferris-git/src/write/op.rs
+expression: text
+---
+Stage src/main.rs
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- src/main.rs
+Stage 3 files
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- a.txt b.txt 'dir with space/c.txt'
+Stage all changes
+    git -c color.ui=false -c core.quotePath=false add -A
+Unstage src/main.rs
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs reset -q -- src/main.rs
+Unstage all changes
+    git -c color.ui=false -c core.quotePath=false reset -q
+Stop tracking 3 files
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs rm --cached -r -q -- a.txt b.txt 'dir with space/c.txt'
+Stop tracking every file
+    git -c color.ui=false -c core.quotePath=false rm --cached -r -q -- .
+Commit "Fix the parser"
+    git -c color.ui=false -c core.quotePath=false commit -F -
+Amend the last commit: "Fix the parser" (signed off, hooks skipped)
+    git -c color.ui=false -c core.quotePath=false commit -F - --amend --signoff --no-verify
+Commit "Fix the parser" (hooks skipped)
+    git -c color.ui=false -c core.quotePath=false commit -F - --no-verify
+Back up src/main.rs
+    git -c color.ui=false -c core.quotePath=false hash-object -w --no-filters -- src/main.rs
+Discard changes to 2 files
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs checkout -q -- a.txt b.txt
+Delete src/main.rs
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs clean -f -q -- src/main.rs
+Stage selected lines in src/main.rs
+    git -c color.ui=false -c core.quotePath=false apply --cached --recount -
+Unstage selected lines in src/main.rs
+    git -c color.ui=false -c core.quotePath=false apply --cached --reverse --recount -
+Discard selected lines in src/main.rs
+    git -c color.ui=false -c core.quotePath=false apply --reverse --recount -
+Create branch feature/login and check it out
+    git -c color.ui=false -c core.quotePath=false switch -q -c feature/login
+Create branch fix from 1a2b3c4
+    git -c color.ui=false -c core.quotePath=false branch fix 1a2b3c4
+Check out main
+    git -c color.ui=false -c core.quotePath=false checkout -q main --
+Rename branch fix to hotfix
+    git -c color.ui=false -c core.quotePath=false branch -m fix hotfix
+Delete branch old
+    git -c color.ui=false -c core.quotePath=false branch -d old
+Delete branch old, including commits on no other branch
+    git -c color.ui=false -c core.quotePath=false branch -D old
+Make main track origin/main
+    git -c color.ui=false -c core.quotePath=false branch --set-upstream-to=origin/main main
+Stop main tracking its upstream
+    git -c color.ui=false -c core.quotePath=false branch --unset-upstream main
+Check out origin/feature as a local branch
+    git -c color.ui=false -c core.quotePath=false switch -q --track origin/feature
+Stash changes
+    git -c color.ui=false -c core.quotePath=false stash push -q
+Stash changes: "WIP login"
+    git -c color.ui=false -c core.quotePath=false stash push -q --include-untracked --keep-index -m 'WIP login'
+Apply stash@{0}, keeping staged changes staged
+    git -c color.ui=false -c core.quotePath=false stash apply --index stash@{0}
+Pop stash@{1}
+    git -c color.ui=false -c core.quotePath=false stash pop stash@{1}
+Drop stash@{2}
+    git -c color.ui=false -c core.quotePath=false stash drop -q stash@{2}
+Create branch rescued from stash@{0}
+    git -c color.ui=false -c core.quotePath=false stash branch rescued stash@{0}
+Create tag v1.0
+    git -c color.ui=false -c core.quotePath=false tag v1.0
+Create annotated tag v1.1 at 1a2b3c4
+    git -c color.ui=false -c core.quotePath=false tag -a v1.1 -F - 1a2b3c4
+Delete tag v1.0
+    git -c color.ui=false -c core.quotePath=false tag -d v1.0
+Push tag v1.0 to origin
+    git -c color.ui=false -c core.quotePath=false push origin refs/tags/v1.0
+Delete tag v1.0 from origin
+    git -c color.ui=false -c core.quotePath=false push origin --delete refs/tags/v1.0
+Add remote upstream (git@github.com:org/repo.git)
+    git -c color.ui=false -c core.quotePath=false remote add upstream git@github.com:org/repo.git
+Point remote upstream at https://github.com/org/repo.git
+    git -c color.ui=false -c core.quotePath=false remote set-url upstream https://github.com/org/repo.git
+Remove remote upstream
+    git -c color.ui=false -c core.quotePath=false remote remove upstream
+Fetch from origin
+    git -c color.ui=false -c core.quotePath=false fetch --progress origin
+Fetch from all remotes, pruning deleted branches
+    git -c color.ui=false -c core.quotePath=false fetch --progress --prune --all
+Push feature/login to origin and track it
+    git -c color.ui=false -c core.quotePath=false push --progress --set-upstream origin refs/heads/feature/login:refs/heads/feature/login
+Force-push main to origin with all tags
+    git -c color.ui=false -c core.quotePath=false push --progress --tags --force-with-lease --force-if-includes origin refs/heads/main:refs/heads/main
+Pull
+    git -c color.ui=false -c core.quotePath=false pull --progress
+Pull, merging
+    git -c color.ui=false -c core.quotePath=false pull --progress --no-rebase
+Pull, rebasing local commits
+    git -c color.ui=false -c core.quotePath=false pull --progress --rebase
+Pull, fast-forward only
+    git -c color.ui=false -c core.quotePath=false pull --progress --ff-only
+Cherry-pick 0123456 onto the current branch
+    git -c color.ui=false -c core.quotePath=false cherry-pick 0123456789abcdef0123456789abcdef01234567
+Revert 0123456 with a new commit
+    git -c color.ui=false -c core.quotePath=false revert --no-edit 0123456789abcdef0123456789abcdef01234567
+Check out 0123456 without a branch (detached HEAD)
+    git -c color.ui=false -c core.quotePath=false checkout -q --detach 0123456789abcdef0123456789abcdef01234567
+Resolve 2 files with our version
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs checkout --ours -- a.txt b.txt
+Resolve a.txt with their version
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs checkout --theirs -- a.txt
+Open a.txt in the merge tool
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs mergetool --no-prompt -- a.txt
+Open a.txt in the diff tool
+    git -c color.ui=false -c core.quotePath=false -c 'difftool.ferris.cmd=code --wait --diff "$LOCAL" "$REMOTE"' --literal-pathspecs difftool --no-prompt --tool=ferris --cached -- a.txt
+Reset the current branch to 0123456, keeping changes staged
+    git -c color.ui=false -c core.quotePath=false reset -q --soft 0123456789abcdef0123456789abcdef01234567
+Reset the current branch to 0123456, keeping changes unstaged
+    git -c color.ui=false -c core.quotePath=false reset -q --mixed 0123456789abcdef0123456789abcdef01234567
+Reset the current branch to 0123456, discarding changes
+    git -c color.ui=false -c core.quotePath=false reset -q --hard 0123456789abcdef0123456789abcdef01234567
+Merge feature/login into the current branch
+    git -c color.ui=false -c core.quotePath=false merge --no-edit feature/login
+Merge feature/login into the current branch with a merge commit
+    git -c color.ui=false -c core.quotePath=false merge --no-edit --no-ff feature/login
+Squash feature/login into staged changes
+    git -c color.ui=false -c core.quotePath=false merge --no-edit --squash feature/login
+Fast-forward the current branch to origin/main
+    git -c color.ui=false -c core.quotePath=false merge --no-edit --ff-only origin/main
+Continue the merge
+    git -c color.ui=false -c core.quotePath=false merge --continue
+Skip this step of the rebase
+    git -c color.ui=false -c core.quotePath=false rebase --skip
+Abort the patch series, restoring where it began
+    git -c color.ui=false -c core.quotePath=false am --abort

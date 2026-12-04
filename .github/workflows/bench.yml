@@ -1,0 +1,56 @@
+name: Bench
+
+# On demand only: Actions tab -> Bench -> Run workflow.
+on:
+  workflow_dispatch:
+    inputs:
+      base:
+        description: Ref to compare against (benched on the same runner)
+        default: main
+      max_regression:
+        description: Fail when a bench is slower than the base by more than this fraction
+        default: "0.20"
+
+env:
+  CARGO_TERM_COLOR: always
+  # git/git at a fixed release, so the numbers stay comparable.
+  BENCH_REPO_TAG: v2.47.0
+
+jobs:
+  history:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Clone git/git
+        run: |
+          # Commits and trees only: the benches never read file contents.
+          git clone --quiet --filter=blob:none --no-checkout --single-branch \
+            --branch "$BENCH_REPO_TAG" https://github.com/git/git.git "$RUNNER_TEMP/git"
+          git -C "$RUNNER_TEMP/git" branch --no-track bench "$BENCH_REPO_TAG^{commit}"
+          git -C "$RUNNER_TEMP/git" symbolic-ref HEAD refs/heads/bench
+          echo "FERRIS_BENCH_REPO=$RUNNER_TEMP/git" >> "$GITHUB_ENV"
+      - name: Bench the base
+        run: |
+          git worktree add --quiet "$RUNNER_TEMP/base" "origin/${{ inputs.base }}" \
+            || git worktree add --quiet "$RUNNER_TEMP/base" "${{ inputs.base }}"
+          if [ -f "$RUNNER_TEMP/base/crates/ferris-service/benches/history.rs" ]; then
+            (cd "$RUNNER_TEMP/base" && CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
+              cargo bench -p ferris-service --bench history)
+            CARGO_TARGET_DIR="$RUNNER_TEMP/base-target" \
+              python3 scripts/bench-compare.py save "$RUNNER_TEMP/base.json"
+          else
+            echo "The base has no history bench; comparing with the stored baseline instead."
+            cp crates/ferris-service/benches/baseline.json "$RUNNER_TEMP/base.json"
+          fi
+      - name: Bench this ref
+        run: cargo bench -p ferris-service --bench history
+      - name: Compare
+        run: |
+          python3 scripts/bench-compare.py check "$RUNNER_TEMP/base.json" \
+            --max-regression "${{ inputs.max_regression }}"

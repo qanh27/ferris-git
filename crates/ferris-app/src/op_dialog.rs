@@ -1,0 +1,799 @@
+//! The toolbar's action dialogs: Pull, Push, New branch, Stash. Each turns
+//! its fields and options into one `GitOp`; what they do is in `build`.
+
+use ferris_service::{GitOp, MergeMode, PullMode};
+use gpui_kit::base::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
+use crate::commit_form::CommitForm;
+use crate::controls::check_mark;
+use crate::fonts;
+use crate::theme::{self, Theme, metrics};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DialogKind {
+    Pull {
+        branch: String,
+        upstream: String,
+        behind: u32,
+    },
+    Push {
+        branch: String,
+        remote: String,
+        /// `origin/main`, when the branch has one.
+        upstream: Option<String>,
+        ahead: u32,
+    },
+    Branch {
+        from: String,
+        at: String,
+        existing: Vec<String>,
+        /// Where the branch starts; `None` for HEAD.
+        start: Option<String>,
+    },
+    Stash {
+        changes: usize,
+    },
+    Merge {
+        /// The current branch.
+        into: String,
+        /// Branches that can be merged in (local and remote, not `into`).
+        branches: Vec<String>,
+        /// Filled in when opened from a branch's menu.
+        preset: Option<String>,
+    },
+    Tag {
+        /// "From 3f2a1c9 Fix the parser".
+        context: String,
+        /// The commit, as a full id.
+        target: String,
+        existing: Vec<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpDialogEvent {
+    Run(GitOp),
+    /// A force push: ask once more before running it.
+    ConfirmForce(GitOp),
+    Cancelled,
+}
+
+impl EventEmitter<OpDialogEvent> for OpDialog {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opt {
+    Track,
+    Tags,
+    Force,
+    Checkout,
+    Untracked,
+    KeepIndex,
+}
+
+const PULL_MODES: [(PullMode, &str); 4] = [
+    (PullMode::Configured, "As set for this repository"),
+    (PullMode::Merge, "Merge"),
+    (PullMode::Rebase, "Rebase my commits on top"),
+    (PullMode::FastForwardOnly, "Fast-forward only"),
+];
+
+const MERGE_MODES: [(MergeMode, &str); 4] = [
+    (
+        MergeMode::Default,
+        "Fast-forward when possible, else a merge commit",
+    ),
+    (MergeMode::NoFastForward, "Always make a merge commit"),
+    (
+        MergeMode::Squash,
+        "Squash into staged changes, to commit yourself",
+    ),
+    (MergeMode::FastForwardOnly, "Fast-forward only"),
+];
+
+/// The radio choices a dialog offers, with their heading.
+fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<&'static str>)> {
+    match kind {
+        DialogKind::Pull { .. } => Some((
+            "How to bring in their commits",
+            PULL_MODES.iter().map(|m| m.1).collect(),
+        )),
+        DialogKind::Merge { .. } => {
+            Some(("How to merge", MERGE_MODES.iter().map(|m| m.1).collect()))
+        }
+        _ => None,
+    }
+}
+
+/// Why a branch (or tag: `noun`) name can't be used, or `None` when it can.
+fn name_problem(name: &str, existing: &[String], noun: &str) -> Option<String> {
+    if name.starts_with('-') || name.chars().any(char::is_whitespace) {
+        return Some("Names can't start with '-' or contain spaces".to_owned());
+    }
+    let bad = name.contains("..")
+        || name.contains("@{")
+        || name.ends_with('/')
+        || name.ends_with(".lock")
+        || name.ends_with('.')
+        || name.starts_with('/')
+        || name.contains("//")
+        || name
+            .chars()
+            .any(|c| c.is_control() || "~^:?*[\\".contains(c));
+    if bad {
+        return Some("That name isn't allowed in Git".to_owned());
+    }
+    existing
+        .iter()
+        .any(|b| b == name)
+        .then(|| format!("A {noun} named {name} already exists"))
+}
+
+/// What the dialog would run: `Ok(op)`, or `Err(message)` when the action
+/// button is disabled (`None`: nothing to say, e.g. an empty name).
+fn build(
+    kind: &DialogKind,
+    text: &str,
+    opts: &[(Opt, String, bool)],
+    choice: usize,
+) -> Result<GitOp, Option<String>> {
+    let on = |o: Opt| opts.iter().any(|(k, _, v)| *k == o && *v);
+    Ok(match kind {
+        DialogKind::Pull { .. } => GitOp::Pull {
+            mode: PULL_MODES.get(choice).map_or(PullMode::Configured, |m| m.0),
+        },
+        DialogKind::Push { branch, remote, .. } => GitOp::Push {
+            remote: remote.clone(),
+            branch: branch.clone(),
+            set_upstream: on(Opt::Track),
+            tags: on(Opt::Tags),
+            force: on(Opt::Force),
+        },
+        DialogKind::Branch {
+            existing, start, ..
+        } => {
+            let name = text.trim();
+            if name.is_empty() {
+                return Err(None);
+            }
+            if let Some(why) = name_problem(name, existing, "branch") {
+                return Err(Some(why));
+            }
+            GitOp::CreateBranch {
+                name: name.to_owned(),
+                start: start.clone(),
+                checkout: on(Opt::Checkout),
+            }
+        }
+        DialogKind::Merge { into, branches, .. } => {
+            let name = text.trim();
+            if name.is_empty() {
+                return Err(None);
+            }
+            if name == into {
+                return Err(Some(format!("{name} is the branch you're on")));
+            }
+            if !branches.iter().any(|b| b == name) {
+                return Err(Some(format!("No branch named {name}")));
+            }
+            GitOp::Merge {
+                branch: name.to_owned(),
+                mode: MERGE_MODES.get(choice).map_or(MergeMode::Default, |m| m.0),
+            }
+        }
+        DialogKind::Tag {
+            target, existing, ..
+        } => {
+            let name = text.trim();
+            if name.is_empty() {
+                return Err(None);
+            }
+            if let Some(why) = name_problem(name, existing, "tag") {
+                return Err(Some(why));
+            }
+            GitOp::CreateTag {
+                name: name.to_owned(),
+                target: Some(target.clone()),
+                message: None,
+            }
+        }
+        DialogKind::Stash { .. } => GitOp::StashPush {
+            message: text.trim().to_owned(),
+            include_untracked: on(Opt::Untracked),
+            keep_index: on(Opt::KeepIndex),
+        },
+    })
+}
+
+fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
+    match kind {
+        DialogKind::Pull { .. } => vec![],
+        DialogKind::Push {
+            branch,
+            remote,
+            upstream,
+            ..
+        } => {
+            let target = upstream
+                .clone()
+                .unwrap_or_else(|| format!("{remote}/{branch}"));
+            let mut v = Vec::new();
+            if upstream.is_none() {
+                v.push((Opt::Track, format!("Track {target}"), true));
+            }
+            v.push((Opt::Tags, "Push all tags".to_owned(), false));
+            v.push((
+                Opt::Force,
+                format!("Force push (only if {target} is still where I last fetched it)"),
+                false,
+            ));
+            v
+        }
+        DialogKind::Branch { .. } => vec![(Opt::Checkout, "Check it out".to_owned(), true)],
+        DialogKind::Tag { .. } | DialogKind::Merge { .. } => vec![],
+        DialogKind::Stash { .. } => vec![
+            (Opt::Untracked, "Include untracked files".to_owned(), true),
+            (
+                Opt::KeepIndex,
+                "Keep staged changes staged".to_owned(),
+                false,
+            ),
+        ],
+    }
+}
+
+fn plural(n: usize, one: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {one}s")
+    }
+}
+
+impl DialogKind {
+    fn title(&self) -> String {
+        match self {
+            DialogKind::Pull { .. } => "Pull".to_owned(),
+            DialogKind::Push { branch, .. } => format!("Push {branch}"),
+            DialogKind::Branch { .. } => "New branch".to_owned(),
+            DialogKind::Stash { .. } => "Stash changes".to_owned(),
+            DialogKind::Tag { .. } => "New tag".to_owned(),
+            DialogKind::Merge { .. } => "Merge".to_owned(),
+        }
+    }
+
+    fn context(&self) -> String {
+        match self {
+            DialogKind::Pull {
+                branch,
+                upstream,
+                behind,
+            } => {
+                let mut s = format!("Into {branch} from {upstream}");
+                if *behind > 0 {
+                    s.push_str(&format!(", {behind} behind"));
+                }
+                s
+            }
+            DialogKind::Push {
+                remote,
+                upstream,
+                ahead,
+                ..
+            } => {
+                let mut s = format!("To {remote}");
+                if upstream.is_some() && *ahead > 0 {
+                    s.push_str(&format!(", {ahead} ahead"));
+                }
+                s
+            }
+            // A commit names itself in `from`, with no `at`.
+            DialogKind::Branch { from, at, .. } if at.is_empty() => format!("From {from}"),
+            DialogKind::Branch { from, at, .. } => format!("From {from} at {at}"),
+            DialogKind::Tag { context, .. } => context.clone(),
+            DialogKind::Merge { into, .. } => format!("Into {into}"),
+            DialogKind::Stash { changes } => plural(*changes, "changed file"),
+        }
+    }
+
+    fn field(&self) -> Option<&'static str> {
+        match self {
+            DialogKind::Branch { .. } | DialogKind::Tag { .. } => Some("Name"),
+            DialogKind::Merge { .. } => Some("Branch"),
+            DialogKind::Stash { .. } => Some("Message (optional)"),
+            _ => None,
+        }
+    }
+
+    fn action(&self) -> &'static str {
+        match self {
+            DialogKind::Pull { .. } => "Pull",
+            DialogKind::Push { .. } => "Push",
+            DialogKind::Branch { .. } => "Create branch",
+            DialogKind::Stash { .. } => "Stash",
+            DialogKind::Tag { .. } => "Create tag",
+            DialogKind::Merge { .. } => "Merge",
+        }
+    }
+}
+
+pub struct OpDialog {
+    kind: DialogKind,
+    input: Option<Entity<InputState>>,
+    opts: Vec<(Opt, String, bool)>,
+    choice: usize,
+    cancel: FocusHandle,
+    ok: FocusHandle,
+    _sub: Option<Subscription>,
+}
+
+impl OpDialog {
+    pub fn new(kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let preset = match &kind {
+            DialogKind::Merge { preset, .. } => preset.clone(),
+            _ => None,
+        };
+        let input = kind.field().map(|_| {
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx);
+                if let Some(value) = preset {
+                    state.set_value(value, window, cx);
+                }
+                state
+            })
+        });
+        let sub = input.as_ref().map(|input| {
+            cx.subscribe(input, |this: &mut Self, _, e: &InputEvent, cx| match e {
+                InputEvent::PressEnter { .. } => this.submit(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            })
+        });
+        Self {
+            opts: options(&kind),
+            kind,
+            input,
+            choice: 0,
+            cancel: cx.focus_handle().tab_index(0).tab_stop(true),
+            ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            _sub: sub,
+        }
+    }
+
+    /// The field, or the action button when there is none.
+    pub fn initial_focus(&self, cx: &App) -> FocusHandle {
+        match &self.input {
+            Some(input) => input.read(cx).focus_handle(cx),
+            None => self.ok.clone(),
+        }
+    }
+
+    fn text(&self, cx: &App) -> String {
+        self.input
+            .as_ref()
+            .map(|i| i.read(cx).value().to_string())
+            .unwrap_or_default()
+    }
+
+    fn current(&self, cx: &App) -> Result<GitOp, Option<String>> {
+        build(&self.kind, &self.text(cx), &self.opts, self.choice)
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        if let Ok(op) = self.current(cx) {
+            cx.emit(match &op {
+                GitOp::Push { force: true, .. } => OpDialogEvent::ConfirmForce(op),
+                _ => OpDialogEvent::Run(op),
+            });
+        }
+    }
+
+    fn forcing(&self) -> bool {
+        self.opts.iter().any(|(k, _, v)| *k == Opt::Force && *v)
+    }
+}
+
+fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .track_focus(focus)
+        .h(px(28.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(metrics::RADIUS)
+        .border_2()
+        .border_color(transparent_black())
+        .focus_visible(|s| s.border_color(t.cobalt))
+        .cursor_pointer()
+        .child(label)
+}
+
+/// A radio: the checkbox's 16px box, round, with a dot when chosen.
+fn radio_mark(t: &Theme, chosen: bool) -> Div {
+    div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .when(chosen, |d| {
+            d.bg(t.cobalt)
+                .border_color(t.cobalt)
+                .child(div().size(px(6.)).rounded_full().bg(t.on_cobalt))
+        })
+        .when(!chosen, |d| d.bg(t.raised).border_color(t.rule))
+}
+
+fn option_row(t: &Theme, id: impl Into<ElementId>, mark: Div, label: String) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(2.))
+        .rounded(metrics::RADIUS)
+        .border_2()
+        .border_color(transparent_black())
+        .tab_index(0)
+        .cursor_pointer()
+        .focus_visible(|s| s.border_color(t.cobalt))
+        .text_color(t.text)
+        .child(mark)
+        .child(label)
+}
+
+impl Render for OpDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::current(cx);
+        let field_focused = self.input.as_ref().is_some_and(|i| {
+            let style = CommitForm::style(&t);
+            i.update(cx, |s, _| s.set_editor_style(style));
+            i.read(cx).focus_handle(cx).is_focused(window)
+        });
+        // Dev aid (snapshot builds): FERRIS_SNAPSHOT_CONFIRM=yes presses the
+        // action button, so a scripted run can push or pull.
+        if cfg!(feature = "snapshot")
+            && std::env::var("FERRIS_SNAPSHOT_CONFIRM").as_deref() == Ok("yes")
+        {
+            self.submit(cx);
+        }
+        let current = self.current(cx);
+        let enabled = current.is_ok();
+        // A disabled OK is skipped by Tab.
+        let _ = self.ok.clone().tab_stop(enabled);
+        let problem = current.err().flatten();
+        let force = self.forcing();
+        let action = if force {
+            "Force push…"
+        } else {
+            self.kind.action()
+        };
+        let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
+        div()
+            .id("op-scrim")
+            .key_context(CONFIRM_CONTEXT)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.bg.opacity(0.6))
+            .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(OpDialogEvent::Cancelled)))
+            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
+            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled)))
+            .child(
+                div()
+                    .id("op-card")
+                    .w(px(440.))
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.rule)
+                    .rounded(metrics::RADIUS)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .font(fonts::heading())
+                                    .text_size(px(16.))
+                                    .text_color(t.text)
+                                    .child(self.kind.title()),
+                            )
+                            .child(div().text_color(t.muted).child(self.kind.context())),
+                    )
+                    .when_some(
+                        self.kind.field().zip(self.input.clone()),
+                        |d, (name, input)| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(label(name))
+                                    .child(
+                                        CommitForm::field(&t, field_focused)
+                                            .h(px(32.))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().min_w_0().child(Input::new(&input)),
+                                            ),
+                                    )
+                                    .when_some(problem.clone(), |d, p| {
+                                        d.child(
+                                            div().text_size(px(12.)).text_color(t.danger).child(p),
+                                        )
+                                    }),
+                            )
+                        },
+                    )
+                    .when_some(choices(&self.kind), |d, (heading, modes)| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .child(label(heading))
+                                .children(modes.into_iter().enumerate().map(|(i, l)| {
+                                    option_row(
+                                        &t,
+                                        ("dialog-mode", i),
+                                        radio_mark(&t, self.choice == i),
+                                        l.to_owned(),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _: &ClickEvent, _, cx| {
+                                            this.choice = i;
+                                            cx.notify();
+                                        },
+                                    ))
+                                })),
+                        )
+                    })
+                    .when(!self.opts.is_empty(), |d| {
+                        d.child(div().flex().flex_col().gap(px(8.)).children(
+                            self.opts.iter().enumerate().map(|(i, (_, l, on))| {
+                                option_row(&t, ("op-opt", i), check_mark(&t, *on), l.clone())
+                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        if let Some(o) = this.opts.get_mut(i) {
+                                            o.2 = !o.2;
+                                        }
+                                        cx.notify();
+                                    }))
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(
+                                button(&t, "op-cancel", &self.cancel, "Cancel")
+                                    .bg(t.raised)
+                                    .border_color(t.rule)
+                                    .text_color(t.text)
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.emit(OpDialogEvent::Cancelled)
+                                    })),
+                            )
+                            .child(
+                                button(&t, "op-ok", &self.ok, action)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .map(|b| match (enabled, force) {
+                                        // As the commit form's disabled Commit.
+                                        (false, _) => b
+                                            .bg(transparent_black())
+                                            .border_color(t.rule)
+                                            .text_color(t.faint)
+                                            .cursor_default(),
+                                        (true, true) => b.bg(t.danger).text_color(t.on_cobalt),
+                                        (true, false) => {
+                                            b.bg(t.primary_bg).text_color(t.primary_fg)
+                                        }
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ferris_service::{GitOp, MergeMode, PullMode};
+
+    use super::{DialogKind, Opt, build, choices, name_problem, options};
+
+    fn set(opts: &mut [(Opt, String, bool)], o: Opt, v: bool) {
+        for x in opts.iter_mut().filter(|x| x.0 == o) {
+            x.2 = v;
+        }
+    }
+
+    #[test]
+    fn pull_uses_the_chosen_mode() {
+        let kind = DialogKind::Pull {
+            branch: "main".into(),
+            upstream: "origin/main".into(),
+            behind: 3,
+        };
+        assert_eq!(kind.context(), "Into main from origin/main, 3 behind");
+        for (i, mode) in [
+            PullMode::Configured,
+            PullMode::Merge,
+            PullMode::Rebase,
+            PullMode::FastForwardOnly,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(build(&kind, "", &[], i), Ok(GitOp::Pull { mode }));
+        }
+    }
+
+    #[test]
+    fn push_tracks_a_new_branch_and_force_is_opt_in() {
+        let new = DialogKind::Push {
+            branch: "topic".into(),
+            remote: "origin".into(),
+            upstream: None,
+            ahead: 0,
+        };
+        let mut opts = options(&new);
+        assert_eq!(opts[0].1, "Track origin/topic");
+        assert_eq!(
+            build(&new, "", &opts, 0),
+            Ok(GitOp::Push {
+                remote: "origin".into(),
+                branch: "topic".into(),
+                set_upstream: true,
+                tags: false,
+                force: false,
+            })
+        );
+        set(&mut opts, Opt::Force, true);
+        set(&mut opts, Opt::Tags, true);
+        assert!(matches!(
+            build(&new, "", &opts, 0),
+            Ok(GitOp::Push {
+                force: true,
+                tags: true,
+                ..
+            })
+        ));
+        let tracked = DialogKind::Push {
+            branch: "main".into(),
+            remote: "origin".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 2,
+        };
+        assert_eq!(tracked.context(), "To origin, 2 ahead");
+        assert!(options(&tracked).iter().all(|o| o.0 != Opt::Track));
+    }
+
+    #[test]
+    fn branch_names_are_checked_as_you_type() {
+        let kind = DialogKind::Branch {
+            from: "main".into(),
+            at: "a1b2c3d".into(),
+            existing: vec!["main".into(), "topic".into()],
+            start: None,
+        };
+        let opts = options(&kind);
+        assert_eq!(build(&kind, "  ", &opts, 0), Err(None));
+        assert_eq!(
+            build(&kind, "topic", &opts, 0),
+            Err(Some("A branch named topic already exists".into()))
+        );
+        assert_eq!(
+            build(&kind, "-x", &opts, 0),
+            Err(Some("Names can't start with '-' or contain spaces".into()))
+        );
+        for bad in ["a..b", "a~1", "x.lock", "a:b", "end/"] {
+            assert!(name_problem(bad, &[], "branch").is_some(), "{bad}");
+        }
+        assert_eq!(
+            build(&kind, " feature/login ", &opts, 0),
+            Ok(GitOp::CreateBranch {
+                name: "feature/login".into(),
+                start: None,
+                checkout: true,
+            })
+        );
+    }
+
+    #[test]
+    fn merge_picks_a_branch_and_a_mode() {
+        let kind = DialogKind::Merge {
+            into: "main".into(),
+            branches: vec!["main".into(), "side".into(), "origin/dev".into()],
+            preset: Some("side".into()),
+        };
+        assert_eq!(kind.title(), "Merge");
+        assert_eq!(kind.context(), "Into main");
+        assert_eq!(kind.field(), Some("Branch"));
+        let opts = options(&kind);
+        assert_eq!(build(&kind, "", &opts, 0), Err(None));
+        assert_eq!(
+            build(&kind, "main", &opts, 0),
+            Err(Some("main is the branch you're on".into()))
+        );
+        assert_eq!(
+            build(&kind, "nope", &opts, 0),
+            Err(Some("No branch named nope".into()))
+        );
+        assert_eq!(
+            build(&kind, " origin/dev ", &opts, 2),
+            Ok(GitOp::Merge {
+                branch: "origin/dev".into(),
+                mode: MergeMode::Squash,
+            })
+        );
+        assert_eq!(choices(&kind).unwrap().1.len(), 4);
+    }
+
+    #[test]
+    fn a_tag_at_a_commit() {
+        let kind = DialogKind::Tag {
+            context: "From 3f2a1c9 Fix the parser".into(),
+            target: "3f2a1c9aaaa".into(),
+            existing: vec!["v1".into()],
+        };
+        assert_eq!(kind.title(), "New tag");
+        assert_eq!(kind.context(), "From 3f2a1c9 Fix the parser");
+        assert_eq!(kind.action(), "Create tag");
+        let opts = options(&kind);
+        assert!(opts.is_empty());
+        assert_eq!(
+            build(&kind, "v1", &opts, 0),
+            Err(Some("A tag named v1 already exists".into()))
+        );
+        assert_eq!(
+            build(&kind, " v2 ", &opts, 0),
+            Ok(GitOp::CreateTag {
+                name: "v2".into(),
+                target: Some("3f2a1c9aaaa".into()),
+                message: None,
+            })
+        );
+        let from_commit = DialogKind::Branch {
+            from: "3f2a1c9 Fix the parser".into(),
+            at: String::new(),
+            existing: vec![],
+            start: Some("3f2a1c9aaaa".into()),
+        };
+        assert_eq!(from_commit.context(), "From 3f2a1c9 Fix the parser");
+    }
+
+    #[test]
+    fn stash_takes_message_and_options() {
+        let kind = DialogKind::Stash { changes: 1 };
+        assert_eq!(kind.context(), "1 changed file");
+        let mut opts = options(&kind);
+        set(&mut opts, Opt::KeepIndex, true);
+        assert_eq!(
+            build(&kind, " wip ", &opts, 0),
+            Ok(GitOp::StashPush {
+                message: "wip".into(),
+                include_untracked: true,
+                keep_index: true,
+            })
+        );
+    }
+}

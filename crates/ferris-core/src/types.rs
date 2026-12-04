@@ -1,0 +1,367 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+
+use crate::Oid;
+
+/// Seconds since the Unix epoch plus the author's UTC offset in seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Time {
+    pub seconds: i64,
+    pub offset: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Signature {
+    pub name: String,
+    pub email: String,
+    pub time: Time,
+}
+
+/// What the history list needs for one row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitSummary {
+    pub id: Oid,
+    pub parents: SmallVec<[Oid; 2]>,
+    pub author: Signature,
+    pub committer: Signature,
+    /// First line of the message.
+    pub summary: String,
+}
+
+impl CommitSummary {
+    pub fn is_merge(&self) -> bool {
+        self.parents.len() > 1
+    }
+}
+
+/// Full detail for the selected commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitDetail {
+    pub summary: CommitSummary,
+    pub message: String,
+    pub changes: Vec<FileChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileChange {
+    pub path: PathBuf,
+    pub status: ChangeKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChangeKind {
+    Added,
+    Modified,
+    Deleted,
+    Renamed { from: PathBuf },
+    Copied { from: PathBuf },
+    TypeChanged,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RefKind {
+    LocalBranch,
+    RemoteBranch { remote: String },
+    Tag,
+    Stash,
+    Head,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Upstream {
+    /// Full name, e.g. `refs/remotes/origin/main`.
+    pub name: String,
+    pub ahead: u32,
+    pub behind: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RefInfo {
+    /// Full name, e.g. `refs/heads/main`.
+    pub name: String,
+    /// Name to show, e.g. `main`, `origin/main`, `v1.0`.
+    pub short_name: String,
+    pub kind: RefKind,
+    /// Peeled commit id (annotated tags point at their commit).
+    pub target: Oid,
+    pub upstream: Option<Upstream>,
+    /// A local branch, other than the checked-out one, whose tip is reachable
+    /// from HEAD (`git branch --merged`).
+    #[serde(default)]
+    pub merged: bool,
+}
+
+/// One stash entry, newest first: `index` 0 is `stash@{0}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StashInfo {
+    pub index: usize,
+    /// The reflog message, e.g. "On main: WIP on main".
+    pub message: String,
+    pub target: Oid,
+}
+
+/// Where HEAD points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Head {
+    Branch {
+        name: String,
+        target: Oid,
+    },
+    /// A branch with no commits yet (fresh repo).
+    Unborn {
+        name: String,
+    },
+    Detached {
+        target: Oid,
+    },
+}
+
+/// State of one side (index or worktree) of a status entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FileState {
+    Unmodified,
+    Modified,
+    Added,
+    Deleted,
+    Renamed,
+    TypeChanged,
+    Untracked,
+    Conflicted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusEntry {
+    pub path: PathBuf,
+    pub index: FileState,
+    pub worktree: FileState,
+    pub renamed_from: Option<PathBuf>,
+    /// How a conflicted file conflicts; `None` for every other file.
+    #[serde(default)]
+    pub conflict: Option<ConflictKind>,
+}
+
+/// What each side did to a conflicted file, as `git status` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConflictKind {
+    BothModified,
+    BothAdded,
+    BothDeleted,
+    AddedByUs,
+    AddedByThem,
+    DeletedByUs,
+    DeletedByThem,
+}
+
+impl ConflictKind {
+    /// From porcelain's two-letter code (`UU`, `AA`, `DD`, `AU`, `UA`, `DU`, `UD`).
+    pub fn from_code(xy: &[u8]) -> Option<ConflictKind> {
+        Some(match xy {
+            b"UU" => ConflictKind::BothModified,
+            b"AA" => ConflictKind::BothAdded,
+            b"DD" => ConflictKind::BothDeleted,
+            b"AU" => ConflictKind::AddedByUs,
+            b"UA" => ConflictKind::AddedByThem,
+            b"DU" => ConflictKind::DeletedByUs,
+            b"UD" => ConflictKind::DeletedByThem,
+            _ => return None,
+        })
+    }
+
+    /// As `git status` writes it: "both modified", "deleted by them".
+    pub fn label(self) -> &'static str {
+        match self {
+            ConflictKind::BothModified => "both modified",
+            ConflictKind::BothAdded => "both added",
+            ConflictKind::BothDeleted => "both deleted",
+            ConflictKind::AddedByUs => "added by us",
+            ConflictKind::AddedByThem => "added by them",
+            ConflictKind::DeletedByUs => "deleted by us",
+            ConflictKind::DeletedByThem => "deleted by them",
+        }
+    }
+}
+
+/// An in-progress multi-step operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RepoState {
+    #[default]
+    Clean,
+    Merging,
+    Rebasing {
+        step: u32,
+        total: u32,
+    },
+    CherryPicking,
+    Reverting,
+    Bisecting,
+    ApplyingMailbox,
+}
+
+/// A file's content saved to the object database before a discard, so the
+/// discard can be undone byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Backup {
+    /// Relative to the working tree.
+    pub path: PathBuf,
+    /// The saved bytes, as an unreachable blob (kept until `git gc` prunes
+    /// unreachable objects, two weeks by default).
+    pub blob: Oid,
+    pub executable: bool,
+    /// Seconds since the Unix epoch.
+    pub saved_at: u64,
+    /// What was done, as the op describes it ("Discard changes to a.txt").
+    pub reason: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn oid(hex: &str) -> Oid {
+        Oid::from_hex(hex.as_bytes()).unwrap_or_else(|_| Oid::null(gix_hash::Kind::Sha1))
+    }
+
+    fn sig() -> Signature {
+        Signature {
+            name: "A".into(),
+            email: "a@x.invalid".into(),
+            time: Time {
+                seconds: 1_767_225_600,
+                offset: 3600,
+            },
+        }
+    }
+
+    fn round_trip<T: Serialize + for<'de> Deserialize<'de> + PartialEq + std::fmt::Debug>(v: &T) {
+        let json = serde_json::to_string(v).unwrap_or_default();
+        let back: Option<T> = serde_json::from_str(&json).ok();
+        assert_eq!(back.as_ref(), Some(v), "round trip failed: {json}");
+    }
+
+    #[test]
+    fn types_round_trip_through_serde() {
+        let a = oid("1111111111111111111111111111111111111111");
+        let b = oid("2222222222222222222222222222222222222222");
+        let summary = CommitSummary {
+            id: a,
+            parents: SmallVec::from_slice(&[b]),
+            author: sig(),
+            committer: sig(),
+            summary: "Add askpass helper".into(),
+        };
+        round_trip(&summary);
+        round_trip(&CommitDetail {
+            summary: summary.clone(),
+            message: "Add askpass helper\n\nBody".into(),
+            changes: vec![FileChange {
+                path: "a.rs".into(),
+                status: ChangeKind::Renamed {
+                    from: "b.rs".into(),
+                },
+            }],
+        });
+        round_trip(&RefInfo {
+            name: "refs/remotes/origin/main".into(),
+            short_name: "origin/main".into(),
+            kind: RefKind::RemoteBranch {
+                remote: "origin".into(),
+            },
+            target: a,
+            upstream: Some(Upstream {
+                name: "x".into(),
+                ahead: 2,
+                behind: 1,
+            }),
+            merged: false,
+        });
+        round_trip(&Head::Detached { target: a });
+        round_trip(&Head::Unborn {
+            name: "main".into(),
+        });
+        round_trip(&RepoState::Rebasing { step: 2, total: 5 });
+        round_trip(&StatusEntry {
+            path: "src/new.rs".into(),
+            index: FileState::Renamed,
+            worktree: FileState::Modified,
+            renamed_from: Some("src/old.rs".into()),
+            conflict: None,
+        });
+        round_trip(&Head::Unborn {
+            name: "main".into(),
+        });
+        round_trip(&StatusEntry {
+            path: "f".into(),
+            index: FileState::Added,
+            worktree: FileState::Modified,
+            renamed_from: None,
+            conflict: Some(ConflictKind::DeletedByUs),
+        });
+        round_trip(&RepoState::Rebasing { step: 2, total: 5 });
+    }
+
+    #[test]
+    fn merge_detection() {
+        let a = oid("1111111111111111111111111111111111111111");
+        let mut s = CommitSummary {
+            id: a,
+            parents: SmallVec::new(),
+            author: sig(),
+            committer: sig(),
+            summary: String::new(),
+        };
+        assert!(!s.is_merge());
+        s.parents = SmallVec::from_slice(&[a, a]);
+        assert!(s.is_merge());
+    }
+}
+
+/// A stage of a network or checkout job, as git reports it with `--progress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Phase {
+    Enumerating,
+    Counting,
+    Compressing,
+    Receiving,
+    Writing,
+    Resolving,
+    /// Writing the working tree after a clone or checkout.
+    Updating,
+}
+
+impl Phase {
+    /// What the status bar says, for example "Receiving objects".
+    pub fn label(self) -> &'static str {
+        match self {
+            Phase::Enumerating => "Enumerating objects",
+            Phase::Counting => "Counting objects",
+            Phase::Compressing => "Compressing objects",
+            Phase::Receiving => "Receiving objects",
+            Phase::Writing => "Writing objects",
+            Phase::Resolving => "Resolving deltas",
+            Phase::Updating => "Updating files",
+        }
+    }
+}
+
+/// One progress report from git.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Progress {
+    pub phase: Phase,
+    /// Reported by the other side (`remote:` lines).
+    pub remote: bool,
+    pub done: u64,
+    /// `None` when git gives only a count ("Enumerating objects: 810").
+    pub total: Option<u64>,
+    /// The phase's last report.
+    pub finished: bool,
+}
+
+impl Progress {
+    /// 0.0 to 1.0, when there is a total.
+    pub fn fraction(&self) -> Option<f32> {
+        let total = self.total.filter(|t| *t > 0)?;
+        Some((self.done as f64 / total as f64).min(1.0) as f32)
+    }
+}

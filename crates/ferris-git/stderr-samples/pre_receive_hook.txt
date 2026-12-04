@@ -1,0 +1,4 @@
+remote: refusing: protected branch        
+To /tmp/sample/origin.git
+ ! [remote rejected] side -> side (pre-receive hook declined)
+error: failed to push some refs to '/tmp/sample/origin.git'

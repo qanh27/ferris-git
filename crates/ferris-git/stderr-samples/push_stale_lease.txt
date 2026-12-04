@@ -1,0 +1,3 @@
+To ../r.git
+ ! [rejected]        main -> main (stale info)
+error: failed to push some refs to '../r.git'

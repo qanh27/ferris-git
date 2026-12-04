@@ -1,0 +1,285 @@
+//! Repositories with submodules and with LFS files: no UI of their own yet,
+//! but status, commit and pull must work in them as in any other repository.
+//! Status is checked both ways it can be read (gix, and `git status` as the
+//! fallback), which must agree with each other.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use ferris_core::FileState::{Modified, Unmodified, Untracked};
+use ferris_core::{FileState, StatusEntry};
+use ferris_testutil::{Fixture, TempDir, fixture};
+
+use crate::{CommitOptions, GitEnv, GitOp, OpContext, PullMode, Repository};
+
+fn open(path: &Path) -> Repository {
+    Repository::open(path, &GitEnv::detect().unwrap()).unwrap()
+}
+
+/// `git` in `dir` with the fixture's isolated config (`home`), trimmed stdout.
+fn git(dir: &Path, home: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", home.join(".gitconfig"))
+        .env("LC_ALL", "C")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+fn home(fx: &Fixture) -> PathBuf {
+    fx.path().join(".fixture-home")
+}
+
+/// Status as `(path, index, worktree)`, after checking gix and `git status`
+/// agree.
+fn status(repo: &Repository) -> Vec<(String, FileState, FileState)> {
+    let gix = repo.status_gix().expect("gix reads the status");
+    let cli = repo.status_cli().unwrap();
+    assert_eq!(gix, cli, "gix and git status agree");
+    let brief = |e: &StatusEntry| (e.path.to_string_lossy().into_owned(), e.index, e.worktree);
+    repo.status().unwrap().iter().map(brief).collect()
+}
+
+fn commit(repo: &Repository, paths: &[&str], message: &str) {
+    let ctx = OpContext::default();
+    repo.run_op(
+        &GitOp::Stage {
+            paths: paths.iter().map(PathBuf::from).collect(),
+        },
+        &ctx,
+    )
+    .unwrap();
+    repo.run_op(
+        &GitOp::Commit(CommitOptions {
+            message: format!("{message}\n"),
+            ..Default::default()
+        }),
+        &ctx,
+    )
+    .unwrap();
+}
+
+/// Publish the fixture to a bare repository as its `origin` (tracking
+/// `main`), and give back a second clone to make upstream commits in.
+fn with_origin(fx: &Fixture, clone_args: &[&str]) -> (TempDir, PathBuf) {
+    let home = home(fx);
+    let dir = TempDir::new().unwrap();
+    let bare = dir.path().join("origin.git");
+    let other = dir.path().join("other");
+    let (bare_s, other_s) = (bare.to_str().unwrap(), other.to_str().unwrap());
+    git(fx.path(), &home, &["clone", "-q", "--bare", ".", bare_s]);
+    git(fx.path(), &home, &["remote", "add", "origin", bare_s]);
+    git(fx.path(), &home, &["fetch", "-q", "origin"]);
+    git(fx.path(), &home, &["branch", "-q", "-u", "origin/main"]);
+    let mut args = clone_args.to_vec();
+    args.extend(["clone", "-q", bare_s, other_s]);
+    git(dir.path(), &home, &args);
+    (dir, other)
+}
+
+fn pull(repo: &Repository) {
+    repo.run_op(
+        &GitOp::Pull {
+            mode: PullMode::Merge,
+        },
+        &OpContext::default(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn submodule_repo_status_and_commit() {
+    let fx = fixture("submodule");
+    let repo = open(fx.path());
+    assert_eq!(status(&repo), [], "clean with the submodule checked out");
+
+    // Work inside the submodule shows as the submodule being modified.
+    std::fs::write(fx.path().join("vendor/lib/lib.txt"), "edited\n").unwrap();
+    std::fs::write(fx.path().join("app.txt"), "app 3\n").unwrap();
+    assert_eq!(
+        status(&repo),
+        [
+            ("app.txt".into(), Unmodified, Modified),
+            ("vendor/lib".into(), Unmodified, Modified),
+        ]
+    );
+    commit(&repo, &["app.txt"], "More app work");
+    assert_eq!(
+        git(fx.path(), &home(&fx), &["log", "-1", "--format=%s"]),
+        "More app work"
+    );
+
+    // Moving the submodule to another commit and committing that records it.
+    let sub = fx.path().join("vendor/lib");
+    git(&sub, &home(&fx), &["checkout", "-q", "lib.txt"]);
+    git(&sub, &home(&fx), &["checkout", "-q", "main"]);
+    let v2 = git(&sub, &home(&fx), &["rev-parse", "HEAD"]);
+    assert_eq!(status(&repo), [("vendor/lib".into(), Unmodified, Modified)]);
+    commit(&repo, &["vendor/lib"], "Move lib to v2");
+    let recorded = git(fx.path(), &home(&fx), &["ls-tree", "HEAD", "vendor/lib"]);
+    assert!(
+        recorded.starts_with(&format!("160000 commit {v2}")),
+        "{recorded}"
+    );
+    assert_eq!(status(&repo), []);
+}
+
+#[test]
+fn submodule_repo_pulls() {
+    let fx = fixture("submodule");
+    let home = home(&fx);
+    let (_dir, other) = with_origin(&fx, &[]);
+    // Upstream edits a file and moves the submodule to v2, without checking
+    // the submodule out (a gitlink change only).
+    std::fs::write(other.join("app.txt"), "from upstream\n").unwrap();
+    let v2 = git(&home.join("lib.git"), &home, &["rev-parse", "main"]);
+    git(
+        &other,
+        &home,
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("160000,{v2},vendor/lib"),
+        ],
+    );
+    git(
+        &other,
+        &home,
+        &["commit", "-q", "-am", "Upstream: app and lib v2"],
+    );
+    git(&other, &home, &["push", "-q", "origin", "main"]);
+
+    // Fetching an upstream gitlink change fetches the submodule too ("on
+    // demand"); git only allows file:// submodule remotes when told to.
+    git(
+        fx.path(),
+        &home,
+        &["config", "protocol.file.allow", "always"],
+    );
+    let repo = open(fx.path());
+    pull(&repo);
+    assert_eq!(
+        git(fx.path(), &home, &["log", "-1", "--format=%s"]),
+        "Upstream: app and lib v2"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
+        "from upstream\n"
+    );
+    // As after `git pull` on the command line: the submodule stays where it
+    // was until it's updated, so it reads as modified.
+    assert_eq!(status(&repo), [("vendor/lib".into(), Unmodified, Modified)]);
+}
+
+const POINTER: &str = "version https://git-lfs.github.com/spec/v1\n";
+
+#[test]
+fn lfs_files_go_through_the_filter() {
+    let fx = fixture("lfs");
+    let home = home(&fx);
+    let repo = open(fx.path());
+    assert_eq!(
+        status(&repo),
+        [],
+        "content in the work tree, pointer committed"
+    );
+
+    std::fs::write(fx.path().join("big.bin"), b"PNG\0big binary v2\n").unwrap();
+    std::fs::write(fx.path().join("new.bin"), b"PNG\0new\n").unwrap();
+    assert_eq!(
+        status(&repo),
+        [
+            ("big.bin".into(), Unmodified, Modified),
+            ("new.bin".into(), Untracked, Untracked),
+        ]
+    );
+    commit(&repo, &["big.bin", "new.bin"], "Update the binaries");
+    for path in ["big.bin", "new.bin"] {
+        let blob = git(
+            fx.path(),
+            &home,
+            &["cat-file", "-p", &format!("HEAD:{path}")],
+        );
+        assert!(
+            blob.starts_with(POINTER),
+            "{path} committed as a pointer: {blob}"
+        );
+    }
+    assert_eq!(status(&repo), []);
+}
+
+#[test]
+fn lfs_repo_pulls_content() {
+    let fx = fixture("lfs");
+    let home = home(&fx);
+    let filter = home.join("lfs-filter");
+    let clean = format!("filter.lfs.clean=\"{}\" clean", filter.display());
+    let smudge = format!("filter.lfs.smudge=\"{}\" smudge", filter.display());
+    let (_dir, other) = with_origin(&fx, &["-c", &clean, "-c", &smudge]);
+    for (key, cmd) in [("clean", "clean"), ("smudge", "smudge")] {
+        let value = format!("\"{}\" {cmd}", filter.display());
+        git(
+            &other,
+            &home,
+            &["config", &format!("filter.lfs.{key}"), &value],
+        );
+    }
+    assert_eq!(
+        std::fs::read(other.join("big.bin")).unwrap(),
+        b"PNG\0big binary v1\n",
+        "the clone has the content"
+    );
+    std::fs::write(other.join("big.bin"), b"PNG\0from upstream\n").unwrap();
+    git(&other, &home, &["commit", "-q", "-am", "Upstream binary"]);
+    git(&other, &home, &["push", "-q", "origin", "main"]);
+
+    let repo = open(fx.path());
+    pull(&repo);
+    assert_eq!(
+        std::fs::read(fx.path().join("big.bin")).unwrap(),
+        b"PNG\0from upstream\n",
+        "pulled through the smudge filter"
+    );
+    assert_eq!(status(&repo), []);
+}
+
+#[test]
+fn an_lfs_repo_without_git_lfs_shows_pointer_files() {
+    // A clone made where git-lfs isn't installed: no filter is configured, so
+    // the work tree has the pointer files themselves, and they're ordinary
+    // files to status and commit.
+    let fx = fixture("lfs");
+    let home = home(&fx);
+    let dir = TempDir::new().unwrap();
+    let plain = dir.path().join("plain");
+    git(
+        dir.path(),
+        &home,
+        &[
+            "clone",
+            "-q",
+            fx.path().to_str().unwrap(),
+            plain.to_str().unwrap(),
+        ],
+    );
+    let content = std::fs::read_to_string(plain.join("big.bin")).unwrap();
+    assert!(content.starts_with(POINTER), "{content}");
+    let repo = open(&plain);
+    assert_eq!(status(&repo), []);
+    std::fs::write(plain.join("notes.txt"), "more notes\n").unwrap();
+    commit(&repo, &["notes.txt"], "Notes without git-lfs");
+    assert_eq!(status(&repo), []);
+    assert_eq!(
+        git(&plain, &home, &["log", "-1", "--format=%s"]),
+        "Notes without git-lfs"
+    );
+}

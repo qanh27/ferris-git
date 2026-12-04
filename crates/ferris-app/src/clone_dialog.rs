@@ -1,0 +1,526 @@
+//! "Clone a repository": URL, where, branch, shallow; while it runs, the
+//! shared job progress with Cancel. Opens the clone in a new tab when done.
+
+use std::path::{Path, PathBuf};
+
+use ferris_core::Progress;
+use ferris_service::askpass::Askpass;
+use ferris_service::credential::{helper_in, store_login_in};
+use ferris_service::{CloneEvent, CloneJob, CloneOptions, GitEnv, name_from_url};
+use gpui_kit::base::input::{Input, InputEvent, InputState};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
+use crate::commit_form::CommitForm;
+use crate::controls::check_mark;
+use crate::fonts;
+use crate::job_progress::job_progress;
+use crate::sign_in::Asker;
+use crate::theme::{self, Theme, metrics};
+
+pub enum CloneDialogEvent {
+    /// The clone is done: open it.
+    Cloned(PathBuf),
+    Closed,
+}
+
+impl EventEmitter<CloneDialogEvent> for CloneDialog {}
+
+/// Where a clone of `url` goes by default.
+pub fn default_into(base: &Path, url: &str) -> Option<PathBuf> {
+    name_from_url(url).map(|name| base.join(name))
+}
+
+/// A folder that is there and has files in it: git refuses to clone into it.
+fn busy(path: &Path) -> bool {
+    std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// What to clone, or why the Clone button is off (`None`: just incomplete).
+fn options(
+    url: &str,
+    into: &str,
+    branch: &str,
+    shallow: bool,
+) -> Result<CloneOptions, Option<String>> {
+    let (url, into, branch) = (url.trim(), into.trim(), branch.trim());
+    if url.is_empty() || into.is_empty() {
+        return Err(None);
+    }
+    let into = PathBuf::from(into);
+    if busy(&into) {
+        return Err(Some(
+            "A folder with files is already at that path".to_owned(),
+        ));
+    }
+    Ok(CloneOptions {
+        url: url.to_owned(),
+        into,
+        branch: (!branch.is_empty()).then(|| branch.to_owned()),
+        depth: shallow.then_some(1),
+    })
+}
+
+struct Running {
+    job: CloneJob,
+    /// What ran the clone, to save a login with once it's done.
+    env: GitEnv,
+    progress: Option<Progress>,
+    _pump: Task<()>,
+}
+
+pub struct CloneDialog {
+    url: Entity<InputState>,
+    into: Entity<InputState>,
+    branch: Entity<InputState>,
+    shallow: bool,
+    /// The parent folder "Where" is filled from.
+    base: PathBuf,
+    /// "Where" was typed in or chosen: stop filling it from the URL.
+    into_edited: bool,
+    /// The last clone's error, until something changes.
+    error: Option<String>,
+    running: Option<Running>,
+    cancel: FocusHandle,
+    ok: FocusHandle,
+    /// Answers git's sign-in prompts while cloning.
+    asker: Asker,
+    askpass: Option<Askpass>,
+    _subs: Vec<Subscription>,
+}
+
+impl CloneDialog {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder("https://… or git@…"));
+        let into = cx.new(|cx| InputState::new(window, cx));
+        let branch = cx.new(|cx| InputState::new(window, cx));
+        let subs = vec![
+            cx.subscribe_in(
+                &url,
+                window,
+                |this, _, e: &InputEvent, window, cx| match e {
+                    InputEvent::Change => {
+                        this.error = None;
+                        this.fill_into(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { .. } => this.start(cx),
+                    _ => {}
+                },
+            ),
+            cx.subscribe(&into, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => {
+                    this.error = None;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => this.start(cx),
+                _ => {}
+            }),
+            cx.subscribe(&branch, |this, _, e: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = e {
+                    this.start(cx);
+                }
+            }),
+        ];
+        let (mut asker, askpass) = Asker::start();
+        asker.attach(|v: &mut Self| &mut v.asker, cx);
+        Self {
+            asker,
+            askpass,
+            url,
+            into,
+            branch,
+            shallow: false,
+            base: crate::settings::get(cx).clone_base(),
+            into_edited: false,
+            error: None,
+            running: None,
+            cancel: cx.focus_handle().tab_index(0).tab_stop(true),
+            ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            _subs: subs,
+        }
+    }
+
+    /// Fill the URL, as if typed (dev snapshots).
+    pub fn prefill(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let url = url.to_owned();
+        self.url.update(cx, |s, cx| s.set_value(url, window, cx));
+        self.fill_into(window, cx);
+    }
+
+    /// Start the clone (dev snapshots).
+    pub fn run(&mut self, cx: &mut Context<Self>) {
+        self.start(cx);
+    }
+
+    pub fn initial_focus(&self, cx: &App) -> FocusHandle {
+        self.url.read(cx).focus_handle(cx)
+    }
+
+    /// Fill "Where" from the URL, unless it was edited by hand.
+    fn fill_into(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.into.read(cx).value().to_string();
+        let url = self.url.read(cx).value().to_string();
+        let filled = default_into(&self.base, &url).map(|p| p.display().to_string());
+        let was_filled = default_into(&self.base, "x").is_some_and(|_| {
+            typed.is_empty() || Path::new(&typed).parent() == Some(self.base.as_path())
+        });
+        if self.into_edited && !was_filled {
+            return;
+        }
+        let value = filled.unwrap_or_default();
+        self.into.update(cx, |s, cx| s.set_value(value, window, cx));
+    }
+
+    fn current(&self, cx: &App) -> Result<CloneOptions, Option<String>> {
+        options(
+            &self.url.read(cx).value(),
+            &self.into.read(cx).value(),
+            &self.branch.read(cx).value(),
+            self.shallow,
+        )
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let Ok(opts) = self.current(cx) else { return };
+        let env = match GitEnv::detect_with(crate::settings::get(cx).git_path.as_deref()) {
+            Ok(mut env) => {
+                env.askpass = self.askpass.clone();
+                env
+            }
+            Err(err) => {
+                self.error = Some(err.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        let (job, rx) = CloneJob::start(env.clone(), opts);
+        let pump = cx.spawn(async move |this, cx| {
+            loop {
+                let rx = rx.clone();
+                let Ok(event) = cx
+                    .background_executor()
+                    .spawn(async move { rx.recv() })
+                    .await
+                else {
+                    break;
+                };
+                let done = !matches!(event, CloneEvent::Progress(_));
+                if this
+                    .update(cx, |this, cx| this.on_event(event, cx))
+                    .is_err()
+                    || done
+                {
+                    break;
+                }
+            }
+        });
+        self.error = None;
+        self.running = Some(Running {
+            job,
+            env,
+            progress: None,
+            _pump: pump,
+        });
+        cx.notify();
+    }
+
+    fn on_event(&mut self, event: CloneEvent, cx: &mut Context<Self>) {
+        match event {
+            CloneEvent::Progress(p) => {
+                if let Some(r) = &mut self.running {
+                    r.progress = Some(p);
+                }
+            }
+            CloneEvent::Done(path) => {
+                self.asker.dismiss();
+                if let (Some(login), Some(running)) = (self.asker.take_login(), self.running.take())
+                {
+                    // Signed in and it worked: save the login, off the UI thread.
+                    let dir = path.clone();
+                    std::thread::spawn(move || {
+                        if let Err(err) = store_login_in(&running.env, &dir, "osxkeychain", &login)
+                        {
+                            tracing::warn!("could not save the login: {err}");
+                        }
+                    });
+                }
+                self.running = None;
+                cx.emit(CloneDialogEvent::Cloned(path));
+            }
+            CloneEvent::Failed(error) => {
+                self.asker.dismiss();
+                self.asker.forget_login();
+                self.running = None;
+                self.error = Some(error);
+            }
+            CloneEvent::Cancelled => {
+                self.asker.dismiss();
+                self.asker.forget_login();
+                self.running = None;
+            }
+        }
+        cx.notify();
+    }
+
+    /// Escape: stop a running clone, else close.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        match &self.running {
+            Some(r) => r.job.cancel(),
+            None => cx.emit(CloneDialogEvent::Closed),
+        }
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Clone here".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(parent) = paths.into_iter().next() else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.base = parent;
+                this.into_edited = false;
+                this.fill_into(window, cx);
+                if this.into.read(cx).value().is_empty() {
+                    let value = this.base.display().to_string();
+                    this.into.update(cx, |s, cx| s.set_value(value, window, cx));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}
+
+fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .track_focus(focus)
+        .h(px(28.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(metrics::RADIUS)
+        .border_2()
+        .border_color(transparent_black())
+        .focus_visible(|s| s.border_color(t.cobalt))
+        .cursor_pointer()
+        .child(label)
+}
+
+impl Render for CloneDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::current(cx);
+        let style = CommitForm::style(&t);
+        for input in [&self.url, &self.into, &self.branch] {
+            input.update(cx, |s, _| s.set_editor_style(style.clone()));
+        }
+        // Typing in "Where" by hand stops it following the URL.
+        if self.into.read(cx).focus_handle(cx).is_focused(window) {
+            self.into_edited = true;
+        }
+        let current = self.current(cx);
+        let enabled = current.is_ok() && self.running.is_none();
+        // A disabled Clone is skipped by Tab.
+        let _ = self.ok.clone().tab_stop(enabled);
+        let problem = self.error.clone().or(current.err().flatten());
+        let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
+        let field = |input: &Entity<InputState>| {
+            let focused = input.read(cx).focus_handle(cx).is_focused(window);
+            CommitForm::field(&t, focused)
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(input)))
+        };
+        let url_field = field(&self.url);
+        let into_field = field(&self.into);
+        let branch_field = field(&self.branch);
+        let base = self.base.clone();
+        let git = crate::settings::get(cx).git_path.clone();
+        let sign_in = self.asker.overlay(
+            |v: &mut Self| &mut v.asker,
+            move || {
+                GitEnv::detect_with(git.as_deref())
+                    .ok()
+                    .and_then(|env| helper_in(&env, &base).ok().flatten())
+            },
+            window,
+            cx,
+        );
+        div()
+            .id("clone-scrim")
+            .key_context(CONFIRM_CONTEXT)
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(t.bg.opacity(0.6))
+            .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.start(cx)))
+            .child(
+                div()
+                    .id("clone-card")
+                    .w(px(480.))
+                    .p(px(20.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .bg(t.panel)
+                    .border_1()
+                    .border_color(t.rule)
+                    .rounded(metrics::RADIUS)
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .font(fonts::heading())
+                            .text_size(px(16.))
+                            .text_color(t.text)
+                            .child("Clone a repository"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("URL"))
+                            .child(url_field),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div().flex().justify_between().child(label("Where")).child(
+                                    crate::controls::focus_ring(div().id("clone-choose"), &t)
+                                        .px(px(2.))
+                                        .rounded(metrics::RADIUS)
+                                        .text_size(px(12.))
+                                        .text_color(t.link)
+                                        .cursor_pointer()
+                                        .child("Choose…")
+                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                            this.choose(w, cx)
+                                        })),
+                                ),
+                            )
+                            .child(into_field),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(label("Branch (optional)"))
+                            .child(branch_field),
+                    )
+                    .child(
+                        div()
+                            .id("clone-shallow")
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .px(px(2.))
+                            .rounded(metrics::RADIUS)
+                            .tab_index(0)
+                            .border_2()
+                            .border_color(transparent_black())
+                            .focus_visible(|s| s.border_color(t.cobalt))
+                            .cursor_pointer()
+                            .text_color(t.text)
+                            .child(check_mark(&t, self.shallow))
+                            .child("Only the latest commit (shallow)")
+                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                this.shallow = !this.shallow;
+                                cx.notify();
+                            })),
+                    )
+                    .when_some(problem, |d, p| {
+                        d.child(div().text_size(px(12.)).text_color(t.danger).child(p))
+                    })
+                    .map(|d| match &self.running {
+                        Some(r) => d.child(div().flex().justify_end().child(job_progress(
+                            &t,
+                            "Cloning",
+                            r.progress.as_ref(),
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.cancel(cx)),
+                        ))),
+                        None => d.child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap(px(8.))
+                                .child(
+                                    button(&t, "clone-cancel", &self.cancel, "Cancel")
+                                        .bg(t.raised)
+                                        .border_color(t.rule)
+                                        .text_color(t.text)
+                                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                            cx.emit(CloneDialogEvent::Closed)
+                                        })),
+                                )
+                                .child(
+                                    button(&t, "clone-ok", &self.ok, "Clone")
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .bg(t.primary_bg)
+                                        .text_color(t.primary_fg)
+                                        .when(!enabled, |b| {
+                                            b.bg(transparent_black())
+                                                .border_color(t.rule)
+                                                .text_color(t.faint)
+                                                .cursor_default()
+                                        })
+                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                            this.start(cx)
+                                        })),
+                                ),
+                        ),
+                    }),
+            )
+            .children(sign_in)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::{default_into, options};
+
+    #[test]
+    fn where_follows_the_url_and_busy_folders_are_refused() {
+        assert_eq!(
+            default_into(Path::new("/Users/me"), "git@github.com:me/app.git"),
+            Some(PathBuf::from("/Users/me/app"))
+        );
+        assert_eq!(options("", "/tmp/x", "", false), Err(None));
+        let busy = std::env::temp_dir().join(format!("ferris-busy-{}", std::process::id()));
+        std::fs::create_dir_all(&busy).unwrap();
+        std::fs::write(busy.join("f"), "x").unwrap();
+        assert_eq!(
+            options("https://h/r.git", &busy.display().to_string(), "", false),
+            Err(Some("A folder with files is already at that path".into()))
+        );
+        let _ = std::fs::remove_dir_all(&busy);
+        let ok = options(" https://h/r.git ", "/tmp/new-place", " dev ", true).unwrap();
+        assert_eq!(ok.url, "https://h/r.git");
+        assert_eq!(ok.branch.as_deref(), Some("dev"));
+        assert_eq!(ok.depth, Some(1));
+    }
+}

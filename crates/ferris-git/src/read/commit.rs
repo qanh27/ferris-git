@@ -1,0 +1,165 @@
+use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, GitError, Oid, Result};
+
+use crate::read::diff::{describe, tree_changes};
+
+use crate::read::log::{signature, to_parents};
+use crate::repository::Repository;
+
+impl Repository {
+    /// The configured remotes' names, as `git remote` lists them (a remote
+    /// with no branches fetched yet is included).
+    pub fn remotes(&self) -> Result<Vec<String>> {
+        let out = self.cli.run(["remote"])?;
+        if !out.success() {
+            return Err(crate::errors::classify(&out));
+        }
+        Ok(out.stdout_str().lines().map(str::to_owned).collect())
+    }
+
+    /// HEAD's full message, to fill the editor when amending. `None` before
+    /// the first commit.
+    pub fn head_message(&self) -> Result<Option<String>> {
+        let repo = self.local();
+        match repo.head_commit() {
+            Ok(commit) => Ok(Some(commit.message_raw_sloppy().to_string())),
+            Err(_) if repo.head().is_ok_and(|h| h.is_unborn()) => Ok(None),
+            Err(e) => Err(crate::repository::other("read HEAD", e)),
+        }
+    }
+
+    /// Who commits here: `user.name` and `user.email` as git resolves them
+    /// (config and the `GIT_COMMITTER_*` environment). `None` when either is
+    /// unset, which makes `git commit` fail.
+    pub fn identity(&self) -> Option<(String, String)> {
+        let repo = self.local();
+        let sig = repo.committer()?.ok()?;
+        let (name, email) = (sig.name.to_string(), sig.email.to_string());
+        (!name.is_empty() && !email.is_empty()).then_some((name, email))
+    }
+
+    /// Full message and changed files for one commit. Changes are against the
+    /// first parent (the root commit diffs against the empty tree), with rename
+    /// detection as configured for the repository (`diff.renames`, default on).
+    pub fn commit(&self, id: Oid) -> Result<CommitDetail> {
+        let repo = self.local();
+        let commit = repo.find_commit(id).map_err(|_| GitError::NotFound {
+            what: format!("commit {id}"),
+        })?;
+        let parents: Vec<Oid> = commit.parent_ids().map(|p| p.detach()).collect();
+        let message = commit.message_raw_sloppy().to_string();
+        let summary = CommitSummary {
+            id,
+            parents: to_parents(parents.iter().copied()),
+            author: signature(commit.author()),
+            committer: signature(commit.committer()),
+            summary: commit
+                .message()
+                .map(|m| m.summary().to_string())
+                .unwrap_or_default(),
+        };
+
+        let mut files: Vec<FileChange> = tree_changes(&repo, &DiffSpec::Commit(id))?
+            .into_iter()
+            .filter_map(describe)
+            .map(|d| FileChange {
+                path: d.path(),
+                status: d.status,
+            })
+            .collect();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(CommitDetail {
+            summary,
+            message,
+            changes: files,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_core::ChangeKind;
+
+    /// Our change list in `git show --name-status` form.
+    fn name_status(d: &CommitDetail) -> Vec<String> {
+        d.changes
+            .iter()
+            .map(|c| match &c.status {
+                ChangeKind::Added => format!("A\t{}", c.path.display()),
+                ChangeKind::Deleted => format!("D\t{}", c.path.display()),
+                ChangeKind::Modified => format!("M\t{}", c.path.display()),
+                ChangeKind::TypeChanged => format!("T\t{}", c.path.display()),
+                ChangeKind::Renamed { from } => {
+                    format!("R\t{}\t{}", from.display(), c.path.display())
+                }
+                ChangeKind::Copied { from } => {
+                    format!("C\t{}\t{}", from.display(), c.path.display())
+                }
+            })
+            .collect()
+    }
+
+    fn git_name_status(fx: &ferris_testutil::Fixture, rev: &str) -> Vec<String> {
+        let out = fx.git(&[
+            "-c",
+            "core.quotePath=false",
+            "show",
+            "--first-parent",
+            "--format=",
+            "--name-status",
+            "-M",
+            rev,
+        ]);
+        let mut v: Vec<String> = out
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(|l| {
+                // Normalise R100 / C075 similarity scores to the bare letter.
+                let mut parts = l.splitn(2, '\t');
+                let code = parts.next().unwrap_or_default();
+                format!("{}\t{}", &code[..1], parts.next().unwrap_or_default())
+            })
+            .collect();
+        v.sort_by(|a, b| a.rsplit('\t').next().cmp(&b.rsplit('\t').next()));
+        v
+    }
+
+    #[test]
+    fn changed_files_match_git_show() {
+        for (name, revs) in [
+            ("files", vec!["HEAD", "HEAD~1"]),
+            ("branches", vec!["HEAD", "HEAD~1", "main~2"]),
+            ("linear", vec!["HEAD", "HEAD~4"]),
+        ] {
+            let fx = ferris_testutil::fixture(name);
+            let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+            for rev in revs {
+                let id = Oid::from_hex(fx.git(&["rev-parse", rev]).as_bytes()).unwrap();
+                let d = repo.commit(id).unwrap();
+                assert_eq!(name_status(&d), git_name_status(&fx, rev), "{name} {rev}");
+            }
+        }
+    }
+
+    #[test]
+    fn message_and_merge_parents() {
+        let fx = ferris_testutil::fixture("branches");
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let merge = Oid::from_hex(fx.git(&["rev-parse", "v0.1.0^{commit}"]).as_bytes()).unwrap();
+        let d = repo.commit(merge).unwrap();
+        assert_eq!(d.summary.summary, "Merge branch 'feature/graph-lanes'");
+        assert!(d.summary.is_merge());
+        assert!(d.message.starts_with("Merge branch"));
+    }
+
+    #[test]
+    fn unknown_commit_is_not_found() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let missing = Oid::from_hex(b"0123456789012345678901234567890123456789").unwrap();
+        assert!(matches!(
+            repo.commit(missing),
+            Err(GitError::NotFound { .. })
+        ));
+    }
+}

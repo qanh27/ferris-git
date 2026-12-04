@@ -1,0 +1,2 @@
+remote: Repository not found.
+fatal: repository 'https://github.com/ferris-git-samples/does-not-exist.git/' not found

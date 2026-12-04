@@ -1,0 +1,1152 @@
+//! The window root: repo tabs in the title bar, the labelled toolbar, and the
+//! active repository below.
+
+use std::path::{Path, PathBuf};
+
+use gpui_kit::assets::IconName;
+use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+
+use crate::actions;
+use crate::actions::{
+    ApplyStash, BranchFrom, CheckoutBranch, CloneRepo, CloseTab, Commit, CopyText, DeleteBranch,
+    DeleteTag, DropStash, Fetch, FetchRemote, FocusNext, FocusPrev, Merge, NewBranch, NewTab,
+    OpenInEditor, OpenRepo, OpenTerminal, PopStash, Pull, Push, PushTag, Refresh, RevealInFinder,
+    Stash, TrackBranch, repo_command,
+};
+use crate::assets::icon;
+use crate::clone_dialog::{CloneDialog, CloneDialogEvent};
+use crate::commit_form::RecentMessages;
+use crate::discarded::DiscardedFiles;
+use crate::fonts;
+use crate::repo_view::{CommitAction, RepoView, RepoViewEvent, SideAction};
+use crate::state::{self, AppState};
+use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::toolbar::{self, Command};
+
+/// What a tab's close button does.
+type CloseHandler = Box<dyn Fn(&mut Window, &mut App)>;
+
+/// Space left of the tabs for the traffic lights.
+const TRAFFIC_LIGHTS_W: f32 = 84.;
+/// Tooltip for write actions while the app is read-only (M1).
+const NOT_YET: &str = "Not available in this version";
+
+pub struct Workspace {
+    repos: Vec<Entity<RepoView>>,
+    active: usize,
+    /// A "New tab" start page is open (and active).
+    start_open: bool,
+    state: AppState,
+    /// None: state is not saved (snapshot builds).
+    state_path: Option<PathBuf>,
+    /// The banner under the toolbar, e.g. "Not a Git repository: …".
+    error: Option<String>,
+    /// The clone dialog, whether it still needs focus, and its events.
+    clone: Option<(Entity<CloneDialog>, bool, Subscription)>,
+    /// The dev clone hook ran.
+    dev_cloned: bool,
+    focus: FocusHandle,
+    _appearance: Subscription,
+}
+
+impl Workspace {
+    /// Keep what every tab reports: backups go to "Recently discarded",
+    /// commit messages to Recent.
+    fn watch(&mut self, repo: &Entity<RepoView>, cx: &mut Context<Self>) {
+        cx.subscribe(repo, |this, repo, event: &RepoViewEvent, cx| {
+            match event {
+                RepoViewEvent::Discarded(backups) => {
+                    let workdir = repo.read(cx).path().to_path_buf();
+                    this.state.record_discarded(&workdir, backups);
+                    cx.set_global(DiscardedFiles(this.state.discarded.clone()));
+                }
+                RepoViewEvent::Restored(backup) => {
+                    let workdir = repo.read(cx).path().to_path_buf();
+                    this.state.forget_discarded(&workdir, backup);
+                    cx.set_global(DiscardedFiles(this.state.discarded.clone()));
+                }
+                RepoViewEvent::Committed(message) => {
+                    this.state.record_message(message);
+                    cx.set_global(RecentMessages(this.state.messages.clone()));
+                }
+            }
+            this.persist(cx);
+        })
+        .detach();
+        // The toolbar reads the tab's facts (badges, what is enabled), so
+        // redraw whenever the tab changes.
+        cx.observe(repo, |_, _, cx| cx.notify()).detach();
+    }
+
+    /// Restore the saved tabs, then open `paths` (from the command line or the
+    /// dock) after them; the last one opened becomes active.
+    pub fn new(paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let choice = |cx: &App| crate::settings::get(cx).theme;
+        cx.set_global(theme_for(window.appearance(), choice(cx)));
+        let appearance = cx.observe_window_appearance(window, move |_, window, cx| {
+            cx.set_global(theme_for(window.appearance(), choice(cx)));
+            window.refresh();
+        });
+        cx.observe_global_in::<crate::settings::Settings>(window, move |_, window, cx| {
+            let theme = theme_for(window.appearance(), choice(cx));
+            if theme.appearance != crate::theme::current(cx).appearance {
+                cx.set_global(theme);
+            }
+            cx.notify();
+        })
+        .detach();
+        let state_path = state::default_path();
+        let state = state_path.as_deref().map(state::load).unwrap_or_default();
+        cx.set_global(RecentMessages(state.messages.clone()));
+        cx.set_global(DiscardedFiles(state.discarded.clone()));
+        let mut this = Self {
+            repos: Vec::new(),
+            active: 0,
+            start_open: false,
+            state_path,
+            error: None,
+            clone: None,
+            dev_cloned: false,
+            focus: cx.focus_handle(),
+            _appearance: appearance,
+            state: state.clone(),
+        };
+        for path in &state.tabs {
+            // A saved tab that no longer opens is dropped; it stays in recents.
+            if let Ok(repo) = RepoView::open(path, cx) {
+                this.watch(&repo, cx);
+                this.repos.push(repo);
+            }
+        }
+        this.active = state.active.min(this.repos.len().saturating_sub(1));
+        for path in paths {
+            this.open_path(path, window, cx);
+        }
+        this.persist(cx);
+        this.focus_active(window, cx);
+        this
+    }
+
+    fn active_repo(&self) -> Option<&Entity<RepoView>> {
+        if self.start_open {
+            return None;
+        }
+        self.repos.get(self.active)
+    }
+
+    fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.active_repo().map_or_else(
+            || self.focus.clone(),
+            |repo| repo.read(cx).history_focus(cx),
+        );
+        window.focus(&target, cx);
+    }
+
+    /// Open a repository in a tab (or switch to its tab). A file opens its folder.
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = if path.is_file() {
+            path.parent().map(Path::to_path_buf).unwrap_or(path)
+        } else {
+            path
+        };
+        let existing = |this: &Self, p: &Path, cx: &App| {
+            this.repos
+                .iter()
+                .position(|r| same_path(r.read(cx).path(), p))
+        };
+        if let Some(ix) = existing(self, &path, cx) {
+            self.switch_to(ix, window, cx);
+            return;
+        }
+        match RepoView::open(&path, cx) {
+            Ok(repo) => {
+                let workdir = repo.read(cx).path().to_path_buf();
+                self.error = None;
+                self.state.touch_recent(&workdir);
+                // A subfolder of an open repo opens that repo's tab.
+                match existing(self, &workdir, cx) {
+                    Some(ix) => self.switch_to(ix, window, cx),
+                    None => {
+                        self.watch(&repo, cx);
+                        self.repos.push(repo);
+                        self.switch_to(self.repos.len() - 1, window, cx);
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!("could not open {}: {err:#}", path.display());
+                self.error = Some(if path.exists() {
+                    format!("Not a Git repository: {}", display_path(&path))
+                } else {
+                    format!("Folder not found: {}", display_path(&path))
+                });
+                cx.notify();
+            }
+        }
+    }
+
+    fn switch_to(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = ix;
+        self.start_open = false;
+        self.persist(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.start_open {
+            self.start_open = false;
+        } else if self.active < self.repos.len() {
+            self.repos.remove(self.active);
+            self.active = self.active.min(self.repos.len().saturating_sub(1));
+        }
+        self.persist(cx);
+        self.focus_active(window, cx);
+        cx.notify();
+    }
+
+    fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_open = false;
+        self.active = ix;
+        self.close_active(window, cx);
+    }
+
+    /// The folder picker. With `relocate`, the choice replaces that recent entry.
+    fn pick(&mut self, relocate: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: relocate.is_none(),
+            prompt: Some("Open".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            this.update_in(cx, |this, window, cx| {
+                if let (Some(from), Some(to)) = (&relocate, paths.first()) {
+                    this.state.relocate(from, to);
+                }
+                for path in paths {
+                    this.open_path(path, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// A history menu item, for the tab it was chosen in.
+    fn commit(&mut self, action: CommitAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo().cloned() {
+            repo.update(cx, |repo, cx| repo.commit_action(action, window, cx));
+        }
+    }
+
+    /// A sidebar menu item, for the tab it was chosen in.
+    fn side(&mut self, action: SideAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo().cloned() {
+            repo.update(cx, |repo, cx| repo.side_action(action, window, cx));
+        }
+    }
+
+    /// Show the clone dialog; a finished clone opens in a new tab.
+    fn open_clone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.clone.is_some() {
+            return;
+        }
+        let dialog = cx.new(|cx| {
+            let mut dialog = CloneDialog::new(window, cx);
+            // Dev aid (snapshot builds): `FERRIS_SNAPSHOT_CLONE=<url>` fills
+            // the URL; with `FERRIS_SNAPSHOT_CONFIRM=yes` the clone starts.
+            if cfg!(feature = "snapshot")
+                && let Ok(url) = std::env::var("FERRIS_SNAPSHOT_CLONE")
+            {
+                dialog.prefill(&url, window, cx);
+                if std::env::var("FERRIS_SNAPSHOT_CONFIRM").as_deref() == Ok("yes") {
+                    dialog.run(cx);
+                }
+            }
+            dialog
+        });
+        let sub = cx.subscribe_in(&dialog, window, |this, _, event, window, cx| {
+            if let CloneDialogEvent::Cloned(path) = event {
+                this.open_path(path.clone(), window, cx);
+            }
+            this.clone = None;
+            this.focus_active(window, cx);
+            cx.notify();
+        });
+        self.clone = Some((dialog, true, sub));
+        cx.notify();
+    }
+
+    /// Save tabs, the active tab and recents. Failure is logged, not fatal.
+    fn persist(&mut self, cx: &App) {
+        let Some(path) = &self.state_path else {
+            return;
+        };
+        self.state.tabs = self
+            .repos
+            .iter()
+            .map(|r| r.read(cx).path().to_path_buf())
+            .collect();
+        self.state.active = self.active;
+        if let Err(err) = state::save(path, &self.state) {
+            tracing::warn!("could not save {}: {err}", path.display());
+        }
+    }
+
+    fn title_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = |id: ElementId, active: bool| {
+            div()
+                .id(id)
+                .group("tab")
+                .tab_index(0)
+                .h(px(32.))
+                .pl(px(16.))
+                .pr(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded_tl(metrics::RADIUS)
+                .rounded_tr(metrics::RADIUS)
+                .border_2()
+                .border_color(transparent_black())
+                .focus_visible(|s| s.border_color(t.cobalt))
+                .when(active, |d| {
+                    d.bg(t.bg)
+                        .text_color(t.text)
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!active, |d| {
+                    d.text_color(t.muted)
+                        .hover(|s| s.text_color(t.text))
+                        .cursor_pointer()
+                })
+        };
+        let close = |id: ElementId, active: bool, on_click: CloseHandler| {
+            div()
+                .id(id)
+                .size(px(16.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(3.))
+                .text_color(t.muted)
+                .text_size(px(14.))
+                .tab_index(0)
+                .border_2()
+                .border_color(transparent_black())
+                .when(!active, |d| {
+                    d.invisible().group_hover("tab", |s| s.visible())
+                })
+                // A hidden × still shows itself when Tab reaches it.
+                .focus_visible(|s| s.border_color(t.cobalt).visible())
+                .hover(|s| s.bg(t.raised).text_color(t.text))
+                .active(|s| s.bg(t.rule))
+                .on_click(move |_, window, cx| {
+                    cx.stop_propagation();
+                    on_click(window, cx);
+                })
+                .child("×")
+        };
+        let entity = cx.entity().downgrade();
+        let repo_tabs = self.repos.iter().enumerate().map(|(ix, repo)| {
+            let active = !self.start_open && ix == self.active;
+            let closer = entity.clone();
+            tab(
+                ElementId::NamedInteger("repo-tab".into(), ix as u64),
+                active,
+            )
+            .on_click(cx.listener(move |this, _, window, cx| this.switch_to(ix, window, cx)))
+            .child(repo.read(cx).name())
+            .child(close(
+                ElementId::NamedInteger("close-tab".into(), ix as u64),
+                active,
+                Box::new(move |window, cx| {
+                    closer
+                        .update(cx, |this, cx| this.close_tab(ix, window, cx))
+                        .ok();
+                }),
+            ))
+        });
+        let start_closer = entity.clone();
+        div()
+            .h(metrics::TITLEBAR_HEIGHT)
+            .flex_none()
+            .flex()
+            .items_end()
+            .gap(px(2.))
+            .pl(px(TRAFFIC_LIGHTS_W))
+            .bg(t.chrome)
+            .window_control_area(WindowControlArea::Drag)
+            .children(repo_tabs)
+            .when(self.start_open, |d| {
+                d.child(tab("start-tab".into(), true).child("New tab").child(close(
+                    "close-start".into(),
+                    true,
+                    Box::new(move |window, cx| {
+                        start_closer
+                            .update(cx, |this, cx| this.close_active(window, cx))
+                            .ok();
+                    }),
+                )))
+            })
+            .child(
+                div()
+                    .id("new-tab")
+                    .tab_index(0)
+                    .mb(px(2.))
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(metrics::RADIUS)
+                    .border_2()
+                    .border_color(transparent_black())
+                    .text_color(t.muted)
+                    .text_size(px(16.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.raised).text_color(t.text))
+                    .focus_visible(|s| s.border_color(t.cobalt))
+                    .tooltip(|window, cx| Tooltip::new("New tab").build(window, cx))
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(NewTab), cx))
+                    .child("+"),
+            )
+    }
+
+    fn banner(&self, t: &Theme, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let message = self.error.clone()?;
+        Some(
+            div()
+                .h(px(40.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(16.))
+                .bg(t.raised)
+                .border_b_1()
+                .border_color(t.rule)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text)
+                        .child(message),
+                )
+                .child(
+                    div()
+                        .id("dismiss-error")
+                        .tab_index(0)
+                        .h(px(26.))
+                        .px(px(10.))
+                        .flex()
+                        .items_center()
+                        .rounded(metrics::RADIUS)
+                        .border_1()
+                        .border_color(t.rule)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.rule))
+                        .focus_visible(|s| s.border_color(t.cobalt))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.error = None;
+                            cx.notify();
+                        }))
+                        .child("Dismiss"),
+                ),
+        )
+    }
+
+    fn start_page(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+        let recents = self.state.recents.iter().enumerate().map(|(ix, path)| {
+            let missing = !path.exists();
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            let text = div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_color(if missing { t.faint } else { t.text })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(if missing { t.faint } else { t.muted })
+                        .child(display_path(path)),
+                );
+            let row = div()
+                .id(ElementId::NamedInteger("recent".into(), ix as u64))
+                .h(px(44.))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .px(px(10.))
+                .rounded(metrics::RADIUS)
+                .border_2()
+                .border_color(transparent_black())
+                .child(text);
+            let path = path.clone();
+            if missing {
+                row.child(
+                    div()
+                        .id(ElementId::NamedInteger("locate".into(), ix as u64))
+                        .tab_index(0)
+                        .px(px(4.))
+                        .rounded(metrics::RADIUS)
+                        .border_2()
+                        .border_color(transparent_black())
+                        .text_color(t.link)
+                        .cursor_pointer()
+                        .hover(|s| s.underline())
+                        .focus_visible(|s| s.border_color(t.cobalt))
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            this.pick(Some(path.clone()), window, cx)
+                        }))
+                        .child("Locate…"),
+                )
+            } else {
+                row.tab_index(0)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.raised))
+                    .active(|s| s.bg(t.rule))
+                    .active(|s| s.bg(t.rule))
+                    .focus_visible(|s| s.border_color(t.cobalt))
+                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                        this.open_path(path.clone(), window, cx)
+                    }))
+            }
+        });
+        let has_recents = !self.state.recents.is_empty();
+        div()
+            .id("start-page")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(64.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Open a repository"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .id("open-repo")
+                                    .tab_index(0)
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(metrics::RADIUS)
+                                    .bg(t.raised)
+                                    .border_1()
+                                    .border_color(t.rule)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.rule))
+                                    .focus_visible(|s| s.border_color(t.cobalt))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(OpenRepo), cx)
+                                    })
+                                    .child("Open…"),
+                            )
+                            .child(
+                                div()
+                                    .id("clone-repo")
+                                    .tab_index(0)
+                                    .h(px(32.))
+                                    .px(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .rounded(metrics::RADIUS)
+                                    .bg(t.raised)
+                                    .border_1()
+                                    .border_color(t.rule)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.rule))
+                                    .focus_visible(|s| s.border_color(t.cobalt))
+                                    .on_click(|_, window, cx| {
+                                        window.dispatch_action(Box::new(CloneRepo), cx)
+                                    })
+                                    .child("Clone…"),
+                            )
+                            .child(
+                                div()
+                                    .text_color(t.muted)
+                                    .child("or drop a folder on this window"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(18.))
+                            .font(fonts::heading())
+                            .text_size(px(type_scale::SMALL_SIZE))
+                            .text_color(t.faint)
+                            .child("RECENT"),
+                    )
+                    .when(has_recents, |d| {
+                        d.child(div().flex().flex_col().children(recents))
+                    })
+                    .when(!has_recents, |d| {
+                        d.child(
+                            div()
+                                .text_color(t.muted)
+                                .child("Repositories you open appear here."),
+                        )
+                    }),
+            )
+    }
+
+    fn toolbar(&self, t: &Theme, cx: &App) -> impl IntoElement {
+        let facts = self.active_repo().map(|r| r.read(cx).facts());
+        let has_repo = facts.is_some();
+        let sep = || div().w(px(1.)).h(px(30.)).mx(px(8.)).bg(t.rule);
+        let live = |id: &'static str, icon: IconName, command: Command| {
+            let c = repo_command(command);
+            let state = toolbar::state(command, facts.as_ref());
+            let mut tool = Tool::boxed(id, c.label, icon, (c.action)());
+            tool.disabled = state.enabled.err();
+            tool.badge = state.badge;
+            tool
+        };
+        div()
+            .h(metrics::TOOLBAR_HEIGHT)
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(12.))
+            .border_t_1()
+            .border_b_1()
+            .border_color(t.rule)
+            .child(tool(
+                t,
+                live("commit", IconName::GitCommitHorizontal, Command::Commit).primary(),
+            ))
+            .child(tool(
+                t,
+                live("pull", IconName::ArrowDownToLine, Command::Pull),
+            ))
+            .child(tool(
+                t,
+                live("push", IconName::ArrowUpFromLine, Command::Push),
+            ))
+            .child(tool(t, live("fetch", IconName::RefreshCw, Command::Fetch)))
+            .child(sep())
+            .child(tool(
+                t,
+                live("branch", IconName::GitBranch, Command::Branch),
+            ))
+            .child(tool(t, live("merge", IconName::GitMerge, Command::Merge)))
+            .child(tool(t, live("stash", IconName::Archive, Command::Stash)))
+            .child(div().flex_1())
+            .child(tool(
+                t,
+                Tool::new(
+                    "terminal",
+                    "Terminal",
+                    IconName::SquareTerminal,
+                    OpenTerminal,
+                )
+                .quiet()
+                .enabled(has_repo, toolbar::NO_REPO),
+            ))
+            .child(tool(
+                t,
+                Tool::new("finder", "Finder", IconName::FolderOpen, RevealInFinder)
+                    .quiet()
+                    .enabled(has_repo, toolbar::NO_REPO),
+            ))
+            .child(tool(
+                t,
+                Tool::new("editor", "Editor", IconName::SquareCode, OpenInEditor)
+                    .quiet()
+                    .enabled(has_repo, toolbar::NO_REPO),
+            ))
+    }
+
+    /// Open another app (terminal, editor) off the UI thread; if it fails,
+    /// `failure` goes in the banner so the click is never silently lost.
+    fn open_in(
+        &mut self,
+        launch: crate::external::Launch,
+        failure: String,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { launch.run() })
+                .await;
+            if let Err(err) = result {
+                tracing::warn!("{failure} ({err})");
+                this.update(cx, |this, cx| {
+                    this.error = Some(failure);
+                    cx.notify();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Send a toolbar action to the open repository.
+    fn command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo().cloned() {
+            repo.update(cx, |repo, cx| repo.command(command, window, cx));
+        }
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme::current(cx);
+        if cfg!(feature = "snapshot")
+            && !self.dev_cloned
+            && std::env::var_os("FERRIS_SNAPSHOT_CLONE").is_some()
+        {
+            self.dev_cloned = true;
+            self.open_clone(window, cx);
+        }
+        if let Some((dialog, needs_focus, _)) = &mut self.clone
+            && *needs_focus
+        {
+            *needs_focus = false;
+            let focus = dialog.read(cx).initial_focus(cx);
+            window.focus(&focus, cx);
+        }
+        div()
+            .track_focus(&self.focus)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(t.bg)
+            .text_color(t.text)
+            .font(fonts::ui(FontWeight::NORMAL))
+            .text_size(px(type_scale::BASE_SIZE))
+            .on_action(|_: &FocusNext, window, cx| window.focus_next(cx))
+            .on_action(|_: &FocusPrev, window, cx| window.focus_prev(cx))
+            .on_action(cx.listener(|this, _: &OpenRepo, window, cx| this.pick(None, window, cx)))
+            .on_action(cx.listener(|this, _: &CloneRepo, window, cx| this.open_clone(window, cx)))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.start_open = true;
+                this.focus_active(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| this.close_active(window, cx)))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    repo.update(cx, |repo, _| repo.reload());
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Commit, w, cx| this.command(Command::Commit, w, cx)))
+            .on_action(cx.listener(|this, _: &Pull, w, cx| this.command(Command::Pull, w, cx)))
+            .on_action(cx.listener(|this, _: &Push, w, cx| this.command(Command::Push, w, cx)))
+            .on_action(cx.listener(|this, _: &Fetch, w, cx| this.command(Command::Fetch, w, cx)))
+            .on_action(
+                cx.listener(|this, _: &NewBranch, w, cx| this.command(Command::Branch, w, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Stash, w, cx| this.command(Command::Stash, w, cx)))
+            .on_action(cx.listener(|this, _: &Merge, w, cx| this.command(Command::Merge, w, cx)))
+            .on_action(cx.listener(|this, a: &actions::MergeBranch, w, cx| {
+                this.side(SideAction::Merge(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &CheckoutBranch, w, cx| {
+                this.side(SideAction::Checkout(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &TrackBranch, w, cx| {
+                this.side(SideAction::Track(a.remote_branch.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &BranchFrom, w, cx| {
+                this.side(SideAction::BranchFrom(a.start.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &CopyText, w, cx| {
+                this.side(SideAction::Copy(a.text.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &DeleteBranch, w, cx| {
+                this.side(SideAction::DeleteBranch(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &FetchRemote, w, cx| {
+                this.side(SideAction::FetchRemote(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &PushTag, w, cx| {
+                let action = SideAction::PushTag {
+                    remote: a.remote.clone(),
+                    name: a.name.clone(),
+                };
+                this.side(action, w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &DeleteTag, w, cx| {
+                this.side(SideAction::DeleteTag(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &ApplyStash, w, cx| {
+                this.side(SideAction::ApplyStash(a.index), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &PopStash, w, cx| {
+                this.side(SideAction::PopStash(a.index), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &DropStash, w, cx| {
+                this.side(SideAction::DropStash(a.index), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::CheckoutCommit, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::Checkout(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::BranchHere, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::BranchHere(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::TagHere, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::TagHere(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::CherryPickCommit, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::CherryPick(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RevertCommit, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::Revert(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::ResetHere, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::Reset(id, a.mode), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::CopyMessage, w, cx| {
+                if let Some(id) = oid(&a.id) {
+                    this.commit(CommitAction::CopyMessage(id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    cx.reveal_path(repo.read(cx).path());
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenInEditor, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).path().to_path_buf();
+                    let editor = crate::settings::get(cx).tools.editor.clone();
+                    let failure = editor.failure();
+                    this.open_in(editor.launch(&path), failure, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).path().to_path_buf();
+                    // Not git: another app the person works in.
+                    let terminal = crate::settings::get(cx).tools.terminal.clone();
+                    let failure = terminal.failure();
+                    this.open_in(terminal.launch(&path), failure, cx);
+                }
+            }))
+            .child(self.title_bar(&t, cx))
+            .child(self.toolbar(&t, cx))
+            .children(self.banner(&t, cx))
+            .child(
+                div()
+                    .id("main")
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .border_2()
+                    .border_color(transparent_black())
+                    .drag_over::<ExternalPaths>(move |s, _, _, _| s.border_color(t.cobalt))
+                    .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                        for path in paths.paths() {
+                            this.open_path(path.clone(), window, cx);
+                        }
+                    }))
+                    .map(|d| match self.active_repo().cloned() {
+                        Some(repo) => d.child(repo),
+                        None => d.child(self.start_page(&t, cx)),
+                    }),
+            )
+            .when_some(self.clone.as_ref(), |d, (dialog, _, _)| {
+                d.child(dialog.clone())
+            })
+    }
+}
+
+/// One toolbar button: icon over label.
+struct Tool {
+    id: &'static str,
+    label: &'static str,
+    icon: IconName,
+    action: Box<dyn Action>,
+    /// `None` when enabled; otherwise the tooltip saying why not.
+    disabled: Option<&'static str>,
+    primary: bool,
+    quiet: bool,
+    /// The Pull/Push count; 0 shows none.
+    badge: u32,
+}
+
+impl Tool {
+    /// Write actions start disabled: the app is read-only in this version.
+    fn new(id: &'static str, label: &'static str, icon: IconName, action: impl Action) -> Self {
+        Self {
+            id,
+            label,
+            icon,
+            action: Box::new(action),
+            disabled: Some(NOT_YET),
+            primary: false,
+            quiet: false,
+            badge: 0,
+        }
+    }
+
+    /// A live repository action, enabled as the toolbar rules say.
+    fn boxed(
+        id: &'static str,
+        label: &'static str,
+        icon: IconName,
+        action: Box<dyn Action>,
+    ) -> Self {
+        Self {
+            id,
+            label,
+            icon,
+            action,
+            disabled: None,
+            primary: false,
+            quiet: false,
+            badge: 0,
+        }
+    }
+
+    fn primary(mut self) -> Self {
+        self.primary = true;
+        self
+    }
+
+    /// Terminal and Finder: secondary, in `muted`.
+    fn quiet(mut self) -> Self {
+        self.quiet = true;
+        self
+    }
+
+    fn enabled(mut self, enabled: bool, why_not: &'static str) -> Self {
+        self.disabled = (!enabled).then_some(why_not);
+        self
+    }
+}
+
+fn tool(t: &Theme, tool: Tool) -> impl IntoElement {
+    let enabled = tool.disabled.is_none();
+    let fg = match (enabled, tool.primary, tool.quiet) {
+        (false, _, _) => t.faint,
+        (true, true, _) => t.primary_fg,
+        (true, false, true) => t.muted,
+        (true, false, false) => t.text,
+    };
+    let base = div()
+        .id(tool.id)
+        .h(metrics::TOOLBAR_BUTTON)
+        .min_w(px(64.))
+        .px(px(10.))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(4.))
+        .rounded(metrics::RADIUS)
+        // Reserved so the focus ring never shifts the label.
+        .border_2()
+        .border_color(transparent_black())
+        .text_size(px(type_scale::SMALL_SIZE))
+        .font_weight(if tool.primary {
+            FontWeight::SEMIBOLD
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(fg)
+        .child(
+            div()
+                .relative()
+                .child(icon(tool.icon, 18.).text_color(fg))
+                .when(enabled && tool.badge > 0, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(-6.))
+                            .left(px(12.))
+                            .h(px(16.))
+                            .min_w(px(16.))
+                            .px(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(t.cobalt)
+                            .text_color(t.on_cobalt)
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tool.badge.to_string()),
+                    )
+                }),
+        )
+        .child(tool.label);
+    match tool.disabled {
+        None => {
+            let action = tool.action;
+            base.tab_index(0)
+                .cursor_pointer()
+                .focus_visible(|s| s.border_color(t.cobalt))
+                .when(tool.primary, |d| d.bg(t.primary_bg))
+                .when(!tool.primary, |d| {
+                    d.hover(|s| s.bg(t.raised)).active(|s| s.bg(t.rule))
+                })
+                .on_click(move |_, window, cx| window.dispatch_action(action.boxed_clone(), cx))
+        }
+        Some(why) => base
+            .when(tool.primary, |d| d.border_1().border_color(t.rule))
+            .tooltip(move |window, cx| Tooltip::new(why).build(window, cx)),
+    }
+}
+
+/// A `file://` URL from the dock or Finder as a path ("%20" decoded).
+pub fn path_from_file_url(url: &str) -> Option<PathBuf> {
+    let rest = url.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(byte) = bytes
+                .get(i + 1..i + 3)
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(byte);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    use std::os::unix::ffi::OsStringExt as _;
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+/// The same folder, allowing for symlinks and trailing slashes.
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (a.canonicalize(), b.canonicalize()),
+            (Ok(x), Ok(y)) if x == y
+        )
+}
+
+/// A path with the home folder shown as `~`.
+fn display_path(path: &Path) -> String {
+    match std::env::var_os("HOME").map(PathBuf::from) {
+        Some(home) => match path.strip_prefix(&home) {
+            Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+            Ok(rest) => format!("~/{}", rest.display()),
+            Err(_) => path.display().to_string(),
+        },
+        None => path.display().to_string(),
+    }
+}
+
+/// The theme for the window's appearance and the Theme setting.
+/// `FERRIS_THEME=midnight|porcelain` overrides both (snapshots).
+fn theme_for(appearance: WindowAppearance, choice: crate::settings::ThemeChoice) -> Theme {
+    use crate::settings::ThemeChoice;
+    match std::env::var("FERRIS_THEME").as_deref() {
+        Ok("porcelain") => return Theme::porcelain(),
+        Ok("midnight") => return Theme::midnight(),
+        _ => {}
+    }
+    match choice {
+        ThemeChoice::Midnight => return Theme::midnight(),
+        ThemeChoice::Porcelain => return Theme::porcelain(),
+        ThemeChoice::MatchMacos => {}
+    }
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => Theme::porcelain(),
+        _ => Theme::midnight(),
+    }
+}
+
+/// A commit id from a menu action.
+fn oid(hex: &str) -> Option<ferris_core::Oid> {
+    ferris_core::Oid::from_hex(hex.as_bytes()).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::path_from_file_url;
+    use std::path::PathBuf;
+
+    #[test]
+    fn the_theme_setting_overrides_macos() {
+        use super::theme_for;
+        use crate::settings::ThemeChoice::{MatchMacos, Midnight, Porcelain};
+        use crate::theme::Appearance;
+        use gpui_kit::WindowAppearance::{Dark, Light};
+        if std::env::var_os("FERRIS_THEME").is_some() {
+            return;
+        }
+        for (appearance, choice, want) in [
+            (Light, MatchMacos, Appearance::Porcelain),
+            (Dark, MatchMacos, Appearance::Midnight),
+            (Light, Midnight, Appearance::Midnight),
+            (Dark, Porcelain, Appearance::Porcelain),
+        ] {
+            assert_eq!(theme_for(appearance, choice).appearance, want);
+        }
+    }
+
+    #[test]
+    fn file_urls_decode_to_paths() {
+        assert_eq!(
+            path_from_file_url("file:///Users/me/My%20Repo/"),
+            Some(PathBuf::from("/Users/me/My Repo/"))
+        );
+        assert_eq!(
+            path_from_file_url("file://localhost/tmp/caf%C3%A9"),
+            Some(PathBuf::from("/tmp/café"))
+        );
+        assert_eq!(
+            path_from_file_url("file:///a%2"),
+            Some(PathBuf::from("/a%2"))
+        );
+        assert_eq!(path_from_file_url("https://example.invalid/x"), None);
+    }
+}

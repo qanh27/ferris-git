@@ -1,0 +1,26 @@
+[package]
+name = "ferris-git"
+description = "Git access for ferris-git: gix reads and the git CLI runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ferris-core.workspace = true
+smallvec.workspace = true
+gix.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+ferris-testutil = { path = "../ferris-testutil" }
+ferris-graph = { path = "../ferris-graph" }
+ferris-diff.workspace = true
+proptest.workspace = true
+gix.workspace = true

@@ -1,0 +1,7 @@
+To ../r.git
+ ! [rejected]        main -> main (remote ref updated since checkout)
+error: failed to push some refs to '../r.git'
+hint: Updates were rejected because the tip of the remote-tracking branch has
+hint: been updated since the last checkout. If you want to integrate the
+hint: remote changes, use 'git pull' before pushing again.
+hint: See the 'Note about fast-forwards' in 'git push --help' for details.

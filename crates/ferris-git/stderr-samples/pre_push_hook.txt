@@ -1,0 +1,2 @@
+tests failed
+error: failed to push some refs to '/tmp/sample/origin.git'

@@ -1,0 +1,433 @@
+use std::path::PathBuf;
+
+use ferris_core::{
+    ChangeKind, DiffLine, DiffOptions, DiffSpec, FileDiff, GitError, Hunk, LineKind, Oid, Result,
+};
+use gix::diff::blob::{Algorithm, InternedInput, TokenSource, diff_with_slider_heuristics};
+use gix::object::tree::EntryKind;
+use gix::object::tree::diff::ChangeDetached as Change;
+
+use crate::repository::{Repository, other};
+
+/// git looks for a NUL byte in this many leading bytes to call a file binary.
+const BINARY_PROBE: usize = 8000;
+
+impl Repository {
+    /// A blob's bytes, for highlighting whole files.
+    pub fn blob(&self, id: Oid) -> Result<Vec<u8>> {
+        let repo = self.local();
+        let object = repo.find_object(id).map_err(|_| GitError::NotFound {
+            what: format!("blob {id}"),
+        })?;
+        if object.kind != gix::object::Kind::Blob {
+            return Err(GitError::NotFound {
+                what: format!("blob {id}"),
+            });
+        }
+        Ok(object.detach().data)
+    }
+
+    /// The one diff entry point: commits and ranges compare trees; staged and
+    /// unstaged compare HEAD, the index and the working tree.
+    pub fn diff(&self, spec: &DiffSpec, opts: &DiffOptions) -> Result<Vec<FileDiff>> {
+        let repo = self.local();
+        let described: Vec<Described> = match spec {
+            DiffSpec::Commit(_) | DiffSpec::Range { .. } => tree_changes(&repo, spec)?
+                .into_iter()
+                .filter_map(describe)
+                .collect(),
+            DiffSpec::Stash {
+                commit,
+                include_untracked,
+            } => {
+                let mut changes = tree_changes(&repo, &DiffSpec::Commit(*commit))?;
+                if *include_untracked {
+                    // A stash made with untracked files has them as a
+                    // parentless third parent.
+                    let third = repo
+                        .find_commit(*commit)
+                        .map_err(|_| GitError::NotFound {
+                            what: format!("stash {commit}"),
+                        })?
+                        .parent_ids()
+                        .nth(2)
+                        .map(|p| p.detach());
+                    if let Some(third) = third {
+                        changes.extend(tree_changes(&repo, &DiffSpec::Commit(third))?);
+                    }
+                }
+                changes.into_iter().filter_map(describe).collect()
+            }
+            DiffSpec::Staged { path } => working::staged(&repo, path.as_deref())?,
+            DiffSpec::Unstaged { path } => working::unstaged(&repo, path.as_deref())?,
+        };
+        let mut files = Vec::with_capacity(described.len());
+        for d in described {
+            files.push(file_diff(&repo, d, opts)?);
+        }
+        files.sort_by(|a, b| a.path().cmp(&b.path()));
+        Ok(files)
+    }
+}
+
+/// Tree-level changes for a commit or range, with rename detection as the
+/// repository configures it (`diff.renames`, on by default).
+pub(crate) fn tree_changes(repo: &gix::Repository, spec: &DiffSpec) -> Result<Vec<Change>> {
+    let tree_of = |id: Oid| {
+        repo.find_commit(id)
+            .map_err(|_| GitError::NotFound {
+                what: format!("commit {id}"),
+            })?
+            .tree()
+            .map_err(|e| other("read tree", e))
+    };
+    let (old, new) = match spec {
+        DiffSpec::Commit(id) => {
+            let commit = repo.find_commit(*id).map_err(|_| GitError::NotFound {
+                what: format!("commit {id}"),
+            })?;
+            let parent = commit.parent_ids().next().map(|p| p.detach());
+            (parent.map(tree_of).transpose()?, tree_of(*id)?)
+        }
+        DiffSpec::Range { from, to } => (Some(tree_of(*from)?), tree_of(*to)?),
+        DiffSpec::Staged { .. } | DiffSpec::Unstaged { .. } | DiffSpec::Stash { .. } => {
+            return Err(other("diff trees", "not a commit or range diff"));
+        }
+    };
+    repo.diff_tree_to_tree(old.as_ref(), Some(&new), None)
+        .map_err(|e| other("diff trees", e))
+}
+
+/// One changed file, in our terms. Directories are dropped.
+pub(crate) struct Described {
+    pub old_path: Option<PathBuf>,
+    pub new_path: Option<PathBuf>,
+    pub status: ChangeKind,
+    old: Option<Side>,
+    new: Option<Side>,
+}
+
+/// One side of a file change: its mode and where its bytes are.
+#[derive(Debug, Clone)]
+pub(crate) struct Side {
+    mode: gix::object::tree::EntryMode,
+    source: Source,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum Source {
+    /// A blob in the object database (commits and the index).
+    Object(Oid),
+    /// A file in the working tree, read from disk.
+    Disk(PathBuf),
+}
+
+impl Side {
+    pub(crate) fn object(mode: gix::object::tree::EntryMode, id: Oid) -> Self {
+        Self {
+            mode,
+            source: Source::Object(id),
+        }
+    }
+
+    pub(crate) fn disk(mode: gix::object::tree::EntryMode, path: PathBuf) -> Self {
+        Self {
+            mode,
+            source: Source::Disk(path),
+        }
+    }
+}
+
+impl Described {
+    pub fn path(&self) -> PathBuf {
+        self.new_path
+            .clone()
+            .or_else(|| self.old_path.clone())
+            .unwrap_or_default()
+    }
+}
+
+pub(crate) fn describe(c: Change) -> Option<Described> {
+    match c {
+        Change::Addition {
+            location,
+            entry_mode,
+            id,
+            ..
+        } if entry_mode.kind() != EntryKind::Tree => Some(Described {
+            old_path: None,
+            new_path: Some(path(location.as_ref())),
+            status: ChangeKind::Added,
+            old: None,
+            new: Some(Side::object(entry_mode, id)),
+        }),
+        Change::Deletion {
+            location,
+            entry_mode,
+            id,
+            ..
+        } if entry_mode.kind() != EntryKind::Tree => Some(Described {
+            old_path: Some(path(location.as_ref())),
+            new_path: None,
+            status: ChangeKind::Deleted,
+            old: Some(Side::object(entry_mode, id)),
+            new: None,
+        }),
+        Change::Modification {
+            location,
+            previous_entry_mode,
+            previous_id,
+            entry_mode,
+            id,
+        } if entry_mode.kind() != EntryKind::Tree => {
+            let p = path(location.as_ref());
+            let status = if file_type(previous_entry_mode) != file_type(entry_mode) {
+                ChangeKind::TypeChanged
+            } else {
+                ChangeKind::Modified
+            };
+            Some(Described {
+                old_path: Some(p.clone()),
+                new_path: Some(p),
+                status,
+                old: Some(Side::object(previous_entry_mode, previous_id)),
+                new: Some(Side::object(entry_mode, id)),
+            })
+        }
+        Change::Rewrite {
+            source_location,
+            source_entry_mode,
+            source_id,
+            location,
+            entry_mode,
+            id,
+            copy,
+            ..
+        } if entry_mode.kind() != EntryKind::Tree => {
+            let from = path(source_location.as_ref());
+            Some(Described {
+                old_path: Some(from.clone()),
+                new_path: Some(path(location.as_ref())),
+                status: if copy {
+                    ChangeKind::Copied { from }
+                } else {
+                    ChangeKind::Renamed { from }
+                },
+                old: Some(Side::object(source_entry_mode, source_id)),
+                new: Some(Side::object(entry_mode, id)),
+            })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn path(b: &gix::bstr::BStr) -> PathBuf {
+    // Non-UTF-8 paths on Windows fall back to a lossy conversion.
+    gix::path::from_bstr(b)
+        .map(|p| p.into_owned())
+        .unwrap_or_else(|_| PathBuf::from(b.to_string()))
+}
+
+/// git reports a mode change as T only when the object type changes
+/// (file, symlink, submodule); toggling the executable bit is an M.
+pub(crate) fn file_type(mode: gix::object::tree::EntryMode) -> EntryKind {
+    match mode.kind() {
+        EntryKind::BlobExecutable => EntryKind::Blob,
+        k => k,
+    }
+}
+
+fn file_diff(repo: &gix::Repository, d: Described, opts: &DiffOptions) -> Result<FileDiff> {
+    let bytes = |side: &Option<Side>| -> Result<Vec<u8>> {
+        let Some(side) = side else {
+            return Ok(Vec::new());
+        };
+        // Submodules (commits) have no content to diff here.
+        if side.mode.kind() == EntryKind::Commit {
+            return Ok(Vec::new());
+        }
+        match &side.source {
+            Source::Object(id) => repo
+                .find_object(*id)
+                .map(|o| o.detach().data)
+                .map_err(|e| other("read blob", e)),
+            // A symlink's content is its target, as git stores it.
+            Source::Disk(path) if side.mode.kind() == EntryKind::Link => {
+                use std::os::unix::ffi::OsStrExt;
+                std::fs::read_link(path)
+                    .map(|t| t.as_os_str().as_bytes().to_vec())
+                    .map_err(|e| other("read link", e))
+            }
+            Source::Disk(path) => std::fs::read(path).map_err(|e| other("read file", e)),
+        }
+    };
+    let old = bytes(&d.old)?;
+    let new = bytes(&d.new)?;
+    let binary = is_binary(&old) || is_binary(&new);
+    let mode = |s: &Option<Side>| s.as_ref().map(|s| u32::from(s.mode.value()));
+    // Only stored blobs have ids; a working-tree file is not in the database.
+    let blob_id = |s: &Option<Side>| match s {
+        Some(Side {
+            mode,
+            source: Source::Object(id),
+        }) if mode.kind() != EntryKind::Commit => Some(*id),
+        _ => None,
+    };
+    Ok(FileDiff {
+        old_mode: mode(&d.old),
+        new_mode: mode(&d.new),
+        old_id: blob_id(&d.old),
+        new_id: blob_id(&d.new),
+        hunks: if binary {
+            Vec::new()
+        } else {
+            hunks(&old, &new, opts)
+        },
+        old_path: d.old_path,
+        new_path: d.new_path,
+        status: d.status,
+        binary,
+    })
+}
+
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(BINARY_PROBE)].contains(&0)
+}
+
+/// Lines including their `\n`, matching the tokenizer imara uses for `&[u8]`.
+fn lines(data: &[u8]) -> Vec<&[u8]> {
+    data.split_inclusive(|&b| b == b'\n').collect()
+}
+
+fn line(kind: LineKind, raw: &[u8], old_no: Option<u32>, new_no: Option<u32>) -> DiffLine {
+    let (content, no_newline) = match raw.strip_suffix(b"\n") {
+        Some(c) => (c.to_vec(), false),
+        None => (raw.to_vec(), true),
+    };
+    DiffLine {
+        kind,
+        old_no,
+        new_no,
+        content,
+        no_newline,
+    }
+}
+
+/// Lines with every whitespace byte removed, as tokens, for `-w`.
+struct Stripped<'a>(&'a [Vec<u8>]);
+
+impl<'a> TokenSource for Stripped<'a> {
+    type Token = &'a [u8];
+    type Tokenizer = std::iter::Map<std::slice::Iter<'a, Vec<u8>>, fn(&'a Vec<u8>) -> &'a [u8]>;
+
+    fn tokenize(&self) -> Self::Tokenizer {
+        self.0.iter().map(Vec::as_slice)
+    }
+
+    fn estimate_tokens(&self) -> u32 {
+        self.0.len() as u32
+    }
+}
+
+fn stripped(lines: &[&[u8]]) -> Vec<Vec<u8>> {
+    lines
+        .iter()
+        .map(|l| {
+            l.iter()
+                .copied()
+                .filter(|b| !b.is_ascii_whitespace())
+                .collect()
+        })
+        .collect()
+}
+
+/// Unified hunks with `opts.context` lines, merged like xdiff does: changes
+/// whose gap is at most twice the context share one hunk.
+pub(crate) fn hunks(old: &[u8], new: &[u8], opts: &DiffOptions) -> Vec<Hunk> {
+    let (old_lines, new_lines) = (lines(old), lines(new));
+    let changes: Vec<_> = if opts.ignore_whitespace {
+        let (a, b) = (stripped(&old_lines), stripped(&new_lines));
+        let input = InternedInput::new(Stripped(&a), Stripped(&b));
+        diff_with_slider_heuristics(Algorithm::Myers, &input)
+            .hunks()
+            .collect()
+    } else {
+        let input = InternedInput::new(old, new);
+        diff_with_slider_heuristics(Algorithm::Myers, &input)
+            .hunks()
+            .collect()
+    };
+    let context_lines = opts.context;
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut prev_old_end = 0u32;
+    while i < changes.len() {
+        let mut j = i;
+        while j + 1 < changes.len()
+            && changes[j + 1].before.start - changes[j].before.end <= 2 * context_lines
+        {
+            j += 1;
+        }
+        let (first, last) = (&changes[i], &changes[j]);
+        let before = context_lines.min(first.before.start - prev_old_end);
+        let after = context_lines.min(old_lines.len() as u32 - last.before.end);
+        let (mut o, mut n) = (first.before.start - before, first.after.start - before);
+        let (o_start, n_start) = (o, n);
+
+        let mut body = Vec::new();
+        let context = |body: &mut Vec<DiffLine>, o: &mut u32, n: &mut u32, count: u32| {
+            for _ in 0..count {
+                body.push(line(
+                    LineKind::Context,
+                    old_lines[*o as usize],
+                    Some(*o + 1),
+                    Some(*n + 1),
+                ));
+                *o += 1;
+                *n += 1;
+            }
+        };
+        for h in &changes[i..=j] {
+            let gap = h.before.start - o;
+            context(&mut body, &mut o, &mut n, gap);
+            for k in h.before.clone() {
+                body.push(line(
+                    LineKind::Delete,
+                    old_lines[k as usize],
+                    Some(k + 1),
+                    None,
+                ));
+            }
+            for k in h.after.clone() {
+                body.push(line(
+                    LineKind::Add,
+                    new_lines[k as usize],
+                    None,
+                    Some(k + 1),
+                ));
+            }
+            o = h.before.end;
+            n = h.after.end;
+        }
+        context(&mut body, &mut o, &mut n, after);
+
+        let (old_count, new_count) = (o - o_start, n - n_start);
+        // Unified format: a side with no lines names the line before it.
+        let start = |s: u32, count: u32| if count == 0 { s } else { s + 1 };
+        out.push(Hunk {
+            old_start: start(o_start, old_count),
+            old_lines: old_count,
+            new_start: start(n_start, new_count),
+            new_lines: new_count,
+            lines: body,
+        });
+        prev_old_end = last.before.end;
+        i = j + 1;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests;
+mod working;

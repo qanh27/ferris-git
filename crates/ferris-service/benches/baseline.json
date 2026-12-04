@@ -1,0 +1,7 @@
+{
+  "median_ns": {
+    "history/layout_10k_rows": 5907573.147817461,
+    "history/walk_first_5k": 49846802.1
+  },
+  "note": "git/git v2.47.0, blobless clone as in the Bench workflow; Apple Silicon Mac, release bench profile"
+}

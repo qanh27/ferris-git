@@ -1,0 +1,21 @@
+[package]
+name = "ferris-core"
+description = "Core domain types for ferris-git"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+gix-hash = { workspace = true, features = ["serde"] }
+serde.workspace = true
+smallvec.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

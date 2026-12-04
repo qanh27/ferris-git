@@ -1,0 +1,585 @@
+//! `GitCommand`: the only code that spawns `git`.
+//!
+//! Every CLI call gets the same binary and `PATH` ([`GitEnv`]), the same
+//! environment (no terminal prompts, C locale, no inherited `GIT_DIR`), and
+//! the same `-c` flags. stderr is streamed line by line (progress lines end in
+//! `\r`), stdin can be fed, and a [`CancelToken`] kills git and everything it
+//! started. A non-zero exit is not an error here: the caller hands the
+//! [`Output`] to the error classifier.
+
+use std::collections::VecDeque;
+use std::ffi::{OsStr, OsString};
+use std::io::{Read, Write};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+use ferris_core::{GitError, Result};
+
+use crate::GitEnv;
+
+/// Flags passed before every subcommand, so output is plain and paths are not
+/// C-quoted.
+const STANDARD_FLAGS: &[&str] = &["-c", "color.ui=false", "-c", "core.quotePath=false"];
+
+/// Inherited variables that would point git at another repository or index.
+const CLEARED_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+/// How often a running command checks for cancellation and exit.
+const POLL: Duration = Duration::from_millis(10);
+
+/// Shared flag that stops a running command. Cloning shares the flag.
+#[derive(Debug, Clone, Default)]
+pub struct CancelToken(Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+/// One git invocation.
+#[derive(Default)]
+pub struct Request<'a> {
+    pub args: Vec<OsString>,
+    /// Written to git's stdin, which is then closed. `None` gives an empty stdin.
+    pub stdin: Option<Vec<u8>>,
+    pub cancel: Option<&'a CancelToken>,
+    /// Called on the calling thread for each stderr line, without its `\n` or `\r`.
+    pub on_stderr_line: Option<&'a mut dyn FnMut(&str)>,
+}
+
+impl<'a> Request<'a> {
+    pub fn new<I, S>(args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        Self {
+            args: args.into_iter().map(|a| a.as_ref().to_owned()).collect(),
+            ..Default::default()
+        }
+    }
+
+    pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(input.into());
+        self
+    }
+
+    pub fn cancel(mut self, token: &'a CancelToken) -> Self {
+        self.cancel = Some(token);
+        self
+    }
+
+    pub fn on_stderr_line(mut self, f: &'a mut dyn FnMut(&str)) -> Self {
+        self.on_stderr_line = Some(f);
+        self
+    }
+}
+
+/// What a finished command produced.
+#[derive(Debug, Clone)]
+pub struct Output {
+    /// The command as a person would type it (`git -c … status`), for logs.
+    pub command_line: String,
+    /// The git subcommand (`push`, `commit`, …); empty if there was none.
+    pub subcommand: String,
+    /// `None` if git was killed by a signal.
+    pub exit_code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+    pub duration: Duration,
+}
+
+impl Output {
+    pub fn success(&self) -> bool {
+        self.exit_code == Some(0)
+    }
+
+    pub fn stdout_str(&self) -> String {
+        String::from_utf8_lossy(&self.stdout).into_owned()
+    }
+}
+
+/// Most runs the command log keeps; older ones drop off.
+pub const LOG_CAPACITY: usize = 500;
+/// Output kept per log entry (stdout then stderr), in bytes.
+const LOG_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// One recorded git run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogEntry {
+    pub started: SystemTime,
+    pub command_line: String,
+    pub duration: Duration,
+    /// `None` if git was killed, cancelled, or never started.
+    pub exit_code: Option<i32>,
+    pub cancelled: bool,
+    /// stdout then stderr, cut to 16 KiB.
+    pub output: String,
+}
+
+/// Every git run, newest last, bounded to [`LOG_CAPACITY`] entries.
+#[derive(Debug, Default)]
+pub struct CommandLog {
+    entries: Mutex<VecDeque<LogEntry>>,
+}
+
+impl CommandLog {
+    fn push(&self, entry: LogEntry) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries.len() == LOG_CAPACITY {
+            entries.pop_front();
+        }
+        entries.push_back(entry);
+    }
+
+    /// A copy of the log, oldest first.
+    pub fn entries(&self) -> Vec<LogEntry> {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.iter().cloned().collect()
+    }
+}
+
+/// stdout then stderr, cut at a character boundary to the log limit.
+fn log_output(stdout: &[u8], stderr: &str) -> String {
+    let mut text = String::from_utf8_lossy(stdout).into_owned();
+    if !text.is_empty() && !stderr.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(stderr);
+    if text.len() > LOG_OUTPUT_BYTES {
+        let mut cut = LOG_OUTPUT_BYTES;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push_str("\n… (cut)");
+    }
+    text
+}
+
+/// Runs git in one working directory and records every run.
+#[derive(Debug, Clone)]
+pub struct GitCommand {
+    env: GitEnv,
+    cwd: PathBuf,
+    log: Arc<CommandLog>,
+}
+
+impl GitCommand {
+    pub fn new(env: GitEnv, cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            env,
+            cwd: cwd.into(),
+            log: Arc::default(),
+        }
+    }
+
+    pub fn log(&self) -> &CommandLog {
+        &self.log
+    }
+
+    /// Run with plain arguments: no stdin, no cancel, no progress.
+    #[allow(dead_code)] // For CLI read fallbacks; tests use it today.
+    pub fn run<I, S>(&self, args: I) -> Result<Output>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        self.run_with(Request::new(args))
+    }
+
+    pub fn run_with(&self, req: Request<'_>) -> Result<Output> {
+        let Request {
+            args,
+            stdin,
+            cancel,
+            mut on_stderr_line,
+        } = req;
+        let command_line = command_line(&args);
+        let subcommand = subcommand(&args);
+        let started = SystemTime::now();
+        let start = Instant::now();
+        let record = |exit_code, cancelled, output: String| {
+            self.log.push(LogEntry {
+                started,
+                command_line: command_line.clone(),
+                duration: start.elapsed(),
+                exit_code,
+                cancelled,
+                output,
+            });
+        };
+        let spawn_failed = |e: std::io::Error| {
+            let message = format!("could not start git: {e}");
+            record(None, false, message.clone());
+            GitError::Other {
+                command: command_line.clone(),
+                stderr: message,
+            }
+        };
+
+        let mut cmd = Command::new(&self.env.git);
+        cmd.args(STANDARD_FLAGS)
+            .args(&args)
+            .current_dir(&self.cwd)
+            .env("PATH", &self.env.path)
+            .env("GIT_TERMINAL_PROMPT", "0")
+            // Nothing the app runs may open an editor: git keeps the message
+            // it prepared (a merge's, a revert's) instead.
+            .env("GIT_EDITOR", "true")
+            .env("GIT_SEQUENCE_EDITOR", "true")
+            .env("GIT_MERGE_AUTOEDIT", "no")
+            .env("LC_ALL", "C")
+            .stdin(if stdin.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for var in CLEARED_ENV {
+            cmd.env_remove(var);
+        }
+        if let Some(askpass) = &self.env.askpass {
+            cmd.envs(askpass.vars());
+        }
+        #[cfg(unix)]
+        {
+            // Its own process group, so cancel can stop ssh and other helpers too.
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+
+        let mut child = cmd.spawn().map_err(spawn_failed)?;
+
+        // stdin, stdout and stderr each get a thread, so a full pipe never blocks git.
+        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
+            std::thread::spawn(move || {
+                // git may exit before reading everything; that is its call.
+                let _ = pipe.write_all(&input);
+            });
+        }
+        let stdout = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.read_to_end(&mut buf);
+                buf
+            })
+        });
+        let (line_tx, line_rx) = mpsc::channel::<String>();
+        let stderr = child.stderr.take().map(|pipe| {
+            std::thread::spawn(move || {
+                let mut all = Vec::new();
+                split_lines(pipe, |line| {
+                    all.extend_from_slice(line);
+                    all.push(b'\n');
+                    let _ = line_tx.send(String::from_utf8_lossy(line).into_owned());
+                });
+                String::from_utf8_lossy(&all).into_owned()
+            })
+        });
+
+        let mut deliver = |line: String| {
+            if let Some(f) = on_stderr_line.as_mut() {
+                f(&line);
+            }
+        };
+        let status = loop {
+            if cancel.is_some_and(CancelToken::is_cancelled) {
+                kill(&mut child);
+                record(None, true, String::new());
+                // Pipe threads finish once the group is gone; don't wait on them.
+                return Err(GitError::Cancelled);
+            }
+            match line_rx.recv_timeout(POLL) {
+                Ok(line) => deliver(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // stderr closed: git is exiting.
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(status) = child.try_wait().map_err(spawn_failed)? {
+                        break status;
+                    }
+                    std::thread::sleep(POLL);
+                }
+            }
+        };
+        let stdout = stdout.and_then(|t| t.join().ok()).unwrap_or_default();
+        let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        // Lines that arrived after the last poll.
+        for line in line_rx.try_iter() {
+            deliver(line);
+        }
+        record(status.code(), false, log_output(&stdout, &stderr));
+        Ok(Output {
+            command_line,
+            subcommand,
+            exit_code: status.code(),
+            stdout,
+            stderr,
+            duration: start.elapsed(),
+        })
+    }
+}
+
+/// The first argument that is not a global option (skipping `-c`/`-C` values).
+fn subcommand(args: &[OsString]) -> String {
+    let mut it = args.iter().map(|a| a.to_string_lossy());
+    while let Some(arg) = it.next() {
+        match arg.as_ref() {
+            "-c" | "-C" => {
+                it.next();
+            }
+            a if a.starts_with('-') => {}
+            a => return a.to_owned(),
+        }
+    }
+    String::new()
+}
+
+/// `git -c … <args>`, quoting arguments that contain spaces.
+pub(crate) fn command_line(args: &[OsString]) -> String {
+    std::iter::once("git".to_owned())
+        .chain(STANDARD_FLAGS.iter().map(|s| (*s).to_owned()))
+        .chain(args.iter().map(|a| {
+            let a = a.to_string_lossy();
+            if a.is_empty() || a.contains(char::is_whitespace) {
+                format!("'{a}'")
+            } else {
+                a.into_owned()
+            }
+        }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Call `f` for each line ending in `\n` or `\r` (a final unterminated line too).
+/// Empty lines between `\r\n` are skipped.
+fn split_lines(mut r: impl Read, mut f: impl FnMut(&[u8])) {
+    let mut buf = [0u8; 8192];
+    let mut line = Vec::new();
+    let mut last_was_cr = false;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        for &b in &buf[..n] {
+            match b {
+                b'\n' if last_was_cr && line.is_empty() => {}
+                b'\n' | b'\r' => {
+                    f(&line);
+                    line.clear();
+                }
+                _ => line.push(b),
+            }
+            last_was_cr = b == b'\r';
+        }
+    }
+    if !line.is_empty() {
+        f(&line);
+    }
+}
+
+/// Stop git and its process group.
+fn kill(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        // No libc here (unsafe is forbidden); kill(1) signals the whole group.
+        let _ = Command::new("/bin/kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use ferris_core::GitError;
+
+    use super::{CancelToken, GitCommand, Request, split_lines};
+    use crate::GitEnv;
+
+    fn git(fixture: &ferris_testutil::Fixture) -> GitCommand {
+        GitCommand::new(GitEnv::detect().unwrap(), fixture.path())
+    }
+
+    #[test]
+    fn success_returns_stdout_and_timing() {
+        let fx = ferris_testutil::fixture("linear");
+        let out = git(&fx).run(["rev-parse", "HEAD"]).unwrap();
+        assert!(out.success());
+        assert_eq!(out.stdout_str().trim(), fx.git(&["rev-parse", "HEAD"]));
+        assert!(out.duration > Duration::ZERO);
+        assert_eq!(
+            out.command_line,
+            "git -c color.ui=false -c core.quotePath=false rev-parse HEAD"
+        );
+        assert_eq!(out.subcommand, "rev-parse");
+    }
+
+    #[test]
+    fn non_zero_exit_is_an_output_not_an_error() {
+        let fx = ferris_testutil::fixture("linear");
+        let out = git(&fx)
+            .run(["rev-parse", "--verify", "no-such-ref"])
+            .unwrap();
+        assert_eq!(out.exit_code, Some(128));
+        assert!(!out.success());
+        assert!(out.stderr.contains("fatal"), "{}", out.stderr);
+    }
+
+    #[test]
+    fn stdin_is_fed_to_git() {
+        let fx = ferris_testutil::fixture("linear");
+        let out = git(&fx)
+            .run_with(Request::new(["hash-object", "--stdin"]).stdin("hello\n"))
+            .unwrap();
+        // `printf 'hello\n' | git hash-object --stdin`
+        assert_eq!(
+            out.stdout_str().trim(),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    #[test]
+    fn prompts_are_off_and_the_locale_is_c() {
+        let fx = ferris_testutil::fixture("linear");
+        let out = git(&fx)
+            .run([
+                "-c",
+                "alias.env=!echo \"$GIT_TERMINAL_PROMPT $LC_ALL\"",
+                "env",
+            ])
+            .unwrap();
+        assert_eq!(out.stdout_str().trim(), "0 C");
+    }
+
+    #[test]
+    fn cancel_stops_a_running_command_and_its_children() {
+        let fx = ferris_testutil::fixture("linear");
+        let token = CancelToken::new();
+        let canceller = token.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            canceller.cancel();
+        });
+        let marker = fx.path().join("survived");
+        let script = format!("alias.slow=!sleep 3; touch '{}'", marker.display());
+        let start = Instant::now();
+        let result = git(&fx).run_with(Request::new(["-c", &script, "slow"]).cancel(&token));
+        assert!(matches!(result, Err(GitError::Cancelled)), "{result:?}");
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "returned promptly"
+        );
+        std::thread::sleep(Duration::from_millis(3_500));
+        assert!(!marker.exists(), "the shell git started was killed too");
+    }
+
+    #[test]
+    fn stderr_lines_stream_to_the_caller() {
+        let fx = ferris_testutil::fixture("linear");
+        let mut lines = Vec::new();
+        let mut collect = |l: &str| lines.push(l.to_owned());
+        let out = git(&fx)
+            .run_with(
+                Request::new([
+                    "-c",
+                    "alias.progress=!printf '10%%\\r50%%\\r100%%, done.\\nok\\n' >&2",
+                    "progress",
+                ])
+                .on_stderr_line(&mut collect),
+            )
+            .unwrap();
+        assert!(out.success(), "{}", out.stderr);
+        assert_eq!(lines, ["10%", "50%", "100%, done.", "ok"]);
+        assert_eq!(out.stderr, "10%\n50%\n100%, done.\nok\n");
+    }
+
+    #[test]
+    fn subcommand_skips_global_options() {
+        let args = |a: &[&str]| {
+            a.iter()
+                .map(Into::into)
+                .collect::<Vec<std::ffi::OsString>>()
+        };
+        assert_eq!(
+            super::subcommand(&args(&["-c", "a=b", "--no-pager", "push", "-f"])),
+            "push"
+        );
+        assert_eq!(super::subcommand(&args(&["-C", "/x", "status"])), "status");
+        assert_eq!(super::subcommand(&args(&["--version"])), "");
+    }
+
+    #[test]
+    fn every_run_is_logged_and_the_log_is_bounded() {
+        let fx = ferris_testutil::fixture("linear");
+        let git = git(&fx);
+        git.run(["rev-parse", "HEAD"]).unwrap();
+        git.run(["rev-parse", "--verify", "no-such-ref"]).unwrap();
+        let token = CancelToken::new();
+        token.cancel();
+        let _ = git.run_with(Request::new(["status"]).cancel(&token));
+        let log = git.log().entries();
+        assert_eq!(log.len(), 3);
+        assert!(log[0].command_line.ends_with("rev-parse HEAD"));
+        assert_eq!(log[0].exit_code, Some(0));
+        assert_eq!(log[0].output.trim(), fx.git(&["rev-parse", "HEAD"]));
+        assert_eq!(log[1].exit_code, Some(128));
+        assert!(log[1].output.contains("fatal"));
+        assert!(log[2].cancelled);
+        assert_eq!(log[2].exit_code, None);
+        // Clones share the log, so a repository's runs all land in one place.
+        let clone = git.clone();
+        for _ in 0..super::LOG_CAPACITY {
+            clone.run(["--version"]).unwrap();
+        }
+        let log = git.log().entries();
+        assert_eq!(log.len(), super::LOG_CAPACITY);
+        assert!(log.iter().all(|e| e.command_line.ends_with("--version")));
+    }
+
+    #[test]
+    fn log_output_is_cut_at_a_char_boundary() {
+        let long = "é".repeat(20_000);
+        let text = super::log_output(long.as_bytes(), "err");
+        assert!(text.len() <= 16 * 1024 + "\n… (cut)".len());
+        assert!(text.ends_with("… (cut)"));
+        assert_eq!(super::log_output(b"out", "err"), "out\nerr");
+    }
+
+    #[test]
+    fn lines_split_on_cr_and_lf() {
+        let mut lines = Vec::new();
+        split_lines(&b"a\r\nb\rc\n\nd"[..], |l| {
+            lines.push(String::from_utf8_lossy(l).into_owned())
+        });
+        assert_eq!(lines, ["a", "b", "c", "", "d"]);
+    }
+}

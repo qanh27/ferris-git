@@ -1,0 +1,347 @@
+//! Discarding working-tree changes, always with a backup first, and putting a
+//! backup back.
+
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use ferris_core::{ApplyTarget, Backup, GitError, Oid, Patch, Result};
+
+use super::op::{GitOp, OpContext};
+use crate::repository::{Repository, other};
+
+/// What to throw away.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Discard {
+    /// Whole files: tracked ones go back to their staged content, untracked
+    /// ones are deleted.
+    Files {
+        tracked: Vec<PathBuf>,
+        untracked: Vec<PathBuf>,
+    },
+    /// Selected lines or hunks, from `ferris_diff::build_patch` on the
+    /// unstaged diff with `Rule::KeepUnselectedNew`.
+    Lines(Patch),
+}
+
+impl Discard {
+    /// The ops that do the discard, in order. Their descriptions are what the
+    /// confirm dialog shows and what the backups are labelled with.
+    pub fn ops(&self) -> Vec<GitOp> {
+        match self {
+            Discard::Files { tracked, untracked } => [
+                (!tracked.is_empty()).then(|| GitOp::Discard {
+                    paths: tracked.clone(),
+                }),
+                (!untracked.is_empty()).then(|| GitOp::DeleteUntracked {
+                    paths: untracked.clone(),
+                }),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            Discard::Lines(patch) => vec![GitOp::ApplyPatch {
+                patch: patch.clone(),
+                target: ApplyTarget::WorktreeReverse,
+            }],
+        }
+    }
+}
+
+impl Repository {
+    /// Back up every file `what` touches, then discard. If the backup fails,
+    /// nothing is discarded. Returns the backups to record.
+    pub fn discard(&self, what: &Discard, ctx: &OpContext) -> Result<Vec<Backup>> {
+        let ops = what.ops();
+        let mut backups = Vec::new();
+        for op in &ops {
+            let paths: Vec<PathBuf> = match op {
+                GitOp::Discard { paths } | GitOp::DeleteUntracked { paths } => paths.clone(),
+                GitOp::ApplyPatch { patch, .. } => vec![patch.path.clone()],
+                _ => Vec::new(),
+            };
+            backups.extend(self.back_up(&paths, &op.description(), ctx)?);
+        }
+        for op in &ops {
+            self.run_op(op, ctx)?;
+        }
+        Ok(backups)
+    }
+
+    /// Save the current bytes of `paths` as blobs. Only regular files are
+    /// saved: a missing file has nothing to lose, and a symlink's target is
+    /// one line the diff already shows.
+    pub fn back_up(&self, paths: &[PathBuf], reason: &str, ctx: &OpContext) -> Result<Vec<Backup>> {
+        let workdir = self.require_workdir()?;
+        let files: Vec<(PathBuf, bool)> = paths
+            .iter()
+            .filter_map(|p| {
+                let meta = std::fs::symlink_metadata(workdir.join(p)).ok()?;
+                meta.is_file().then(|| (p.clone(), executable(&meta)))
+            })
+            .collect();
+        if files.is_empty() {
+            return Ok(Vec::new());
+        }
+        let op = GitOp::BackUp {
+            paths: files.iter().map(|(p, _)| p.clone()).collect(),
+        };
+        let out = self.run_op(&op, ctx)?;
+        let ids: Vec<Oid> = out
+            .stdout
+            .lines()
+            .map(|l| Oid::from_hex(l.trim().as_bytes()).map_err(|e| other("back up", e)))
+            .collect::<Result<_>>()?;
+        if ids.len() != files.len() {
+            return Err(other(
+                "back up",
+                format!("{} ids for {} files", ids.len(), files.len()),
+            ));
+        }
+        let saved_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        Ok(files
+            .into_iter()
+            .zip(ids)
+            .map(|((path, executable), blob)| Backup {
+                path,
+                blob,
+                executable,
+                saved_at,
+                reason: reason.to_owned(),
+            })
+            .collect())
+    }
+
+    /// Write a backup's bytes back to its path. Whatever is there now is
+    /// backed up first (and returned) unless it is already the same.
+    pub fn restore(&self, backup: &Backup, ctx: &OpContext) -> Result<Option<Backup>> {
+        let workdir = self.require_workdir()?;
+        let bytes = self.blob(backup.blob).map_err(|_| GitError::NotFound {
+            what: format!(
+                "the backup of {} (git gc may have removed it)",
+                backup.path.display()
+            ),
+        })?;
+        let target = workdir.join(&backup.path);
+        let previous = match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.is_file() => {
+                let same = std::fs::read(&target).is_ok_and(|now| now == bytes)
+                    && executable(&meta) == backup.executable;
+                if same {
+                    return Ok(None);
+                }
+                let reason = format!("Restore {}", backup.path.display());
+                self.back_up(std::slice::from_ref(&backup.path), &reason, ctx)?
+                    .pop()
+            }
+            Ok(_) => {
+                return Err(other(
+                    "restore",
+                    format!("{} is not a regular file", backup.path.display()),
+                ));
+            }
+            Err(_) => None,
+        };
+        write_file(&target, &bytes, backup.executable).map_err(|e| other("restore", e))?;
+        Ok(previous)
+    }
+
+    fn require_workdir(&self) -> Result<&Path> {
+        self.workdir()
+            .ok_or_else(|| other("discard", "a bare repository has no working tree"))
+    }
+}
+
+fn executable(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o111 != 0
+}
+
+fn write_file(path: &Path, bytes: &[u8], executable: bool) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, bytes)?;
+    let mut perms = std::fs::metadata(path)?.permissions();
+    let mode = perms.mode();
+    perms.set_mode(if executable {
+        mode | 0o111
+    } else {
+        mode & !0o111
+    });
+    std::fs::set_permissions(path, perms)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use ferris_core::DiffSpec;
+    use ferris_diff::{Rule, Selection, build_patch};
+
+    use super::Discard;
+    use crate::{GitEnv, OpContext, Repository};
+
+    fn open(fx: &ferris_testutil::Fixture) -> Repository {
+        Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap()
+    }
+
+    /// Bytes that filters or line-ending handling would change.
+    const TRICKY: &[u8] = b"crlf\r\nno final newline\x00\xff";
+
+    #[test]
+    fn discard_files_then_restore_byte_for_byte() {
+        let fx = ferris_testutil::fixture("linear");
+        // autocrlf would change the bytes if the backup went through filters.
+        fx.git(&["config", "core.autocrlf", "true"]);
+        let file = |p: &str| fx.path().join(p);
+        std::fs::write(file("file1.txt"), TRICKY).unwrap();
+        std::fs::create_dir(file("dir")).unwrap();
+        std::fs::write(file("dir/new.sh"), b"#!/bin/sh\necho new\n").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(file("dir/new.sh"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        std::fs::remove_file(file("file2.txt")).unwrap();
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+
+        let backups = repo
+            .discard(
+                &Discard::Files {
+                    tracked: vec!["file1.txt".into(), "file2.txt".into()],
+                    untracked: vec!["dir/new.sh".into()],
+                },
+                &ctx,
+            )
+            .unwrap();
+        // The deleted file had nothing to save.
+        let saved: Vec<_> = backups
+            .iter()
+            .map(|b| (b.path.clone(), b.executable, b.reason.as_str()))
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                (
+                    PathBuf::from("file1.txt"),
+                    false,
+                    "Discard changes to 2 files"
+                ),
+                (PathBuf::from("dir/new.sh"), true, "Delete dir/new.sh"),
+            ]
+        );
+        // Checked out through autocrlf, as git does.
+        assert_eq!(std::fs::read(file("file1.txt")).unwrap(), b"content 1\r\n");
+        assert_eq!(std::fs::read(file("file2.txt")).unwrap(), b"content 2\r\n");
+        assert!(!file("dir/new.sh").exists());
+        assert!(repo.status().unwrap().is_empty(), "clean after discard");
+
+        // file1.txt holds the checked-out text now, which is saved first;
+        // dir/new.sh is gone, so there is nothing to save.
+        let saved = repo.restore(&backups[0], &ctx).unwrap().unwrap();
+        assert_eq!(repo.blob(saved.blob).unwrap(), b"content 1\r\n");
+        assert_eq!(repo.restore(&backups[1], &ctx).unwrap(), None);
+        assert_eq!(std::fs::read(file("file1.txt")).unwrap(), TRICKY);
+        assert_eq!(
+            std::fs::read(file("dir/new.sh")).unwrap(),
+            b"#!/bin/sh\necho new\n"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(file("dir/new.sh"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111, "executable again");
+        }
+        // Restoring again is a no-op.
+        assert_eq!(repo.restore(&backups[0], &ctx).unwrap(), None);
+    }
+
+    #[test]
+    fn discard_lines_then_restore() {
+        let fx = ferris_testutil::fixture("linear");
+        let lines = |three: &str, eighteen: &str| -> String {
+            (1..=20)
+                .map(|i| match i {
+                    3 => format!("{three}\n"),
+                    18 => format!("{eighteen}\n"),
+                    i => format!("{i}\n"),
+                })
+                .collect()
+        };
+        let body = lines("3", "18");
+        std::fs::write(fx.path().join("n.txt"), &body).unwrap();
+        fx.git(&["add", "n.txt"]);
+        fx.git(&["commit", "-q", "-m", "n"]);
+        let edited = lines("three", "eighteen");
+        std::fs::write(fx.path().join("n.txt"), &edited).unwrap();
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+
+        let diff = repo
+            .diff(
+                &DiffSpec::Unstaged { path: None },
+                &ferris_core::DiffOptions::default(),
+            )
+            .unwrap()
+            .remove(0);
+        assert_eq!(diff.hunks.len(), 2);
+        // Discard the second hunk: "eighteen" goes back to "18".
+        let sel = Selection::hunk(&diff, 1);
+        let patch = build_patch(&diff, &sel, Rule::KeepUnselectedNew).unwrap();
+        let backups = repo.discard(&Discard::Lines(patch), &ctx).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(backups[0].reason, "Discard selected lines in n.txt");
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("n.txt")).unwrap(),
+            lines("three", "18")
+        );
+
+        // Edit again, then restore: the edit is saved before it is replaced.
+        std::fs::write(fx.path().join("n.txt"), "later edit\n").unwrap();
+        let previous = repo.restore(&backups[0], &ctx).unwrap().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("n.txt")).unwrap(),
+            edited
+        );
+        assert_eq!(repo.blob(previous.blob).unwrap(), b"later edit\n");
+        assert_eq!(previous.reason, "Restore n.txt");
+    }
+
+    #[test]
+    fn a_failed_backup_discards_nothing() {
+        let fx = ferris_testutil::fixture("linear");
+        std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
+        let repo = open(&fx);
+        // A blob store that refuses writes makes hash-object fail.
+        let objects = fx.path().join(".git/objects");
+        use std::os::unix::fs::PermissionsExt;
+        let lock = |mode| {
+            for entry in std::fs::read_dir(&objects).unwrap() {
+                let p = entry.unwrap().path();
+                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+            std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        lock(0o555);
+        let result = repo.discard(
+            &Discard::Files {
+                tracked: vec!["file1.txt".into()],
+                untracked: vec![],
+            },
+            &OpContext::default(),
+        );
+        lock(0o755);
+        assert!(result.is_err(), "{result:?}");
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("file1.txt")).unwrap(),
+            "changed\n"
+        );
+    }
+}
