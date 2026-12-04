@@ -1,4 +1,4 @@
-use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, GitError, Oid, Result};
+use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, Oid, Result};
 
 use crate::read::diff::{describe, tree_changes};
 
@@ -58,9 +58,7 @@ impl Repository {
     /// One commit's full message, without the tree diff `commit` does.
     pub fn message(&self, id: Oid) -> Result<String> {
         let repo = self.local();
-        let commit = repo.find_commit(id).map_err(|_| GitError::NotFound {
-            what: format!("commit {id}"),
-        })?;
+        let commit = crate::repository::find_commit(&repo, id)?;
         Ok(commit.message_raw_sloppy().to_string())
     }
 
@@ -69,9 +67,7 @@ impl Repository {
     /// detection as configured for the repository (`diff.renames`, default on).
     pub fn commit(&self, id: Oid) -> Result<CommitDetail> {
         let repo = self.local();
-        let commit = repo.find_commit(id).map_err(|_| GitError::NotFound {
-            what: format!("commit {id}"),
-        })?;
+        let commit = crate::repository::find_commit(&repo, id)?;
         let parents: Vec<Oid> = commit.parent_ids().map(|p| p.detach()).collect();
         let message = commit.message_raw_sloppy().to_string();
         let summary = CommitSummary {
@@ -105,7 +101,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferris_core::ChangeKind;
+    use ferris_core::{ChangeKind, GitError};
 
     /// Our change list in `git show --name-status` form.
     fn name_status(d: &CommitDetail) -> Vec<String> {

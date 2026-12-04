@@ -74,18 +74,13 @@ impl Repository {
 /// repository configures it (`diff.renames`, on by default).
 pub(crate) fn tree_changes(repo: &gix::Repository, spec: &DiffSpec) -> Result<Vec<Change>> {
     let tree_of = |id: Oid| {
-        repo.find_commit(id)
-            .map_err(|_| GitError::NotFound {
-                what: format!("commit {id}"),
-            })?
+        crate::repository::find_commit(repo, id)?
             .tree()
             .map_err(|e| other("read tree", e))
     };
     let (old, new) = match spec {
         DiffSpec::Commit(id) => {
-            let commit = repo.find_commit(*id).map_err(|_| GitError::NotFound {
-                what: format!("commit {id}"),
-            })?;
+            let commit = crate::repository::find_commit(repo, *id)?;
             let parent = commit.parent_ids().next().map(|p| p.detach());
             (parent.map(tree_of).transpose()?, tree_of(*id)?)
         }
