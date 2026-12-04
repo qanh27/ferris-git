@@ -1518,9 +1518,13 @@ impl RepoView {
             })
             .collect();
         let len = self.history.len();
+        // The list remembers a row number; the details pane a commit. Keep
+        // the highlight on that commit when rows shift under it.
+        let row = self.selected.and_then(|id| self.history.row_of(&id));
         self.list.update(cx, |list, cx| {
             list.set_renderer(history_rows(data), cx);
             list.set_len(len, cx);
+            list.keep_selection_at(row, cx);
         });
     }
 
