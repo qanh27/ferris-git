@@ -1,4 +1,5 @@
-//! Small controls shared by the screens: the segmented control and checkboxes.
+//! Small controls shared by the screens: buttons, the segmented control and
+//! checkboxes.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -15,6 +16,34 @@ pub fn focus_ring(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
         .border_2()
         .border_color(transparent_black())
         .focus_visible(move |s| s.border_color(ring))
+}
+
+/// A text button: role and label for VoiceOver, and the focus ring. With
+/// `focus` it tracks that handle (dialogs check which button has focus);
+/// without, it is a plain Tab stop. Callers set its colours.
+pub fn button(
+    t: &Theme,
+    id: &'static str,
+    label: impl Into<SharedString>,
+    focus: Option<&FocusHandle>,
+) -> Stateful<Div> {
+    let label = label.into();
+    let ring = t.cobalt;
+    let d = div().id(id).role(Role::Button).aria_label(label.clone());
+    match focus {
+        Some(f) => d.track_focus(f),
+        None => d.tab_index(0),
+    }
+    .h(px(28.))
+    .px(px(14.))
+    .flex()
+    .items_center()
+    .rounded(metrics::RADIUS)
+    .border_2()
+    .border_color(transparent_black())
+    .focus_visible(move |s| s.border_color(ring))
+    .cursor_pointer()
+    .child(label)
 }
 
 /// Keep Tab and Shift-Tab inside a dialog. GPUI's Tab order runs through
@@ -145,6 +174,52 @@ pub fn check_mark(t: &Theme, checked: bool) -> Div {
                 .child(icon(IconName::Check, 12.).text_color(t.on_cobalt))
         })
         .when(!checked, |d| d.bg(t.raised).border_color(t.rule))
+}
+
+/// A radio: the checkbox's 16px box, round, with a dot when chosen.
+pub fn radio_mark(t: &Theme, chosen: bool) -> Div {
+    div()
+        .size(px(16.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .border_1()
+        .when(chosen, |d| {
+            d.bg(t.cobalt)
+                .border_color(t.cobalt)
+                .child(div().size(px(6.)).rounded_full().bg(t.on_cobalt))
+        })
+        .when(!chosen, |d| d.bg(t.raised).border_color(t.rule))
+}
+
+/// A radio or checkbox row; `role` and `on` say which, and whether it is set.
+pub fn option_row(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    (role, on): (Role, bool),
+    mark: Div,
+    label: String,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(role)
+        .aria_label(label.clone())
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(2.))
+        .rounded(metrics::RADIUS)
+        .border_2()
+        .border_color(transparent_black())
+        .tab_index(0)
+        .cursor_pointer()
+        .focus_visible(|s| s.border_color(t.cobalt))
+        .text_color(t.text)
+        .child(mark)
+        .child(label)
 }
 
 #[cfg(test)]

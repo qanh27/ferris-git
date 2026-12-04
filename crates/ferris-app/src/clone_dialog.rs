@@ -17,7 +17,7 @@ use crate::controls::check_mark;
 use crate::fonts;
 use crate::job_progress::job_progress;
 use crate::sign_in::Asker;
-use crate::theme::{self, Theme, metrics};
+use crate::theme::{self, metrics};
 
 pub enum CloneDialogEvent {
     /// The clone is done: open it.
@@ -308,24 +308,6 @@ impl CloneDialog {
     }
 }
 
-fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
 impl Render for CloneDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
@@ -449,25 +431,19 @@ impl Render for CloneDialog {
                             .child(branch_field),
                     )
                     .child(
-                        div()
-                            .id("clone-shallow")
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .px(px(2.))
-                            .rounded(metrics::RADIUS)
-                            .tab_index(0)
-                            .border_2()
-                            .border_color(transparent_black())
-                            .focus_visible(|s| s.border_color(t.cobalt))
-                            .cursor_pointer()
-                            .text_color(t.text)
-                            .child(check_mark(&t, self.shallow))
-                            .child("Only the latest commit (shallow)")
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        crate::controls::option_row(
+                            &t,
+                            "clone-shallow",
+                            (Role::CheckBox, self.shallow),
+                            check_mark(&t, self.shallow),
+                            "Only the latest commit (shallow)".to_owned(),
+                        )
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| {
                                 this.shallow = !this.shallow;
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     )
                     .when_some(problem, |d, p| {
                         d.child(div().text_size(px(12.)).text_color(t.del_fg).child(p))
@@ -485,28 +461,40 @@ impl Render for CloneDialog {
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    button(&t, "clone-cancel", &self.cancel, "Cancel")
-                                        .bg(t.raised)
-                                        .border_color(t.rule)
-                                        .text_color(t.text)
-                                        .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    crate::controls::button(
+                                        &t,
+                                        "clone-cancel",
+                                        "Cancel",
+                                        Some(&self.cancel),
+                                    )
+                                    .bg(t.raised)
+                                    .border_color(t.rule)
+                                    .text_color(t.text)
+                                    .on_click(cx.listener(
+                                        |_, _: &ClickEvent, _, cx| {
                                             cx.emit(CloneDialogEvent::Closed)
-                                        })),
+                                        },
+                                    )),
                                 )
                                 .child(
-                                    button(&t, "clone-ok", &self.ok, "Clone")
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .bg(t.primary_bg)
-                                        .text_color(t.primary_fg)
-                                        .when(!enabled, |b| {
-                                            b.bg(transparent_black())
-                                                .border_color(t.rule)
-                                                .text_color(t.faint)
-                                                .cursor_default()
-                                        })
-                                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                            this.start(cx)
-                                        })),
+                                    crate::controls::button(
+                                        &t,
+                                        "clone-ok",
+                                        "Clone",
+                                        Some(&self.ok),
+                                    )
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .bg(t.primary_bg)
+                                    .text_color(t.primary_fg)
+                                    .when(!enabled, |b| {
+                                        b.bg(transparent_black())
+                                            .border_color(t.rule)
+                                            .text_color(t.faint)
+                                            .cursor_default()
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, _, cx| this.start(cx)),
+                                    ),
                                 ),
                         ),
                     }),

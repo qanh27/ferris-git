@@ -4,15 +4,15 @@
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, ClickEvent, Div, FontWeight, InteractiveElement, ParentElement, Stateful,
-    StatefulInteractiveElement, Styled, Window, div, px, transparent_black,
+    App, ClickEvent, Div, FontWeight, InteractiveElement, ParentElement,
+    StatefulInteractiveElement, Styled, Window, div, px,
 };
 
 use ferris_core::RepoState;
 use ferris_service::{Sequence, SequencerAction};
 
 use crate::fonts;
-use crate::theme::{Theme, metrics};
+use crate::theme::Theme;
 
 /// What the banner says and offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,29 +122,6 @@ pub fn abort_wording(sequence: Sequence) -> (String, String, &'static str) {
     )
 }
 
-pub fn button(
-    t: &Theme,
-    id: &'static str,
-    label: impl Into<gpui_kit::SharedString>,
-) -> Stateful<Div> {
-    let label = label.into();
-    div()
-        .id(id)
-        .role(gpui_kit::Role::Button)
-        .aria_label(label.clone())
-        .tab_index(0)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
 /// The banner element; `on_action` runs for a pressed button.
 pub fn op_banner(
     t: &Theme,
@@ -152,7 +129,7 @@ pub fn op_banner(
     on_action: impl Fn(SequencerAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let secondary = |id, label| {
-        button(t, id, label)
+        crate::controls::button(t, id, label, None)
             .bg(t.panel)
             .border_color(t.rule)
             .text_color(t.text)
@@ -215,7 +192,7 @@ pub fn op_banner(
                 d.child(secondary("op-skip", "Skip").on_click(press(SequencerAction::Skip)))
             })
             .child(match blocked {
-                Some(why) => button(t, "op-continue", "Continue")
+                Some(why) => crate::controls::button(t, "op-continue", "Continue", None)
                     .bg(t.raised)
                     .border_color(t.rule)
                     .text_color(t.faint)
@@ -224,7 +201,7 @@ pub fn op_banner(
                     // Disabled: skipped by Tab.
                     .tab_stop(false)
                     .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx)),
-                None => button(t, "op-continue", "Continue")
+                None => crate::controls::button(t, "op-continue", "Continue", None)
                     .bg(t.primary_bg)
                     .text_color(t.primary_fg)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -264,7 +241,7 @@ pub fn reset_strip(
                 .child(text),
         )
         .child(
-            button(t, "reset-undo", "Undo")
+            crate::controls::button(t, "reset-undo", "Undo", None)
                 .bg(t.panel)
                 .border_color(t.rule)
                 .text_color(t.text)
@@ -272,7 +249,7 @@ pub fn reset_strip(
                 .on_click(on_undo),
         )
         .child(
-            button(t, "reset-dismiss", "Dismiss")
+            crate::controls::button(t, "reset-dismiss", "Dismiss", None)
                 .px(px(8.))
                 .text_color(t.muted)
                 .hover(|s| s.bg(t.rule))
