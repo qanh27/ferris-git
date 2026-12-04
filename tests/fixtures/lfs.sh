@@ -4,7 +4,9 @@
 # The filter is a stand-in for git-lfs (fixture-home/lfs-filter): `clean`
 # stores the content under fixture-home/lfs/ and prints the pointer, `smudge`
 # turns a pointer back into the content. It is configured in .git/config so
-# git run outside the fixture's isolated HOME sees it too.
+# git run outside the fixture's isolated HOME sees it too. The driver is
+# named lfs-standin, not lfs: a real git-lfs install (CI runners have one)
+# sets filter.lfs.process, which would win over our clean/smudge.
 source "$(dirname "$0")/lib.sh"
 
 cat >"$HOME/lfs-filter" <<'SH'
@@ -32,10 +34,10 @@ SH
 chmod +x "$HOME/lfs-filter"
 
 fixture_init
-git config filter.lfs.clean "\"$HOME/lfs-filter\" clean"
-git config filter.lfs.smudge "\"$HOME/lfs-filter\" smudge"
-git config filter.lfs.required true
-printf '*.bin filter=lfs diff=lfs merge=lfs -text\n' >.gitattributes
+git config filter.lfs-standin.clean "\"$HOME/lfs-filter\" clean"
+git config filter.lfs-standin.smudge "\"$HOME/lfs-filter\" smudge"
+git config filter.lfs-standin.required true
+printf '*.bin filter=lfs-standin diff=lfs merge=lfs -text\n' >.gitattributes
 git add .gitattributes
 _tick
 git commit -q -m "Track *.bin with LFS"
