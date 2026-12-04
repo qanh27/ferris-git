@@ -448,7 +448,7 @@ impl Render for SettingsWindow {
         let t = theme::current(cx);
         let s = settings::get(cx).clone();
         let problem = cx
-            .try_global::<settings::LoadProblem>()
+            .try_global::<settings::FileProblem>()
             .and_then(|p| p.0.clone());
         let field = |this: &Self, f: Field, mono: bool, bad: bool, cx: &mut Context<Self>| {
             let input = this.input(f);
@@ -766,11 +766,8 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(20.))
-            .when_some(problem, |d, reason| {
-                d.child(div().text_size(px(12.)).text_color(t.del_fg).child(format!(
-                    "settings.toml couldn't be read: {reason}. Changing a setting here \
-                         rewrites it."
-                )))
+            .when_some(problem, |d, problem| {
+                d.child(div().text_size(px(12.)).text_color(t.del_fg).child(problem))
             })
             .child(appearance)
             .child(diffs)
