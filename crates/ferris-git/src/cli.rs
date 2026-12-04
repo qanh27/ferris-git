@@ -171,6 +171,8 @@ fn log_output(stdout: &[u8], stderr: &str) -> String {
         text.push('\n');
     }
     text.push_str(stderr);
+    // git echoes remote URLs in its errors; the log is shown and copied.
+    let mut text = ferris_core::redact(&text).into_owned();
     if text.len() > LOG_OUTPUT_BYTES {
         let mut cut = LOG_OUTPUT_BYTES;
         while !text.is_char_boundary(cut) {
@@ -327,19 +329,14 @@ impl GitCommand {
             }
             match line_rx.recv_timeout(POLL) {
                 Ok(line) => deliver(line),
-                // Checked even while stderr is open: a background child of a
-                // hook can hold it open long after git is done.
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    if let Some(status) = child.try_wait().map_err(spawn_failed)? {
-                        break status;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(status) = child.try_wait().map_err(spawn_failed)? {
-                        break status;
-                    }
-                    std::thread::sleep(POLL);
-                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+            }
+            // Every pass, not only when stderr is quiet or closed: a hook's
+            // background child can keep it open, and busy, long after git
+            // is done.
+            if let Some(status) = child.try_wait().map_err(spawn_failed)? {
+                break status;
             }
         };
         // Let the pipes drain, but not for as long as a background child
@@ -348,8 +345,11 @@ impl GitCommand {
         let finished =
             |t: &Option<std::thread::JoinHandle<()>>| t.as_ref().is_none_or(|t| t.is_finished());
         while !(finished(&stdout) && finished(&stderr)) && Instant::now() < deadline {
-            if let Ok(line) = line_rx.recv_timeout(POLL) {
-                deliver(line);
+            match line_rx.recv_timeout(POLL) {
+                Ok(line) => deliver(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // stderr is done; stdout may still be held open.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
             }
         }
         // Lines that arrived after the last poll.
@@ -571,6 +571,27 @@ mod tests {
         assert_eq!(out.stderr, "err\n");
     }
 
+    /// One that keeps writing to the inherited stderr must not hide git's
+    /// exit either.
+    #[test]
+    fn a_chatty_background_child_does_not_hold_up_the_run() {
+        let fx = ferris_testutil::fixture("linear");
+        let start = Instant::now();
+        let out = git(&fx)
+            .run_with(Request::new([
+                "-c",
+                "alias.bg=!yes x | head -n 30000000 >&2 &",
+                "bg",
+            ]))
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(out.success());
+    }
+
     #[test]
     fn stderr_lines_stream_to_the_caller() {
         let fx = ferris_testutil::fixture("linear");
@@ -641,6 +662,11 @@ mod tests {
         assert!(text.len() <= 16 * 1024 + "\n… (cut)".len());
         assert!(text.ends_with("… (cut)"));
         assert_eq!(super::log_output(b"out", "err"), "out\nerr");
+        let text = super::log_output(
+            b"",
+            "fatal: unable to access 'https://me:s3cret@example.com/r.git/'",
+        );
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[test]
