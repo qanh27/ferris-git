@@ -480,13 +480,16 @@ impl RepoView {
 
     /// The Merge dialog into `into`, offering every other branch.
     fn merge_kind(&self, into: String, preset: Option<String>) -> DialogKind {
-        let branches = self
+        let mut branches: Vec<(bool, String)> = self
             .refs
             .iter()
             .filter(|r| matches!(r.kind, RefKind::LocalBranch | RefKind::RemoteBranch { .. }))
-            .map(|r| r.short_name.clone())
-            .filter(|n| *n != into && !n.ends_with("/HEAD"))
+            .map(|r| (r.kind != RefKind::LocalBranch, r.short_name.clone()))
+            .filter(|(_, n)| *n != into && !n.ends_with("/HEAD"))
             .collect();
+        // Local branches first, for the dialog's suggestions.
+        branches.sort_by_key(|(remote, _)| *remote);
+        let branches = branches.into_iter().map(|(_, n)| n).collect();
         DialogKind::Merge {
             into,
             branches,
