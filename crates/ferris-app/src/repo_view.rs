@@ -1518,8 +1518,27 @@ impl RepoView {
             })
             .collect();
         let len = self.history.len();
+        let spoken = {
+            let history = self.history.clone();
+            Rc::new(move |ix| {
+                history
+                    .row(ix)
+                    .map(|r| {
+                        format!(
+                            "{}, {}, {}, {}",
+                            r.summary,
+                            r.author,
+                            relative_date(r.time, r.offset, now_secs()),
+                            r.id.to_hex_with_len(7)
+                        )
+                    })
+                    .unwrap_or_default()
+                    .into()
+            }) as crate::virtual_list::RowLabel
+        };
         self.list.update(cx, |list, cx| {
             list.set_renderer(history_rows(data), cx);
+            list.set_a11y("Commits", spoken);
             list.set_len(len, cx);
         });
     }
