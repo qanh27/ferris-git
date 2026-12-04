@@ -1280,6 +1280,25 @@ impl RepoView {
         }
     }
 
+    /// The compared or selected commit left the history: end the comparison
+    /// (a blank lower pane otherwise) and clear details that no row has.
+    fn drop_missing_commits(&mut self, cx: &mut Context<Self>) {
+        let history = self.history.clone();
+        let gone = |id: Option<Oid>| id.is_some_and(|id| history.row_of(&id).is_none());
+        if gone(self.compare) {
+            self.end_compare(cx);
+        }
+        if gone(self.selected) {
+            self.selected = None;
+            self.detail = None;
+            self.detail_error = None;
+            self.diffs.clear();
+            self.files.update(cx, |files, cx| files.set_len(0, cx));
+            self.diff.update(cx, |d, cx| d.set_file(None, cx));
+            cx.notify();
+        }
+    }
+
     /// Show the `ix`th changed file in the diff pane, once diffs are loaded.
     fn show_file(&mut self, ix: usize, cx: &mut Context<Self>) {
         let file = self.diffs.get(ix).cloned();
@@ -1349,6 +1368,11 @@ impl RepoView {
             Event::HistoryChanged(history) => {
                 self.history = history;
                 self.refresh_rows(cx);
+                // Once the walk is complete, a commit not in it is gone (a
+                // reset, a filter), not just unloaded yet.
+                if self.history.complete {
+                    self.drop_missing_commits(cx);
+                }
             }
             Event::DiffLoaded { spec, files } if Some(&spec) == self.compare_spec().as_ref() => {
                 let changes = details::changes_of(&files);
@@ -1473,6 +1497,8 @@ impl RepoView {
                     // Background fetches fail quietly (offline, say); a
                     // fetch the user asks for reports in the banner.
                     "auto-fetch" => {}
+                    // A commit's details; a working-tree diff ("working
+                    // diff") goes in the banner below.
                     "commit" | "diff" => self.detail_error = Some(error),
                     // Writes and the status and refs loads go in the banner.
                     _ => {

@@ -243,7 +243,13 @@ impl RepoService {
 
     /// Diff off the UI thread (blobs are read and hunks computed here).
     pub fn load_diff(&self, spec: DiffSpec, opts: ferris_core::DiffOptions) {
-        run(&self.inner, "diff", move |inner| {
+        // Named by what it reads, so the app can put a failure where it
+        // belongs: a commit's details, or the banner for the working tree.
+        let job = match spec {
+            DiffSpec::Staged { .. } | DiffSpec::Unstaged { .. } => "working diff",
+            _ => "diff",
+        };
+        run(&self.inner, job, move |inner| {
             let files = inner.repo.diff(&spec, &opts)?;
             inner.send(Event::DiffLoaded {
                 spec,
