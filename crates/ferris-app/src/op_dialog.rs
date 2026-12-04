@@ -130,21 +130,28 @@ fn initial_choice(kind: &DialogKind) -> usize {
 /// Up to five branches for the Merge field: the first ones when it is
 /// empty, else names starting with the text, then names containing it
 /// (case-insensitive). None once it holds a branch's exact name.
+#[cfg(test)]
 fn branch_suggestions(branches: &[String], text: &str) -> Vec<String> {
+    let lowered: Vec<String> = branches.iter().map(|b| b.to_lowercase()).collect();
+    suggest(branches, &lowered, text)
+}
+
+/// `branch_suggestions` with the names already lowercased (once per dialog,
+/// not per keystroke: a repo can have thousands of remote branches).
+fn suggest(branches: &[String], lowered: &[String], text: &str) -> Vec<String> {
     let text = text.trim();
     if branches.iter().any(|b| b == text) {
         return Vec::new();
     }
     let needle = text.to_lowercase();
-    let (starts, contains): (Vec<&String>, Vec<&String>) = branches
-        .iter()
-        .filter(|b| b.to_lowercase().contains(&needle))
-        .partition(|b| b.to_lowercase().starts_with(&needle));
+    let (starts, contains): (Vec<usize>, Vec<usize>) = (0..branches.len())
+        .filter(|&i| lowered[i].contains(&needle))
+        .partition(|&i| lowered[i].starts_with(&needle));
     starts
         .into_iter()
         .chain(contains)
         .take(5)
-        .cloned()
+        .map(|i| branches[i].clone())
         .collect()
 }
 
@@ -369,6 +376,10 @@ pub struct OpDialog {
     input: Option<Entity<InputState>>,
     opts: Vec<(Opt, String, bool)>,
     choice: usize,
+    /// Merge only: the branch names lowercased, and the suggestions for the
+    /// field's current text (redone as it changes, not on every frame).
+    lowered: Vec<String>,
+    suggestions: Vec<String>,
     cancel: FocusHandle,
     ok: FocusHandle,
     /// Tracked on the dialog, to keep Tab inside it.
@@ -394,11 +405,22 @@ impl OpDialog {
         let sub = input.as_ref().map(|input| {
             cx.subscribe(input, |this: &mut Self, _, e: &InputEvent, cx| match e {
                 InputEvent::PressEnter { .. } => this.submit(cx),
-                InputEvent::Change => cx.notify(),
+                InputEvent::Change => {
+                    this.suggestions = this.suggest(cx);
+                    cx.notify()
+                }
                 _ => {}
             })
         });
-        Self {
+        let lowered = match &kind {
+            DialogKind::Merge { branches, .. } => {
+                branches.iter().map(|b| b.to_lowercase()).collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut this = Self {
+            lowered,
+            suggestions: Vec::new(),
             opts: options(&kind),
             choice: initial_choice(&kind),
             kind,
@@ -407,6 +429,15 @@ impl OpDialog {
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
             root: cx.focus_handle(),
             _sub: sub,
+        };
+        this.suggestions = this.suggest(cx);
+        this
+    }
+
+    fn suggest(&self, cx: &App) -> Vec<String> {
+        match &self.kind {
+            DialogKind::Merge { branches, .. } => suggest(branches, &self.lowered, &self.text(cx)),
+            _ => Vec::new(),
         }
     }
 
@@ -536,10 +567,7 @@ impl Render for OpDialog {
         // A disabled OK is skipped by Tab.
         let _ = self.ok.clone().tab_stop(enabled);
         let problem = current.err().flatten();
-        let suggestions = match &self.kind {
-            DialogKind::Merge { branches, .. } => branch_suggestions(branches, &self.text(cx)),
-            _ => Vec::new(),
-        };
+        let suggestions = self.suggestions.clone();
         let force = self.forcing();
         let action = if force {
             "Force push…"
