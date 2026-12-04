@@ -218,8 +218,11 @@ impl RepoService {
     /// is sent whenever it changes (an op, or the watcher).
     pub fn reload_state(&self) {
         run(&self.inner, "state", |inner| {
+            // Read under the lock, as check_state does, so an older read
+            // can't publish last.
+            let mut known = inner.state.lock();
             let now = inner.repo.state()?;
-            *inner.state.lock() = now;
+            *known = now;
             inner.send(Event::RepoStateChanged(now));
             Ok(())
         });

@@ -1103,7 +1103,6 @@ fn same_path(a: &Path, b: &Path) -> bool {
         )
 }
 
-/// A path with the home folder shown as `~`.
 /// Why `path` didn't open, for the banner. Not every failure means "not a
 /// repository": git itself may be missing (the Git setting, say).
 fn open_problem(path: &Path, err: &anyhow::Error) -> String {
@@ -1117,6 +1116,7 @@ fn open_problem(path: &Path, err: &anyhow::Error) -> String {
     }
 }
 
+/// A path with the home folder shown as `~`.
 fn display_path(path: &Path) -> String {
     match std::env::var_os("HOME").map(PathBuf::from) {
         Some(home) => match path.strip_prefix(&home) {

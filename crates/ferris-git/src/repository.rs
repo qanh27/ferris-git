@@ -81,7 +81,6 @@ impl Repository {
     }
 }
 
-/// Map any gix error into our error type, keeping its message.
 /// A commit by id; a missing one is `NotFound` naming it.
 pub(crate) fn find_commit(repo: &gix::Repository, id: Oid) -> Result<gix::Commit<'_>> {
     repo.find_commit(id).map_err(|_| GitError::NotFound {
@@ -89,6 +88,7 @@ pub(crate) fn find_commit(repo: &gix::Repository, id: Oid) -> Result<gix::Commit
     })
 }
 
+/// Map any gix error into our error type, keeping its message.
 pub(crate) fn other(context: &str, err: impl std::fmt::Display) -> GitError {
     GitError::Other {
         command: context.to_owned(),

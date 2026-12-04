@@ -210,6 +210,9 @@ pub struct SettingsWindow {
     /// The git in use, for the setting it was found with: finding it looks
     /// through every PATH folder, too much for every frame.
     git_in_use: (Option<PathBuf>, String),
+    /// The git path check in flight. Replacing it drops (cancels) the older
+    /// one, so a slow check can't overwrite a newer path or its error.
+    git_check: Task<()>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -317,6 +320,7 @@ impl SettingsWindow {
             inputs,
             bad_git: false,
             git_in_use: (s.git_path.clone(), git_in_use),
+            git_check: Task::ready(()),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -360,12 +364,14 @@ impl SettingsWindow {
         let trimmed = value.trim();
         let path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
         if path == settings::get(cx).git_path {
+            // Back to the saved path: any check in flight is for another.
+            self.git_check = Task::ready(());
             return;
         }
         let check = cx
             .background_executor()
             .spawn(async move { path.as_deref().is_none_or(GitEnv::is_git) });
-        cx.spawn(async move |this, cx| {
+        self.git_check = cx.spawn(async move |this, cx| {
             let ok = check.await;
             this.update(cx, |this, cx| {
                 if ok {
@@ -378,8 +384,8 @@ impl SettingsWindow {
                     cx.notify();
                 }
             })
-        })
-        .detach();
+            .ok();
+        });
     }
 
     fn on_pick(&mut self, a: &PickSetting, _: &mut Window, cx: &mut Context<Self>) {
