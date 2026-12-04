@@ -311,6 +311,8 @@ impl CloneDialog {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -367,6 +369,8 @@ impl Render for CloneDialog {
         div()
             .id("clone-scrim")
             .map(|d| crate::controls::trap_tab(d, &self.root))
+            .role(Role::Dialog)
+            .aria_label("Clone a repository")
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()
@@ -456,7 +460,7 @@ impl Render for CloneDialog {
                             })),
                     )
                     .when_some(problem, |d, p| {
-                        d.child(div().text_size(px(12.)).text_color(t.danger).child(p))
+                        d.child(div().text_size(px(12.)).text_color(t.del_fg).child(p))
                     })
                     .map(|d| match &self.running {
                         Some(r) => d.child(div().flex().justify_end().child(job_progress(

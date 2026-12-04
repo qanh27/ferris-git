@@ -550,9 +550,15 @@ impl FileStatusView {
         for side in [Side::Staged, Side::Unstaged] {
             let len = self.row_list(side).len();
             let renderer = self.renderer(side, cx);
+            let spoken = row_label(self.items(side).clone(), self.row_list(side).clone());
+            let name = match side {
+                Side::Staged => "Staged files",
+                Side::Unstaged => "Unstaged files",
+            };
             self.list(side).update(cx, |l, cx| {
                 l.set_len(len, cx);
                 l.set_renderer(renderer, cx);
+                l.set_a11y(name, spoken);
             });
         }
         if let Some(side) = self.side
@@ -679,8 +685,23 @@ impl FileStatusView {
                 Row::Folder { depth, .. } | Row::File { depth, .. } => *depth,
             };
             let check_view = view.clone();
+            let target = match row {
+                Row::Folder { path, .. } => path.display().to_string(),
+                Row::File { item, .. } => items[*item].path.display().to_string(),
+            };
+            let verb = match side {
+                Side::Staged => "Unstage",
+                Side::Unstaged => "Stage",
+            };
             let check = div()
                 .id(("check", ix))
+                .role(Role::CheckBox)
+                .aria_label(format!("{verb} {target}"))
+                .aria_toggled(if side == Side::Staged {
+                    Toggled::True
+                } else {
+                    Toggled::False
+                })
                 .flex_none()
                 .cursor_pointer()
                 .child(check_mark(&t, side == Side::Staged))
@@ -817,7 +838,7 @@ impl FileStatusView {
                     .child(
                         div()
                             .text_size(px(type_scale::SMALL_SIZE))
-                            .text_color(t.cobalt)
+                            .text_color(t.link)
                             .font_weight(FontWeight::SEMIBOLD)
                             .when(loaded, |d| d.child(thousands(count))),
                     )
@@ -920,6 +941,48 @@ fn skeleton(t: &Theme) -> Div {
                         .bg(t.raised),
                 )
         }))
+}
+
+/// The file state in words, for VoiceOver (the tag shows a letter).
+fn state_word(state: FileState) -> &'static str {
+    match state {
+        FileState::Unmodified => "unmodified",
+        FileState::Modified => "modified",
+        FileState::Added => "added",
+        FileState::Deleted => "deleted",
+        FileState::Renamed => "renamed",
+        FileState::TypeChanged => "type changed",
+        FileState::Untracked => "untracked",
+        FileState::Conflicted => "conflicted",
+    }
+}
+
+/// "notes/a.txt, modified"; "notes, folder, open".
+fn spoken_row(items: &[Item], row: &Row) -> String {
+    match row {
+        Row::Folder { path, open, .. } => format!(
+            "{}, folder, {}",
+            path.display(),
+            if *open { "open" } else { "closed" }
+        ),
+        Row::File { item, .. } => {
+            let item = &items[*item];
+            let state = match item.conflict {
+                Some(kind) => kind.label().to_owned(),
+                None => state_word(item.state).to_owned(),
+            };
+            format!("{}, {state}", item.path.display())
+        }
+    }
+}
+
+fn row_label(items: Rc<Vec<Item>>, rows: Rc<Vec<Row>>) -> crate::virtual_list::RowLabel {
+    Rc::new(move |ix| {
+        rows.get(ix)
+            .map(|row| spoken_row(&items, row))
+            .unwrap_or_default()
+            .into()
+    })
 }
 
 fn tag(t: &Theme, state: FileState) -> Div {

@@ -192,6 +192,8 @@ impl SignIn {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -224,6 +226,8 @@ impl Render for SignIn {
         div()
             .id("signin-scrim")
             .map(|d| crate::controls::trap_tab(d, &self.root))
+            .role(Role::Dialog)
+            .aria_label(w.title.clone())
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()

@@ -89,6 +89,33 @@ impl Row {
     }
 }
 
+/// What VoiceOver reads for a row: the hunk header, or the line with its
+/// number and whether it was added or deleted ("Added line 12: let x = 1;").
+fn spoken(row: &Row) -> String {
+    match row {
+        Row::Hunk { header, .. } => header.to_string(),
+        Row::Line {
+            kind,
+            old_no,
+            new_no,
+            text,
+            ..
+        } => {
+            let (what, no) = match kind {
+                LineKind::Add => ("Added line", *new_no),
+                LineKind::Delete => ("Deleted line", *old_no),
+                LineKind::Context => ("Line", new_no.or(*old_no)),
+            };
+            let text = text.trim_end();
+            match no {
+                Some(n) if text.is_empty() => format!("{what} {n}, blank"),
+                Some(n) => format!("{what} {n}: {text}"),
+                None => format!("{what}: {text}"),
+            }
+        }
+    }
+}
+
 /// The changed lines between rows `a` and `b`, both included, either order.
 fn span(rows: &[Row], a: usize, b: usize) -> BTreeSet<At> {
     let (lo, hi) = (a.min(b), a.max(b).min(rows.len().saturating_sub(1)));
@@ -605,7 +632,14 @@ impl DiffView {
                 .map(|ix| {
                     let r = &rows[ix];
                     let selected = r.changed().is_some_and(|at| selection.contains(&at));
-                    let el = row(r, old.as_ref(), new.as_ref(), &t, selected, height);
+                    let el = row(r, old.as_ref(), new.as_ref(), &t, selected, height)
+                        .id(("diff-row", ix))
+                        .role(match r {
+                            Row::Hunk { .. } => Role::Heading,
+                            Row::Line { .. } => Role::ListItem,
+                        })
+                        .aria_label(spoken(r))
+                        .when(r.changed().is_some(), |d| d.aria_selected(selected));
                     let Some(side) = stage else {
                         return el.into_any_element();
                     };
@@ -660,6 +694,14 @@ impl DiffView {
             this.dragging = false
         };
         div()
+            .id("diff")
+            .role(Role::List)
+            .aria_label(format!(
+                "Changes in {}",
+                file.path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            ))
             .flex_1()
             .min_h_0()
             .on_mouse_up(MouseButton::Left, cx.listener(stop))
@@ -869,6 +911,8 @@ fn hunk_button(
     ink: Rgba,
 ) -> Stateful<Div> {
     crate::controls::focus_ring(div().id((id, hunk)), t)
+        .role(Role::Button)
+        .aria_label(label)
         .h(px(18.))
         // 6px less the focus ring's reserved 2px.
         .px(px(4.))
@@ -972,6 +1016,25 @@ mod tests {
 
     /// Two hunks: rows 0 (header), 1 ctx, 2 -b, 3 +B, 4 ctx; 5 (header),
     /// 6 -x, 7 +X, 8 +Y.
+    #[test]
+    fn rows_read_with_their_number_and_change() {
+        let spoken: Vec<String> = super::rows(&two_hunks(), false)
+            .iter()
+            .take(5)
+            .map(super::spoken)
+            .collect();
+        assert!(spoken[0].starts_with("@@ -1,3 +1,3 @@"), "{}", spoken[0]);
+        assert_eq!(
+            spoken[1..],
+            [
+                "Line 1: a",
+                "Deleted line 2: b",
+                "Added line 2: B",
+                "Line 3: c"
+            ]
+        );
+    }
+
     fn two_hunks() -> FileDiff {
         use LineKind::*;
         FileDiff {

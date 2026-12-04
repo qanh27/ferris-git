@@ -127,8 +127,11 @@ pub fn button(
     id: &'static str,
     label: impl Into<gpui_kit::SharedString>,
 ) -> Stateful<Div> {
+    let label = label.into();
     div()
         .id(id)
+        .role(gpui_kit::Role::Button)
+        .aria_label(label.clone())
         .tab_index(0)
         .h(px(28.))
         .px(px(14.))
@@ -139,7 +142,7 @@ pub fn button(
         .border_color(transparent_black())
         .focus_visible(|s| s.border_color(t.cobalt))
         .cursor_pointer()
-        .child(label.into())
+        .child(label)
 }
 
 /// The banner element; `on_action` runs for a pressed button.
@@ -205,7 +208,7 @@ pub fn op_banner(
         .when_some(content.sequence, |d, _| {
             d.child(
                 secondary("op-abort", "Abort")
-                    .text_color(t.danger)
+                    .text_color(t.del_fg)
                     .on_click(press(SequencerAction::Abort)),
             )
             .when(content.can_skip(), |d| {

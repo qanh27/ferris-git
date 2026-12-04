@@ -144,7 +144,7 @@ impl Theme {
             rule: rgb(0x24325E),
             text: rgb(0xF4F3EE),
             muted: rgb(0xA9B3CC),
-            faint: rgb(0x8E99B5),
+            faint: rgb(0x919CB8),
             code: rgb(0xDDE1EA),
             selection: rgba(0x1E5BFF4D),
             line_pick: rgba(0x1E5BFF61),
@@ -204,7 +204,7 @@ impl Theme {
             cobalt: rgb(0x1E5BFF),
             on_cobalt: rgb(0xF4F3EE),
             danger: rgb(PILL_SCARLET),
-            link: rgb(0x1E5BFF),
+            link: rgb(0x1B54EE),
             // Midnight ink by day: a panel-coloured tick would vanish off the lines.
             station: rgb(0x0B1230),
             add_bg: rgba(0x22B14C24),
@@ -347,14 +347,43 @@ mod tests {
                 ("tag A", t.tags.added, t.panel),
                 ("tag D", t.tags.deleted, t.panel),
                 ("tag ?", t.tags.untracked, t.panel),
+                // Fields, cards, menus and hovered rows.
+                ("text/raised", t.text, t.raised),
+                ("muted/raised", t.muted, t.raised),
+                // Sidebar and toolbar.
+                ("text/side", t.text, t.side),
+                ("faint/side", t.faint, t.side),
+                ("text/chrome", t.text, t.chrome),
+                ("muted/chrome", t.muted, t.chrome),
+                // A selected row keeps its inks.
+                ("text/selection", t.text, over(t.selection, t.panel)),
+                ("muted/selection", t.muted, over(t.selection, t.panel)),
+                ("faint/selection", t.faint, over(t.selection, t.panel)),
+                // Problems, counts and links written as text. `danger` and
+                // `cobalt` are fills and rings; their text forms are `del_fg`
+                // and `link`.
+                ("del/panel", t.del_fg, t.panel),
+                ("del/raised", t.del_fg, t.raised),
+                ("add/panel", t.add_fg, t.panel),
+                ("link/raised", t.link, t.raised),
+                ("link/side", t.link, t.side),
+                ("link/chrome", t.link, t.chrome),
+                ("link/selection", t.link, over(t.selection, t.panel)),
             ];
             for (i, ink) in t.inks.iter().enumerate() {
                 pairs.push((["pill 0", "pill 1", "pill 2"][i], ink.pill_text, ink.pill));
             }
-            for (name, fg, bg) in pairs {
-                let ratio = contrast(fg, bg);
-                assert!(ratio >= 4.5, "{:?} {name}: {ratio:.2} < 4.5", t.appearance);
-            }
+            let failing: Vec<String> = pairs
+                .into_iter()
+                .map(|(name, fg, bg)| (name, contrast(fg, bg)))
+                .filter(|(_, ratio)| *ratio < 4.5)
+                .map(|(name, ratio)| format!("{name} {ratio:.2}"))
+                .collect();
+            assert!(
+                failing.is_empty(),
+                "{:?} below 4.5: {failing:?}",
+                t.appearance
+            );
         }
     }
 }

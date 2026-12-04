@@ -1523,8 +1523,27 @@ impl RepoView {
         // The list remembers a row number; the details pane a commit. Keep
         // the highlight on that commit when rows shift under it.
         let row = self.selected.and_then(|id| self.history.row_of(&id));
+        let spoken = {
+            let history = self.history.clone();
+            Rc::new(move |ix| {
+                history
+                    .row(ix)
+                    .map(|r| {
+                        format!(
+                            "{}, {}, {}, {}",
+                            r.summary,
+                            r.author,
+                            relative_date(r.time, r.offset, now_secs()),
+                            r.id.to_hex_with_len(7)
+                        )
+                    })
+                    .unwrap_or_default()
+                    .into()
+            }) as crate::virtual_list::RowLabel
+        };
         self.list.update(cx, |list, cx| {
             list.set_renderer(history_rows(data), cx);
+            list.set_a11y("Commits", spoken);
             list.set_len(len, cx);
             list.keep_selection_at(row, cx);
         });
@@ -1880,8 +1899,17 @@ fn section_head(t: &Theme, text: &'static str) -> Div {
 }
 
 /// A sidebar navigation row people can click or Tab to (Enter opens it).
-fn nav_button(t: &Theme, id: &'static str, row: Div, current: bool) -> Stateful<Div> {
+fn nav_button(
+    t: &Theme,
+    id: &'static str,
+    label: &'static str,
+    row: Div,
+    current: bool,
+) -> Stateful<Div> {
     crate::controls::focus_ring(row.id(id), t)
+        .role(Role::Button)
+        .aria_label(label)
+        .aria_selected(current)
         .cursor_pointer()
         .when(!current, |d| d.hover(|s| s.bg(t.raised)))
         .active(|s| s.bg(t.rule))
@@ -1962,7 +1990,13 @@ impl RepoView {
                                 }),
                         )
                         .map(|row| {
-                            nav_button(t, "nav-file-status", row, self.screen == Screen::FileStatus)
+                            nav_button(
+                                t,
+                                "nav-file-status",
+                                "File Status",
+                                row,
+                                self.screen == Screen::FileStatus,
+                            )
                         })
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| this.show_screen(Screen::FileStatus, cx),
@@ -1976,7 +2010,13 @@ impl RepoView {
                             self.screen == Screen::History,
                         )
                         .map(|row| {
-                            nav_button(t, "nav-history", row, self.screen == Screen::History)
+                            nav_button(
+                                t,
+                                "nav-history",
+                                "History",
+                                row,
+                                self.screen == Screen::History,
+                            )
                         })
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| this.show_screen(Screen::History, cx),
@@ -1999,7 +2039,13 @@ impl RepoView {
                                 .when(count > 0, |d| d.child(count.to_string())),
                         )
                         .map(|row| {
-                            nav_button(t, "nav-discarded", row, self.screen == Screen::Discarded)
+                            nav_button(
+                                t,
+                                "nav-discarded",
+                                "Recently discarded",
+                                row,
+                                self.screen == Screen::Discarded,
+                            )
                         })
                         .on_click(cx.listener(
                             |this, _: &ClickEvent, _, cx| this.show_screen(Screen::Discarded, cx),
@@ -2412,7 +2458,7 @@ impl RepoView {
             .children(toolbar::state_label(self.repo_state).map(|label| {
                 div()
                     .flex_none()
-                    .text_color(t.cobalt)
+                    .text_color(t.link)
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(label)
             }))

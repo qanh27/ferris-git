@@ -36,7 +36,14 @@ pub struct VirtualList {
     focus: FocusHandle,
     render_row: RowRenderer,
     extendable: bool,
+    /// What VoiceOver calls the list, and each row ("Unstaged files";
+    /// "hello.py, modified").
+    a11y_label: SharedString,
+    row_label: Option<RowLabel>,
 }
+
+/// The spoken text of row `ix`.
+pub type RowLabel = Rc<dyn Fn(usize) -> SharedString>;
 
 impl EventEmitter<ListEvent> for VirtualList {}
 
@@ -61,6 +68,8 @@ impl VirtualList {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             render_row,
             extendable: false,
+            a11y_label: SharedString::default(),
+            row_label: None,
         }
     }
 
@@ -87,6 +96,12 @@ impl VirtualList {
             self.selected = None;
         }
         cx.notify();
+    }
+
+    /// Name the list and its rows for assistive technology.
+    pub fn set_a11y(&mut self, label: impl Into<SharedString>, row_label: RowLabel) {
+        self.a11y_label = label.into();
+        self.row_label = Some(row_label);
     }
 
     pub fn set_renderer(&mut self, render_row: RowRenderer, cx: &mut Context<Self>) {
@@ -155,6 +170,8 @@ impl Render for VirtualList {
         let list = cx.entity().downgrade();
         let focused = self.focus.is_focused(window);
         let extendable = self.extendable;
+        let row_label = self.row_label.clone();
+        let len = self.len;
 
         let rows = uniform_list(self.id.clone(), self.len, move |range, window, cx| {
             range
@@ -163,6 +180,14 @@ impl Render for VirtualList {
                     let list = list.clone();
                     div()
                         .id(ix)
+                        .role(Role::ListItem)
+                        .aria_selected(is_selected)
+                        .aria_position_in_set(ix + 1)
+                        .aria_size_of_set(len)
+                        // VoiceOver follows the selection while focus stays
+                        // on the list.
+                        .when(is_selected, |d| d.aria_active_descendant())
+                        .when_some(row_label.as_ref(), |d, label| d.aria_label(label(ix)))
                         .h(metrics::ROW_HEIGHT)
                         .w_full()
                         .flex()
@@ -195,6 +220,10 @@ impl Render for VirtualList {
 
         div()
             .id(self.id.clone())
+            .role(Role::List)
+            .when(!self.a11y_label.is_empty(), |d| {
+                d.aria_label(self.a11y_label.clone())
+            })
             .key_context(LIST_CONTEXT)
             .track_focus(&self.focus)
             .size_full()

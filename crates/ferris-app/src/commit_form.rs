@@ -166,6 +166,21 @@ impl CommitForm {
             && !self.summary.read(cx).value().trim().is_empty()
     }
 
+    /// Why Commit is off, in `can_commit`'s order; read out by VoiceOver.
+    fn blocked_reason(&self, cx: &App) -> Option<&'static str> {
+        if self.committing {
+            Some("Committing")
+        } else if self.target.identity.is_none() {
+            Some("Set your name and email in git first")
+        } else if !self.amend && self.target.staged == 0 {
+            Some("Stage changes first")
+        } else if self.summary.read(cx).value().trim().is_empty() {
+            Some("Write a summary first")
+        } else {
+            None
+        }
+    }
+
     fn commit(&mut self, cx: &mut Context<Self>) {
         if !self.can_commit(cx) {
             return;
@@ -394,6 +409,7 @@ impl Render for CommitForm {
         let body_focused = self.body.read(cx).focus_handle(cx).is_focused(window);
         let enabled = self.can_commit(cx);
         let label = button_label(self.amend, self.target.staged, self.committing);
+        let disabled_why = self.blocked_reason(cx);
 
         div()
             .key_context(COMMIT_CONTEXT)
@@ -418,6 +434,16 @@ impl Render for CommitForm {
             .child(self.top_row(&t, cx))
             .child(
                 Self::field(&t, summary_focused)
+                    // gpui-base's input has no accessibility node, so the
+                    // field speaks for it.
+                    .id("summary-field")
+                    .role(Role::TextInput)
+                    .aria_label("Commit summary")
+                    .aria_value(self.summary.read(cx).value().to_string())
+                    .on_a11y_action(AccessibleAction::Focus, {
+                        let input = self.summary.read(cx).focus_handle(cx);
+                        move |_, window, cx| window.focus(&input, cx)
+                    })
                     .h(px(32.))
                     .flex()
                     .items_center()
@@ -439,6 +465,14 @@ impl Render for CommitForm {
             )
             .child(
                 Self::field(&t, body_focused)
+                    .id("body-field")
+                    .role(Role::MultilineTextInput)
+                    .aria_label("Commit description")
+                    .aria_value(self.body.read(cx).value().to_string())
+                    .on_a11y_action(AccessibleAction::Focus, {
+                        let input = self.body.read(cx).focus_handle(cx);
+                        move |_, window, cx| window.focus(&input, cx)
+                    })
                     .py(px(6.))
                     .child(Textarea::new(&self.body)),
             )
@@ -472,6 +506,9 @@ impl Render for CommitForm {
                     .child(
                         div()
                             .id("commit")
+                            .role(Role::Button)
+                            .aria_label(label.clone())
+                            .when_some(disabled_why, |d, why| d.aria_description(why))
                             // Disabled: skipped by Tab.
                             .when(enabled, |d| d.tab_index(0))
                             .h(px(30.))

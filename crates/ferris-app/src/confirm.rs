@@ -148,6 +148,8 @@ impl ConfirmDialog {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -174,6 +176,8 @@ impl Render for ConfirmDialog {
         div()
             .id("confirm-scrim")
             .map(|d| crate::controls::trap_tab(d, &self.root))
+            .role(Role::Dialog)
+            .aria_label(self.lines.first().cloned().unwrap_or_default())
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()
