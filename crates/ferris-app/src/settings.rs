@@ -118,11 +118,12 @@ impl Settings {
 
 impl Global for Settings {}
 
-/// Why `settings.toml` couldn't be read, when it couldn't; shown in Settings.
+/// What went wrong reading or saving `settings.toml`, as a sentence to show
+/// in Settings; `None` when nothing did.
 #[derive(Debug, Clone, Default)]
-pub struct LoadProblem(pub Option<String>);
+pub struct FileProblem(pub Option<String>);
 
-impl Global for LoadProblem {}
+impl Global for FileProblem {}
 
 /// The settings in effect (the defaults until loaded).
 pub fn get(cx: &App) -> &Settings {
@@ -137,19 +138,21 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// The file's settings, or the defaults and why the file couldn't be read.
-/// A missing file is not a problem.
+/// Only a missing file is not a problem: one that can't be opened (its
+/// permissions, say) is reported, not quietly replaced by the defaults.
 pub fn load(path: &Path) -> (Settings, Option<String>) {
-    match std::fs::read_to_string(path) {
+    let reason = match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<Settings>(&text) {
-            Ok(s) => (s.sanitised(), None),
-            Err(err) => {
-                let reason = err.message().to_owned();
-                tracing::warn!("ignoring unreadable {}: {reason}", path.display());
-                (Settings::default(), Some(reason))
-            }
+            Ok(s) => return (s.sanitised(), None),
+            Err(err) => err.message().to_owned(),
         },
-        Err(_) => (Settings::default(), None),
-    }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return (Settings::default(), None);
+        }
+        Err(err) => err.to_string(),
+    };
+    tracing::warn!("ignoring unreadable {}: {reason}", path.display());
+    (Settings::default(), Some(reason))
 }
 
 /// Write via a temporary file and a rename.
@@ -171,7 +174,9 @@ pub fn init(cx: &mut App) {
         .map(|p| load(&p))
         .unwrap_or_else(|| (Settings::default(), None));
     cx.set_global(settings);
-    cx.set_global(LoadProblem(problem));
+    cx.set_global(FileProblem(problem.map(|reason| {
+        format!("settings.toml couldn't be read: {reason}. Changing a setting here rewrites it.")
+    })));
 }
 
 /// Change the settings: apply now (observers of the global redraw) and save.
@@ -182,10 +187,17 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
         return;
     }
     if let Some(path) = default_path() {
-        match save(&path, &next) {
-            Ok(()) => cx.set_global(LoadProblem(None)),
-            Err(err) => tracing::warn!("could not save {}: {err}", path.display()),
-        }
+        // A failed save still applies the change, for this session only;
+        // say so rather than lose it quietly at the next start.
+        let problem = save(&path, &next).err().map(|err| {
+            tracing::warn!("could not save {}: {err}", path.display());
+            format!(
+                "Couldn't save settings.toml: {err}. Changes last until you quit; \
+                 check that you can write to {}.",
+                path.parent().unwrap_or(&path).display()
+            )
+        });
+        cx.set_global(FileProblem(problem));
     }
     cx.set_global(next);
 }
@@ -193,6 +205,16 @@ pub fn update(cx: &mut App, change: impl FnOnce(&mut Settings)) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_file_means_defaults_without_a_problem() {
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        assert!(load(&dir.path().join("missing.toml")).1.is_none());
+        // A path that can't be read as a file: reported, not ignored.
+        let (settings, problem) = load(dir.path());
+        assert_eq!(settings, Settings::default());
+        assert!(problem.is_some());
+    }
 
     #[test]
     fn round_trips_through_the_file() {
