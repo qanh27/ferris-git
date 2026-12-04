@@ -190,7 +190,10 @@ actions!(
         SelectLast,
         SelectPageUp,
         SelectPageDown,
-        Activate
+        Activate,
+        // Grow the diff's line selection by one changed line.
+        ExtendPrev,
+        ExtendNext
     ]
 );
 
@@ -349,6 +352,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("space", ToggleStage, Some(LIST_CONTEXT)),
         KeyBinding::new("backspace", UnstageSelected, Some(LIST_CONTEXT)),
         KeyBinding::new("escape", ClearSelection, Some(DIFF_CONTEXT)),
+        KeyBinding::new("up", SelectPrev, Some(DIFF_CONTEXT)),
+        KeyBinding::new("down", SelectNext, Some(DIFF_CONTEXT)),
+        KeyBinding::new("shift-up", ExtendPrev, Some(DIFF_CONTEXT)),
+        KeyBinding::new("shift-down", ExtendNext, Some(DIFF_CONTEXT)),
+        KeyBinding::new("space", ToggleStage, Some(DIFF_CONTEXT)),
         KeyBinding::new("escape", Cancel, Some(CONFIRM_CONTEXT)),
         KeyBinding::new("escape", Cancel, Some(COMMIT_CONTEXT)),
         KeyBinding::new("enter", Confirm, Some(CONFIRM_CONTEXT)),

@@ -17,7 +17,9 @@ use ferris_diff::{Rule, Selection, build_patch, changed_words};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::actions::{ClearSelection, DIFF_CONTEXT};
+use crate::actions::{
+    ClearSelection, DIFF_CONTEXT, ExtendNext, ExtendPrev, SelectNext, SelectPrev, ToggleStage,
+};
 use crate::details::{display_path, tag};
 use crate::fonts;
 use crate::format::thousands;
@@ -205,6 +207,8 @@ pub struct DiffView {
     selection: BTreeSet<At>,
     /// The row shift-click and drags extend from.
     anchor: Option<usize>,
+    /// The row the keys move from: the last line pressed or moved to.
+    cursor: Option<usize>,
     dragging: bool,
     focus: FocusHandle,
     /// The settings that shape the rows, as last applied.
@@ -236,6 +240,7 @@ impl DiffView {
             stage: None,
             selection: BTreeSet::new(),
             anchor: None,
+            cursor: None,
             dragging: false,
             focus: cx.focus_handle(),
             file: None,
@@ -292,6 +297,7 @@ impl DiffView {
 
     fn clear_selection(&mut self, cx: &mut Context<Self>) {
         self.anchor = None;
+        self.cursor = None;
         self.dragging = false;
         if !std::mem::take(&mut self.selection).is_empty() {
             cx.notify();
@@ -310,6 +316,7 @@ impl DiffView {
         let Some(at) = self.rows.get(ix).and_then(Row::changed) else {
             return;
         };
+        self.cursor = Some(ix);
         if modifiers.shift
             && let Some(anchor) = self.anchor
         {
@@ -332,10 +339,56 @@ impl DiffView {
     fn drag_to(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let (true, Some(anchor)) = (self.dragging, self.anchor) {
             let span = span(&self.rows, anchor, ix);
+            if self.rows.get(ix).and_then(Row::changed).is_some() {
+                self.cursor = Some(ix);
+            }
             if span != self.selection {
                 self.selection = span;
                 cx.notify();
             }
+        }
+    }
+
+    /// The next changed row after `from` (or before it), skipping context
+    /// lines and hunk headers. With no `from`, the first (or last) one.
+    fn step(&self, from: Option<usize>, down: bool) -> Option<usize> {
+        let changed = |&ix: &usize| self.rows[ix].changed().is_some();
+        match (from, down) {
+            (None, true) => (0..self.rows.len()).find(changed),
+            (None, false) => (0..self.rows.len()).rev().find(changed),
+            (Some(ix), true) => (ix + 1..self.rows.len()).find(changed),
+            (Some(ix), false) => (0..ix.min(self.rows.len())).rev().find(changed),
+        }
+    }
+
+    /// Move the line cursor one changed line; `extend` grows the selection
+    /// from its anchor instead of replacing it.
+    fn move_cursor(&mut self, down: bool, extend: bool, cx: &mut Context<Self>) {
+        if self.stage.is_none() || self.is_held_back() {
+            return;
+        }
+        let Some(ix) = self.step(self.cursor, down).or(self.cursor) else {
+            return;
+        };
+        let Some(at) = self.rows[ix].changed() else {
+            return;
+        };
+        self.cursor = Some(ix);
+        match self.anchor.filter(|_| extend) {
+            Some(anchor) => self.selection = span(&self.rows, anchor, ix),
+            None => {
+                self.selection = BTreeSet::from([at]);
+                self.anchor = Some(ix);
+            }
+        }
+        self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
+        cx.notify();
+    }
+
+    /// Space: stage (or unstage) the selected lines, as "Stage lines" does.
+    fn stage_selected(&mut self, cx: &mut Context<Self>) {
+        if !self.selection.is_empty() {
+            self.act_on_selection(Act::Move, cx);
         }
     }
 
@@ -980,6 +1033,36 @@ impl Render for DiffView {
                 transparent_black().into()
             })
             .on_action(cx.listener(|this, _: &ClearSelection, _, cx| this.clear_selection(cx)))
+            .when(self.stageable(cx), |d| {
+                // Only when the diff itself has focus: on a focused button
+                // in the selection bar, Space must press that button.
+                fn own<A: Action>(
+                    f: impl Fn(&mut DiffView, &mut Context<DiffView>) + 'static,
+                ) -> impl Fn(&mut DiffView, &A, &mut Window, &mut Context<DiffView>)
+                {
+                    move |this, _, window, cx| {
+                        if this.focus.is_focused(window) {
+                            f(this, cx)
+                        } else {
+                            cx.propagate()
+                        }
+                    }
+                }
+                d.tab_index(0)
+                    .on_action(
+                        cx.listener(own::<SelectNext>(|v, cx| v.move_cursor(true, false, cx))),
+                    )
+                    .on_action(
+                        cx.listener(own::<SelectPrev>(|v, cx| v.move_cursor(false, false, cx))),
+                    )
+                    .on_action(
+                        cx.listener(own::<ExtendNext>(|v, cx| v.move_cursor(true, true, cx))),
+                    )
+                    .on_action(
+                        cx.listener(own::<ExtendPrev>(|v, cx| v.move_cursor(false, true, cx))),
+                    )
+                    .on_action(cx.listener(own::<ToggleStage>(|v, cx| v.stage_selected(cx))))
+            })
             .child(self.header(&file, &t, crate::settings::get(cx).diff.ignore_whitespace))
             .children(bar)
             .map(|d| match note {
@@ -1201,6 +1284,74 @@ mod tests {
         });
         cx.update(|_, cx| cx.set_global(Settings::default()));
         v.read_with(cx, |v, cx| assert!(v.stageable(cx) && v.words));
+    }
+
+    /// Arrows walk the changed lines only; Shift grows the span from where
+    /// it started; a click moves the cursor; Space stages what is selected.
+    #[gpui_kit::test]
+    fn keys_select_and_stage_lines(cx: &mut TestAppContext) {
+        // Rows: 0 @@, 1 a, 2 -b, 3 +B, 4 c, 5 @@, 6..=8 changed.
+        let (v, events, cx) = view(cx, StageSide::Unstaged);
+        let step = |cx: &mut VisualTestContext, down: bool, extend: bool| {
+            v.update(cx, |v, cx| v.move_cursor(down, extend, cx));
+            v.read_with(cx, |v, _| {
+                (v.cursor, v.selection.iter().copied().collect::<Vec<_>>())
+            })
+        };
+        assert_eq!(
+            step(cx, true, false),
+            (Some(2), vec![(0, 1)]),
+            "first changed line"
+        );
+        assert_eq!(step(cx, true, false), (Some(3), vec![(0, 2)]));
+        assert_eq!(
+            step(cx, true, false),
+            (Some(6), vec![(1, 0)]),
+            "skips context and header"
+        );
+        assert_eq!(step(cx, false, true), (Some(3), vec![(0, 2), (1, 0)]));
+        assert_eq!(
+            step(cx, false, true),
+            (Some(2), vec![(0, 1), (0, 2), (1, 0)])
+        );
+        assert_eq!(
+            step(cx, false, true),
+            (Some(2), vec![(0, 1), (0, 2), (1, 0)]),
+            "stops at the first changed line"
+        );
+
+        // A click moves the cursor; keys carry on from it, and stop at the end.
+        press(&v, cx, 7, Modifiers::default());
+        assert_eq!(step(cx, true, false), (Some(8), vec![(1, 2)]));
+        assert_eq!(step(cx, true, false), (Some(8), vec![(1, 2)]));
+
+        // Esc forgets the cursor, so Up starts from the last changed line.
+        v.update(cx, |v, cx| v.clear_selection(cx));
+        assert_eq!(step(cx, false, false), (Some(8), vec![(1, 2)]));
+        assert_eq!(step(cx, false, true), (Some(7), vec![(1, 1), (1, 2)]));
+
+        // Space: the same patch "Stage lines" makes.
+        v.update(cx, |v, cx| v.stage_selected(cx));
+        let want = Selection::new().with_line(1, 1).with_line(1, 2);
+        let got = events.borrow_mut().drain(..).collect::<Vec<_>>();
+        assert!(
+            got.contains(&DiffEvent::Apply {
+                patch: build_patch(&two_hunks(), &want, Rule::KeepUnselectedOld).unwrap(),
+                target: ApplyTarget::Index,
+            }),
+            "{got:?}"
+        );
+    }
+
+    /// A read-only diff (History) has no line cursor.
+    #[gpui_kit::test]
+    fn keys_do_nothing_in_a_read_only_diff(cx: &mut TestAppContext) {
+        let (v, _, cx) = view(cx, StageSide::Unstaged);
+        v.update(cx, |v, cx| v.set_stage(None, cx));
+        v.update(cx, |v, cx| v.move_cursor(true, false, cx));
+        v.read_with(cx, |v, _| {
+            assert!(v.cursor.is_none() && v.selection.is_empty())
+        });
     }
 
     #[gpui_kit::test]
