@@ -444,6 +444,12 @@ impl RepoService {
         self.inner.repo.command_log()
     }
 
+    /// Reads commit messages from any thread (Copy Message, off the UI thread).
+    pub fn message_reader(&self) -> impl Fn(Oid) -> Result<String> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |id| inner.repo.message(id)
+    }
+
     /// Reads blobs from any thread (the UI highlights on its own executor).
     pub fn blob_reader(&self) -> impl Fn(Oid) -> Result<Vec<u8>> + Send + Sync + 'static {
         let inner = self.inner.clone();

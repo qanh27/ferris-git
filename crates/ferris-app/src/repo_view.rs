@@ -576,11 +576,36 @@ impl RepoView {
                 );
             }
             CommitAction::Reset(id, mode) => self.service.reset(id, mode),
-            CommitAction::CopyMessage(id) => match self.service.repository().commit(id) {
-                Ok(detail) => cx.write_to_clipboard(ClipboardItem::new_string(detail.message)),
-                Err(err) => tracing::warn!("could not read {id}: {err}"),
-            },
+            CommitAction::CopyMessage(id) => self.copy_message(id, cx),
         }
+    }
+
+    /// The details already hold the selected commit's message; any other
+    /// is read off the UI thread. A failure goes in the banner.
+    fn copy_message(&mut self, id: Oid, cx: &mut Context<Self>) {
+        if let Some(detail) = self.detail.as_ref().filter(|d| d.summary.id == id) {
+            cx.write_to_clipboard(ClipboardItem::new_string(detail.message.clone()));
+            return;
+        }
+        let read = self.service.message_reader();
+        let job = cx.background_executor().spawn(async move { read(id) });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| match result {
+                Ok(message) => cx.write_to_clipboard(ClipboardItem::new_string(message)),
+                Err(err) => {
+                    tracing::warn!("could not read {id}: {err}");
+                    this.banner = Some(Banner {
+                        message: format!("Couldn't copy the message: {err}"),
+                        command: None,
+                        open: false,
+                        conflict: false,
+                    });
+                    cx.notify();
+                }
+            })
+        })
+        .detach();
     }
 
     fn names_of(&self, kind: RefKind) -> Vec<String> {
@@ -1761,6 +1786,12 @@ struct Rows {
 
 type RowMenu = Rc<dyn Fn(usize, Point<Pixels>, &mut Window, &mut App)>;
 
+/// What every sidebar row needs, worked out once per draw.
+struct SidebarShared<'a> {
+    locals: Vec<&'a str>,
+    push_to: Option<String>,
+}
+
 impl Rows {
     fn layout(&self, ix: usize) -> Option<RowLayout> {
         let mut cache = self.cache.borrow_mut();
@@ -1953,10 +1984,17 @@ impl RepoView {
             ink_of: &ink_of,
             closed: &self.closed,
         });
+        // Once per draw, not per row: the sidebar redraws on every service
+        // event, progress ticks included.
+        let locals: Vec<String> = self.names_of(RefKind::LocalBranch);
+        let shared = SidebarShared {
+            locals: locals.iter().map(String::as_str).collect(),
+            push_to: self.facts().push_remote().map(str::to_owned),
+        };
         let rows: Vec<AnyElement> = rows
             .into_iter()
             .enumerate()
-            .map(|(ix, row)| self.sidebar_row(ix, row, t, cx))
+            .map(|(ix, row)| self.sidebar_row(ix, row, &shared, t, cx))
             .collect();
         div()
             .w(metrics::SIDEBAR_WIDTH)
@@ -2073,6 +2111,7 @@ impl RepoView {
         &self,
         ix: usize,
         row: sidebar::Row,
+        shared: &SidebarShared,
         t: &Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -2170,17 +2209,7 @@ impl RepoView {
                 current,
                 note,
             } => {
-                let open = sidebar::open_action(
-                    swatch,
-                    &full,
-                    current,
-                    &self
-                        .refs
-                        .iter()
-                        .filter(|r| r.kind == RefKind::LocalBranch)
-                        .map(|r| r.short_name.as_str())
-                        .collect::<Vec<_>>(),
-                );
+                let open = sidebar::open_action(swatch, &full, current, &shared.locals);
                 let in_list = self.history.row_of(&target).is_some();
                 let mark = div().w(px(18.)).h(px(5.)).flex_none().rounded(px(2.));
                 let mark = match swatch {
@@ -2200,7 +2229,7 @@ impl RepoView {
                     },
                     Swatch::Tag => side_menu::Target::Tag {
                         name: full.clone(),
-                        push_to: self.facts().push_remote().map(str::to_owned),
+                        push_to: shared.push_to.clone(),
                     },
                 };
                 menu(
