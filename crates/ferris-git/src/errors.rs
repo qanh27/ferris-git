@@ -44,11 +44,14 @@ pub fn classify(out: &Output) -> GitError {
             paths: indented_paths(stderr, "would be overwritten by"),
         };
     }
-    let conflicts: Vec<PathBuf> = lines()
-        .filter(|l| l.starts_with("CONFLICT ("))
-        .filter_map(conflict_path)
+    // Every kind of conflict counts, even one whose paths can't be parsed
+    // (rename/delete, file/directory): the caller reads status for those.
+    let conflict_lines: Vec<&str> = lines().filter(|l| l.starts_with("CONFLICT (")).collect();
+    let conflicts: Vec<PathBuf> = conflict_lines
+        .iter()
+        .filter_map(|l| conflict_path(l))
         .collect();
-    if !conflicts.is_empty() || stderr.contains("error: could not apply ") {
+    if !conflict_lines.is_empty() || stderr.contains("error: could not apply ") {
         return GitError::Conflict { paths: conflicts };
     }
     if let Some(what) = not_found(stderr) {
@@ -288,6 +291,13 @@ mod tests {
     fn every_sample_maps_to_its_variant() {
         use GitError::*;
         let mut cases: Vec<(&str, Output, GitError)> = vec![
+            (
+                // Its only conflict names its paths in free text: still a
+                // conflict, and the caller reads status for the paths.
+                "rename/delete",
+                out("merge", "", sample!("rename_delete_conflict.stdout")),
+                Conflict { paths: vec![] },
+            ),
             (
                 // A path with " in " in it, and a modify/delete conflict.
                 "modify/delete",

@@ -1003,6 +1003,33 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
     assert_eq!(states(&events), [RepoState::Merging]);
 }
 
+/// git names a rename/delete conflict's paths in free text, so they come
+/// from status; the banner must not say "0 files".
+#[test]
+fn a_conflict_git_names_in_free_text_still_lists_its_files() {
+    let (fx, svc, rx) = service("linear");
+    fx.git(&["switch", "-q", "-c", "feat"]);
+    fx.git(&["mv", "file1.txt", "renamed.txt"]);
+    fx.git(&["commit", "-q", "-m", "rename"]);
+    fx.git(&["switch", "-q", "-"]);
+    fx.git(&["rm", "-q", "file1.txt"]);
+    fx.git(&["commit", "-q", "-m", "delete"]);
+    drain(&rx, Duration::from_millis(300));
+    svc.run_op(GitOp::Merge {
+        branch: "feat".into(),
+        mode: MergeMode::Default,
+    });
+    let events = drain(&rx, Duration::from_millis(2_000));
+    let paths = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Conflicted { paths, .. } => Some(paths.clone()),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("no Conflicted in {events:?}"));
+    assert!(!paths.is_empty(), "{events:?}");
+}
+
 #[test]
 fn undoing_a_hard_reset_backs_up_edits_made_since() {
     let (fx, svc, rx) = service("linear");

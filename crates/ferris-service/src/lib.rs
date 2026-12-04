@@ -599,6 +599,22 @@ fn run(
     spawn(&inner.pool, inner, job, f);
 }
 
+/// The conflicted files status lists, for a conflict whose paths git only
+/// gave in free text (rename/delete, file/directory).
+fn conflicted_paths(inner: &Inner) -> Vec<std::path::PathBuf> {
+    inner
+        .repo
+        .status()
+        .map(|entries| {
+            entries
+                .into_iter()
+                .filter(|e| e.conflict.is_some())
+                .map(|e| e.path)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Run a write on the write queue: one at a time, in the order sent. Status
 /// is reloaded after it, failed or not (a failure can still change files).
 fn run_write(
@@ -617,7 +633,11 @@ fn run_write(
             inner.send(match err {
                 GitError::Conflict { paths } => Event::Conflicted {
                     job,
-                    paths,
+                    paths: if paths.is_empty() {
+                        conflicted_paths(inner)
+                    } else {
+                        paths
+                    },
                     command,
                 },
                 err => Event::JobFailed {
