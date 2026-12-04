@@ -3400,7 +3400,8 @@ done
         let err = repo
             .run_op(&push(&main, false, false, true), &OpContext::default())
             .unwrap_err();
-        assert!(matches!(err, GitError::NonFastForward), "{err:?}");
+        assert!(matches!(err, GitError::LeaseRefused), "{err:?}");
+        assert!(err.to_string().contains("Fetch"), "{err}");
         assert_eq!(
             git_in(&bare, &["rev-parse", &main]),
             remote_tip,
