@@ -210,7 +210,7 @@ pub struct DiffView {
     /// The row the keys move from: the last line pressed or moved to.
     cursor: Option<usize>,
     dragging: bool,
-    focus: FocusHandle,
+    pub(crate) focus: FocusHandle,
     /// The settings that shape the rows, as last applied.
     words: bool,
     _settings: Subscription,
@@ -1073,7 +1073,7 @@ impl Render for DiffView {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     // Not `super::*`: gpui_kit's `test` macro would shadow `#[test]`.
     use std::cell::RefCell;
     use std::rc::Rc;
@@ -1118,7 +1118,7 @@ mod tests {
         );
     }
 
-    fn two_hunks() -> FileDiff {
+    pub(crate) fn two_hunks() -> FileDiff {
         use LineKind::*;
         FileDiff {
             old_path: Some("f.txt".into()),

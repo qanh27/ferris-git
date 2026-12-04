@@ -589,7 +589,18 @@ impl Render for OpDialog {
             .justify_center()
             .bg(t.bg.opacity(0.6))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(OpDialogEvent::Cancelled)))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                let fields: Vec<_> = this
+                    .input
+                    .iter()
+                    .map(|i| i.read(cx).focus_handle(cx))
+                    .collect();
+                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
+                    crate::controls::Enter::Run => this.submit(cx),
+                    crate::controls::Enter::Cancel => cx.emit(OpDialogEvent::Cancelled),
+                    crate::controls::Enter::Pass => cx.propagate(),
+                }
+            }))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled)))
             .child(
                 div()
@@ -757,6 +768,61 @@ mod tests {
     use ferris_service::{GitOp, MergeMode, PullMode};
 
     use super::{DialogKind, Opt, build, choices, initial_choice, name_problem, options};
+
+    /// Enter presses what has focus: in the field it runs the op, on Cancel
+    /// it cancels (it used to run the op from anywhere).
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_button(cx: &mut gpui_kit::TestAppContext) {
+        use super::{OpDialog, OpDialogEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let (d, cx) = cx.add_window_view(|window, cx| {
+            OpDialog::new(DialogKind::Stash { changes: 2 }, window, cx)
+        });
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&d, move |_, e: &OpDialogEvent, _| {
+                sink.borrow_mut().push(e.clone())
+            })
+            .detach();
+        });
+        let focus = |cx: &mut gpui_kit::VisualTestContext, cancel: bool| {
+            cx.update(|window, cx| {
+                let h = if cancel {
+                    d.read(cx).cancel.clone()
+                } else {
+                    d.read(cx).initial_focus(cx)
+                };
+                window.focus(&h, cx);
+            });
+            cx.run_until_parked();
+        };
+        focus(cx, true);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*events.borrow(), [OpDialogEvent::Cancelled]);
+        // On the action button, Enter presses it.
+        cx.update(|window, cx| {
+            let ok = d.read(cx).ok.clone();
+            window.focus(&ok, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            events.borrow().last(),
+            Some(OpDialogEvent::Run(_))
+        ));
+        focus(cx, false);
+        cx.simulate_keystrokes("enter");
+        assert!(
+            matches!(events.borrow().last(), Some(OpDialogEvent::Run(_))),
+            "{:?}",
+            events.borrow()
+        );
+    }
 
     fn set(opts: &mut [(Opt, String, bool)], o: Opt, v: bool) {
         for x in opts.iter_mut().filter(|x| x.0 == o) {

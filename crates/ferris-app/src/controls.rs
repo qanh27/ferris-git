@@ -43,6 +43,37 @@ fn cycle(root: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// What Enter does in a dialog, by what has focus.
+pub enum Enter {
+    /// A text field, the action button or the dialog itself: run it.
+    Run,
+    /// The Cancel button.
+    Cancel,
+    /// Any other control (an option, a suggestion): its own handler.
+    Pass,
+}
+
+/// Enter presses the focused button, as in `ConfirmDialog`: it used to run
+/// the dialog's action from anywhere, Cancel included.
+pub fn enter(
+    window: &Window,
+    fields: &[FocusHandle],
+    root: &FocusHandle,
+    ok: &FocusHandle,
+    cancel: &FocusHandle,
+) -> Enter {
+    if cancel.is_focused(window) {
+        Enter::Cancel
+    } else if root.is_focused(window)
+        || ok.is_focused(window)
+        || fields.iter().any(|f| f.is_focused(window))
+    {
+        Enter::Run
+    } else {
+        Enter::Pass
+    }
+}
+
 /// One segment of a segmented control (History's "Show", File Status's view).
 pub fn segment(t: &Theme, id: &'static str, label: &'static str, chosen: bool) -> Stateful<Div> {
     div()
