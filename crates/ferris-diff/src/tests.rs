@@ -489,3 +489,20 @@ fn errors_and_quoting() {
         Err(PatchError::Binary)
     );
 }
+
+#[test]
+fn paths_are_quoted_as_git_quotes_them() {
+    use std::path::Path;
+    assert_eq!(super::quote(Path::new("src/café.rs")), "src/café.rs");
+    assert_eq!(super::quote(Path::new("a\"b")), r#""a\"b""#);
+    assert_eq!(super::quote(Path::new("tab\there")), r#""tab\there""#);
+}
+
+/// Unquoted, a non-UTF-8 name would be mangled and name another file.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_path_is_quoted_byte_for_byte() {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::path::Path::new(std::ffi::OsStr::from_bytes(b"caf\xe9.txt"));
+    assert_eq!(super::quote(path), r#""caf\351.txt""#);
+}
