@@ -189,6 +189,8 @@ impl SignIn {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -220,6 +222,8 @@ impl Render for SignIn {
         let small = |s: String| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("signin-scrim")
+            .role(Role::Dialog)
+            .aria_label(w.title.clone())
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()

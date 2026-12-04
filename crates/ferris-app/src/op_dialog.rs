@@ -398,6 +398,8 @@ impl OpDialog {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -429,9 +431,19 @@ fn radio_mark(t: &Theme, chosen: bool) -> Div {
         .when(!chosen, |d| d.bg(t.raised).border_color(t.rule))
 }
 
-fn option_row(t: &Theme, id: impl Into<ElementId>, mark: Div, label: String) -> Stateful<Div> {
+/// A radio or checkbox row; `role` and `on` say which, and whether it is set.
+fn option_row(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    (role, on): (Role, bool),
+    mark: Div,
+    label: String,
+) -> Stateful<Div> {
     div()
         .id(id)
+        .role(role)
+        .aria_label(label.clone())
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
         .flex()
         .items_center()
         .gap(px(8.))
@@ -476,6 +488,8 @@ impl Render for OpDialog {
         let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("op-scrim")
+            .role(Role::Dialog)
+            .aria_label(self.kind.title())
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()
@@ -551,6 +565,7 @@ impl Render for OpDialog {
                                     option_row(
                                         &t,
                                         ("dialog-mode", i),
+                                        (Role::RadioButton, self.choice == i),
                                         radio_mark(&t, self.choice == i),
                                         l.to_owned(),
                                     )
@@ -566,13 +581,21 @@ impl Render for OpDialog {
                     .when(!self.opts.is_empty(), |d| {
                         d.child(div().flex().flex_col().gap(px(8.)).children(
                             self.opts.iter().enumerate().map(|(i, (_, l, on))| {
-                                option_row(&t, ("op-opt", i), check_mark(&t, *on), l.clone())
-                                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                option_row(
+                                    &t,
+                                    ("op-opt", i),
+                                    (Role::CheckBox, *on),
+                                    check_mark(&t, *on),
+                                    l.clone(),
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _: &ClickEvent, _, cx| {
                                         if let Some(o) = this.opts.get_mut(i) {
                                             o.2 = !o.2;
                                         }
                                         cx.notify();
-                                    }))
+                                    },
+                                ))
                             }),
                         ))
                     })

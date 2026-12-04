@@ -308,6 +308,8 @@ impl CloneDialog {
 fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
     div()
         .id(id)
+        .role(Role::Button)
+        .aria_label(label)
         .track_focus(focus)
         .h(px(28.))
         .px(px(14.))
@@ -363,6 +365,8 @@ impl Render for CloneDialog {
         );
         div()
             .id("clone-scrim")
+            .role(Role::Dialog)
+            .aria_label("Clone a repository")
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()
