@@ -18,9 +18,19 @@ pub enum GitError {
     NotFound { what: String },
     #[error("{}", conflict_message(paths.len()))]
     Conflict { paths: Vec<PathBuf> },
-    /// Also a force-with-lease refused because the remote moved.
-    #[error("the remote has commits you don't have yet. Pull first, then push again")]
+    /// A plain push the remote refused. After amending or rebasing commits
+    /// that were already pushed, pulling would bring the old ones back, so
+    /// the message names force push too.
+    #[error(
+        "the remote has commits you don't have yet. Pull first, or force push if you rewrote commits you had pushed"
+    )]
     NonFastForward,
+    /// A force push refused by `--force-with-lease` / `--force-if-includes`:
+    /// someone pushed since the last fetch, and forcing would drop their work.
+    #[error(
+        "someone pushed since your last fetch, so the force push was refused. Fetch and look at their commits first"
+    )]
+    LeaseRefused,
     /// The message names the host, what went wrong and how to fix it, on
     /// one line (the error banner shows the first line).
     #[error("{}", auth_message(remote, *problem))]

@@ -24,13 +24,13 @@ pub fn classify(out: &Output) -> GitError {
             output: remote_output(stderr),
         };
     }
-    if lines().any(|l| {
-        l.starts_with(" ! [rejected]")
-            && (l.ends_with("(non-fast-forward)")
-                || l.ends_with("(fetch first)")
-                || l.ends_with("(stale info)")
-                || l.ends_with("(remote ref updated since checkout)"))
-    }) {
+    let rejected = |why: &[&str]| {
+        lines().any(|l| l.starts_with(" ! [rejected]") && why.iter().any(|w| l.ends_with(w)))
+    };
+    if rejected(&["(stale info)", "(remote ref updated since checkout)"]) {
+        return GitError::LeaseRefused;
+    }
+    if rejected(&["(non-fast-forward)", "(fetch first)"]) {
         return GitError::NonFastForward;
     }
     if stderr.lines().any(|l| {
@@ -455,12 +455,12 @@ mod tests {
         cases.push((
             "force-with-lease, stale",
             out("push", sample!("push_stale_lease"), ""),
-            NonFastForward,
+            LeaseRefused,
         ));
         cases.push((
             "force-if-includes",
             out("push", sample!("push_if_includes"), ""),
-            NonFastForward,
+            LeaseRefused,
         ));
         cases.push((
             "pull, divergent",
