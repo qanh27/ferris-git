@@ -35,7 +35,12 @@ impl ConfirmDialog {
     /// Ask before discarding `what`.
     pub fn discard(what: &Discard, cx: &mut Context<Self>) -> Self {
         Self {
-            lines: what.ops().iter().map(GitOp::description).collect(),
+            // Asked as questions, like every other confirm.
+            lines: what
+                .ops()
+                .iter()
+                .map(|op| format!("{}?", op.description()))
+                .collect(),
             note: BACKUP_NOTE.to_owned(),
             action: "Discard",
             danger: true,
@@ -269,7 +274,7 @@ mod tests {
     fn says_what_runs(cx: &mut TestAppContext) {
         let (d, _, cx) = dialog(cx);
         let lines = d.read_with(cx, |d, _| d.lines.clone());
-        assert_eq!(lines, ["Discard selected lines in notes.txt"]);
+        assert_eq!(lines, ["Discard lines in notes.txt?"]);
     }
 
     #[gpui_kit::test]

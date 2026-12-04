@@ -132,7 +132,7 @@ impl Repository {
                 if same {
                     return Ok(None);
                 }
-                let reason = format!("Restore {}", backup.path.display());
+                let reason = format!("Before restoring {}", backup.path.display());
                 self.back_up(std::slice::from_ref(&backup.path), &reason, ctx)?
                     .pop()
             }
@@ -297,7 +297,7 @@ mod tests {
         let patch = build_patch(&diff, &sel, Rule::KeepUnselectedNew).unwrap();
         let backups = repo.discard(&Discard::Lines(patch), &ctx).unwrap();
         assert_eq!(backups.len(), 1);
-        assert_eq!(backups[0].reason, "Discard selected lines in n.txt");
+        assert_eq!(backups[0].reason, "Discard lines in n.txt");
         assert_eq!(
             std::fs::read_to_string(fx.path().join("n.txt")).unwrap(),
             lines("three", "18")
@@ -311,7 +311,7 @@ mod tests {
             edited
         );
         assert_eq!(repo.blob(previous.blob).unwrap(), b"later edit\n");
-        assert_eq!(previous.reason, "Restore n.txt");
+        assert_eq!(previous.reason, "Before restoring n.txt");
     }
 
     #[test]

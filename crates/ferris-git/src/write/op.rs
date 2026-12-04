@@ -425,7 +425,7 @@ impl GitOp {
                     ApplyTarget::IndexReverse => "Unstage",
                     ApplyTarget::WorktreeReverse => "Discard",
                 };
-                format!("{verb} selected lines in {}", patch.path.display())
+                format!("{verb} lines in {}", patch.path.display())
             }
             GitOp::CreateBranch {
                 name,

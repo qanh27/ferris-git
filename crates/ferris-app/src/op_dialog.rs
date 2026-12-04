@@ -29,6 +29,8 @@ pub enum DialogKind {
         /// `origin/main`, when the branch has one.
         upstream: Option<String>,
         ahead: u32,
+        /// Commits on the upstream the branch lacks: a plain push is refused.
+        behind: u32,
     },
     Branch {
         from: String,
@@ -299,11 +301,15 @@ impl DialogKind {
                 remote,
                 upstream,
                 ahead,
+                behind,
                 ..
             } => {
                 let mut s = format!("To {remote}");
                 if upstream.is_some() && *ahead > 0 {
                     s.push_str(&format!(", {ahead} ahead"));
+                }
+                if upstream.is_some() && *behind > 0 {
+                    s.push_str(&format!(", {behind} behind"));
                 }
                 s
             }
@@ -691,6 +697,7 @@ mod tests {
             remote: "origin".into(),
             upstream: None,
             ahead: 0,
+            behind: 0,
         };
         let mut opts = options(&new);
         assert_eq!(opts[0].1, "Track origin/topic");
@@ -719,8 +726,21 @@ mod tests {
             remote: "origin".into(),
             upstream: Some("origin/main".into()),
             ahead: 2,
+            behind: 0,
         };
         assert_eq!(tracked.context(), "To origin, 2 ahead");
+        let diverged = DialogKind::Push {
+            branch: "main".into(),
+            remote: "origin".into(),
+            upstream: Some("origin/main".into()),
+            ahead: 2,
+            behind: 1,
+        };
+        assert_eq!(
+            diverged.context(),
+            "To origin, 2 ahead, 1 behind",
+            "a plain push will be refused, so say why up front"
+        );
         assert!(options(&tracked).iter().all(|o| o.0 != Opt::Track));
     }
 
