@@ -1321,6 +1321,13 @@ impl RepoView {
                     .update(cx, |v, cx| v.set_rebasing(rebasing, cx));
                 cx.notify();
             }
+            Event::AutoFetched => {
+                // It may have asked for a sign-in, which worked.
+                self.asker.dismiss();
+                if let Some(login) = self.asker.take_login() {
+                    self.service.store_login(login);
+                }
+            }
             Event::OpCancelled(op) => {
                 if self.job.as_ref().is_some_and(|(running, _)| *running == op) {
                     self.job = None;
@@ -1387,6 +1394,8 @@ impl RepoView {
                 self.load_diff(DiffSpec::Unstaged { path: None }, cx);
             }
             Event::OpFinished(GitOp::Commit(options)) => {
+                // Undoing the reset now would move the branch off this commit.
+                self.last_reset = None;
                 self.file_status.update(cx, |v, cx| v.committed(cx));
                 if std::mem::take(&mut self.push_after_commit)
                     && let Some(push) = toolbar::push_after_commit_op(&self.facts())

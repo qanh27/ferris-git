@@ -43,6 +43,7 @@ fn history_events(rx: &Receiver<Event>) -> Vec<Arc<HistorySnapshot>> {
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
+            | Event::AutoFetched
             | Event::StatusChanged(_)
             | Event::Discarded(_)
             | Event::Restored(_)
@@ -70,6 +71,7 @@ fn opening_a_fixture_publishes_refs_and_history() {
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
+            | Event::AutoFetched
             | Event::StatusChanged(_)
             | Event::Discarded(_)
             | Event::Restored(_)
@@ -262,6 +264,7 @@ fn history_until_failure(rx: &Receiver<Event>) -> (Vec<Arc<HistorySnapshot>>, St
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
+            | Event::AutoFetched
             | Event::StatusChanged(_)
             | Event::Discarded(_)
             | Event::Restored(_)
@@ -553,7 +556,7 @@ fn staging_from_the_app_sends_one_status_change() {
 fn an_older_status_load_never_replaces_a_newer_one() {
     let (fx, svc, rx) = service("linear");
     // A load starts on the clean tree...
-    let older = svc.inner.status_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let older = svc.inner.status_latest.begin();
     let clean = svc.inner.repo.status().unwrap();
     // ...a newer one sees an edit and publishes first...
     std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
@@ -566,6 +569,17 @@ fn an_older_status_load_never_replaces_a_newer_one() {
     publish_status(&svc.inner, older, clean);
     assert!(drain(&rx, Duration::from_millis(200)).is_empty());
     assert_eq!(svc.status().unwrap().len(), 1, "still the newer status");
+}
+
+#[test]
+fn latest_drops_a_load_that_started_earlier_but_finished_later() {
+    let latest = Latest::default();
+    let (a, b) = (latest.begin(), latest.begin());
+    let mut seen = Vec::new();
+    latest.publish(b, || seen.push("b"));
+    latest.publish(a, || seen.push("a"));
+    latest.publish(b, || seen.push("b again"));
+    assert_eq!(seen, ["b", "b again"]);
 }
 
 /// The next event that is not a reload (status, refs, history).
@@ -629,7 +643,7 @@ fn auto_fetch_runs_on_the_interval_and_never_during_a_user_op() {
     svc.set_auto_fetch(Some(10 * minute));
     let fetched = |rx: &Receiver<Event>| loop {
         match rx.recv_timeout(Duration::from_millis(300)) {
-            Ok(Event::OpFinished(GitOp::Fetch { remote: None, .. })) => return true,
+            Ok(Event::AutoFetched) => return true,
             Ok(_) => continue,
             Err(_) => return false,
         }
@@ -648,7 +662,7 @@ fn auto_fetch_runs_on_the_interval_and_never_during_a_user_op() {
     loop {
         match next_result(&rx) {
             Event::OpFinished(GitOp::Commit(_)) => break,
-            Event::OpFinished(GitOp::Fetch { .. }) => panic!("fetched during the commit"),
+            Event::AutoFetched => panic!("fetched during the commit"),
             _ => {}
         }
     }
@@ -924,6 +938,39 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
     assert!(command.expect("the git run").command_line.contains("merge"));
     assert!(!events.iter().any(|e| matches!(e, Event::JobFailed { .. })));
     assert_eq!(states(&events), [RepoState::Merging]);
+}
+
+#[test]
+fn undoing_a_hard_reset_backs_up_edits_made_since() {
+    let (fx, svc, rx) = service("linear");
+    let target = Oid::from_hex(fx.git(&["rev-parse", "HEAD~2"]).as_bytes()).unwrap();
+    svc.reset(target, ResetMode::Hard);
+    let record = drain(&rx, Duration::from_millis(1_000))
+        .into_iter()
+        .find_map(|e| match e {
+            Event::ResetDone(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    // Work done after the reset, which a hard undo would overwrite.
+    std::fs::write(fx.path().join("file1.txt"), "after the reset\n").unwrap();
+    svc.undo_reset(record);
+    let saved: Vec<_> = drain(&rx, Duration::from_millis(1_000))
+        .into_iter()
+        .filter_map(|e| match e {
+            Event::Discarded(b) => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let backup = saved
+        .iter()
+        .find(|b| b.path == std::path::Path::new("file1.txt"))
+        .expect("the edit was backed up");
+    assert_eq!(
+        fx.git(&["cat-file", "-p", &backup.blob.to_string()]),
+        "after the reset"
+    );
 }
 
 #[test]
