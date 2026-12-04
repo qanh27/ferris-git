@@ -237,7 +237,18 @@ impl Render for SignIn {
             .justify_center()
             .bg(t.bg.opacity(0.6))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancelled(cx)))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                let fields: Vec<_> = this
+                    .input
+                    .iter()
+                    .map(|i| i.read(cx).focus_handle(cx))
+                    .collect();
+                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
+                    crate::controls::Enter::Run => this.submit(cx),
+                    crate::controls::Enter::Cancel => this.cancelled(cx),
+                    crate::controls::Enter::Pass => cx.propagate(),
+                }
+            }))
             .child(
                 div()
                     .id("signin-card")

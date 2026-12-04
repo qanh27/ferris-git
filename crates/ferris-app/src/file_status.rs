@@ -1254,7 +1254,18 @@ impl Render for FileStatusView {
             .flex()
             .flex_col()
             .bg(t.panel)
-            .on_action(cx.listener(|this, _: &ToggleStage, _, cx| this.toggle_selected(None, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStage, window, cx| {
+                // Only from a file list. Space in the diff (on its hunk
+                // buttons, say) belongs there, not to the selected file.
+                let from_list = [Side::Staged, Side::Unstaged]
+                    .into_iter()
+                    .any(|s| this.list(s).read(cx).focus_handle(cx).is_focused(window));
+                if from_list {
+                    this.toggle_selected(None, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|this, _: &UnstageSelected, _, cx| {
                 this.toggle_selected(Some(Side::Staged), cx)
             }))
@@ -1685,6 +1696,26 @@ mod tests {
         );
         // Backspace only unstages.
         cx.simulate_keystrokes("backspace");
+        assert!(take(&host, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn space_in_the_diff_never_stages_the_selected_file(cx: &mut TestAppContext) {
+        let (host, cx) = host(cx);
+        cx.run_until_parked();
+        // A staged file is selected; its diff is read-only (whitespace
+        // ignored, say), and focus moves into it.
+        let diff = host.read_with(cx, |h, cx| h.view.read(cx).diff.clone());
+        diff.update(cx, |d, cx| {
+            d.set_stage(None, cx);
+            d.set_file(Some(Arc::new(crate::diff_view::tests::two_hunks())), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = diff.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("space");
         assert!(take(&host, cx).is_empty());
     }
 

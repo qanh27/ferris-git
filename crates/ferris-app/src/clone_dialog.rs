@@ -380,7 +380,17 @@ impl Render for CloneDialog {
             .justify_center()
             .bg(t.bg.opacity(0.6))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.start(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                let fields: Vec<_> = [&this.url, &this.into, &this.branch]
+                    .into_iter()
+                    .map(|i| i.read(cx).focus_handle(cx))
+                    .collect();
+                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
+                    crate::controls::Enter::Run => this.start(cx),
+                    crate::controls::Enter::Cancel => this.cancel(cx),
+                    crate::controls::Enter::Pass => cx.propagate(),
+                }
+            }))
             .child(
                 div()
                     .id("clone-card")
