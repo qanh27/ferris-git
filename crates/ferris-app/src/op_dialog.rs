@@ -326,6 +326,8 @@ pub struct OpDialog {
     choice: usize,
     cancel: FocusHandle,
     ok: FocusHandle,
+    /// Tracked on the dialog, to keep Tab inside it.
+    root: FocusHandle,
     _sub: Option<Subscription>,
 }
 
@@ -358,6 +360,7 @@ impl OpDialog {
             choice: 0,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
             _sub: sub,
         }
     }
@@ -476,6 +479,7 @@ impl Render for OpDialog {
         let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("op-scrim")
+            .map(|d| crate::controls::trap_tab(d, &self.root))
             .key_context(CONFIRM_CONTEXT)
             .absolute()
             .inset_0()

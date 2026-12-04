@@ -17,6 +17,32 @@ pub fn focus_ring(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
         .focus_visible(move |s| s.border_color(ring))
 }
 
+/// Keep Tab and Shift-Tab inside a dialog. GPUI's Tab order runs through
+/// the whole window, so from a dialog's last button Tab would otherwise move
+/// to the screen behind the scrim. `root` is tracked on the dialog and is not
+/// a Tab stop itself.
+pub fn trap_tab(d: Stateful<Div>, root: &FocusHandle) -> Stateful<Div> {
+    let (next, prev) = (root.clone(), root.clone());
+    d.track_focus(root)
+        .on_action(move |_: &crate::actions::FocusNext, window, cx| cycle(&next, true, window, cx))
+        .on_action(move |_: &crate::actions::FocusPrev, window, cx| cycle(&prev, false, window, cx))
+}
+
+/// Step focus until it lands inside `root` again. Bounded, so a dialog with
+/// no Tab stops can't spin.
+fn cycle(root: &FocusHandle, forward: bool, window: &mut Window, cx: &mut App) {
+    for _ in 0..256 {
+        if forward {
+            window.focus_next(cx);
+        } else {
+            window.focus_prev(cx);
+        }
+        if root.contains_focused(window, cx) {
+            return;
+        }
+    }
+}
+
 /// One segment of a segmented control (History's "Show", File Status's view).
 pub fn segment(t: &Theme, id: &'static str, label: &'static str, chosen: bool) -> Stateful<Div> {
     div()
@@ -88,4 +114,63 @@ pub fn check_mark(t: &Theme, checked: bool) -> Div {
                 .child(icon(IconName::Check, 12.).text_color(t.on_cobalt))
         })
         .when(!checked, |d| d.bg(t.raised).border_color(t.rule))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trap_tab;
+    use crate::actions::bind_keys;
+    // Not a glob: gpui_kit's `test` macro would shadow `#[test]`.
+    use gpui_kit::{
+        Context, FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+        TestAppContext, Window, div, px,
+    };
+
+    struct Host {
+        outside: FocusHandle,
+        root: FocusHandle,
+        inside: [FocusHandle; 2],
+    }
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(div().size(px(10.)).track_focus(&self.outside))
+                .child(
+                    trap_tab(div().id("dialog"), &self.root)
+                        .child(div().size(px(10.)).track_focus(&self.inside[0]))
+                        .child(div().size(px(10.)).track_focus(&self.inside[1])),
+                )
+        }
+    }
+
+    #[gpui_kit::test]
+    fn tab_stays_inside_a_dialog(cx: &mut TestAppContext) {
+        cx.update(bind_keys);
+        let (host, cx) = cx.add_window_view(|window, cx| {
+            let stop = |cx: &mut Context<Host>| cx.focus_handle().tab_index(0).tab_stop(true);
+            let host = Host {
+                outside: stop(cx),
+                root: cx.focus_handle(),
+                inside: [stop(cx), stop(cx)],
+            };
+            window.focus(&host.inside[0], cx);
+            host
+        });
+        let (outside, inside) = host.read_with(cx, |h, _| (h.outside.clone(), h.inside.clone()));
+        // Step as the trap does; the action wiring around it is two lines.
+        let press = |cx: &mut gpui_kit::VisualTestContext, root: &FocusHandle, forward: bool| {
+            cx.update(|window, cx| super::cycle(root, forward, window, cx));
+        };
+        let root = host.read_with(cx, |h, _| h.root.clone());
+        for forward in [true, true, true, false, false, false] {
+            press(cx, &root, forward);
+            assert!(
+                !cx.update(|window, _| outside.is_focused(window)),
+                "Tab (forward: {forward}) left the dialog"
+            );
+        }
+        let at = cx.update(|window, _| inside.iter().position(|h| h.is_focused(window)));
+        assert!(at.is_some(), "focus is on one of the dialog's stops");
+    }
 }
