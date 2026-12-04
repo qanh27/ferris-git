@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#18244D"/>
+      <stop offset="1" stop-color="#0B1230"/>
+    </linearGradient>
+    <clipPath id="c"><rect x="30" y="100" width="824" height="824" rx="185"/></clipPath>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#g)"/>
+  <g transform="translate(70 0)">
+  <g clip-path="url(#c)" fill="none" stroke-linecap="round" stroke-linejoin="round" stroke-width="52">
+    <!-- a side line at 70%, as the graph draws lines that aren't current -->
+    <path d="M 290 940 V 640 L 430 500" stroke="#22B14C" stroke-opacity="0.7"/>
+    <!-- the branch: leaves the main line and merges back into HEAD -->
+    <path d="M 430 760 L 600 590 V 470 L 430 300" stroke="#FFC20E"/>
+    <!-- the main line, current, full ink -->
+    <path d="M 430 940 V 300" stroke="#E21D2D"/>
+  </g>
+  <g fill="#F4F3EE" stroke="#101A3C" stroke-width="14">
+    <circle cx="430" cy="850" r="36"/>
+    <circle cx="430" cy="620" r="36"/>
+    <circle cx="600" cy="530" r="36"/>
+    <circle cx="290" cy="760" r="36"/>
+  </g>
+  <!-- HEAD: the interchange ring -->
+  <circle cx="430" cy="300" r="92" fill="#101A3C" stroke="#F4F3EE" stroke-width="44"/>
+  </g>
+</svg>
