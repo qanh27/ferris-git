@@ -108,6 +108,27 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<&'static str>)> {
 }
 
 /// Why a branch (or tag: `noun`) name can't be used, or `None` when it can.
+/// Up to five branches for the Merge field: the first ones when it is
+/// empty, else names starting with the text, then names containing it
+/// (case-insensitive). None once it holds a branch's exact name.
+fn branch_suggestions(branches: &[String], text: &str) -> Vec<String> {
+    let text = text.trim();
+    if branches.iter().any(|b| b == text) {
+        return Vec::new();
+    }
+    let needle = text.to_lowercase();
+    let (starts, contains): (Vec<&String>, Vec<&String>) = branches
+        .iter()
+        .filter(|b| b.to_lowercase().contains(&needle))
+        .partition(|b| b.to_lowercase().starts_with(&needle));
+    starts
+        .into_iter()
+        .chain(contains)
+        .take(5)
+        .cloned()
+        .collect()
+}
+
 fn name_problem(name: &str, existing: &[String], noun: &str) -> Option<String> {
     if name.starts_with('-') || name.chars().any(char::is_whitespace) {
         return Some("Names can't start with '-' or contain spaces".to_owned());
@@ -390,6 +411,15 @@ impl OpDialog {
         }
     }
 
+    /// A suggestion was pressed: put it in the field.
+    fn fill(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = &self.input {
+            input.update(cx, |i, cx| i.set_value(name.to_owned(), window, cx));
+            let focus = input.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+        }
+    }
+
     fn forcing(&self) -> bool {
         self.opts.iter().any(|(k, _, v)| *k == Opt::Force && *v)
     }
@@ -479,6 +509,10 @@ impl Render for OpDialog {
         // A disabled OK is skipped by Tab.
         let _ = self.ok.clone().tab_stop(enabled);
         let problem = current.err().flatten();
+        let suggestions = match &self.kind {
+            DialogKind::Merge { branches, .. } => branch_suggestions(branches, &self.text(cx)),
+            _ => Vec::new(),
+        };
         let force = self.forcing();
         let action = if force {
             "Force push…"
@@ -550,7 +584,32 @@ impl Render for OpDialog {
                                         d.child(
                                             div().text_size(px(12.)).text_color(t.del_fg).child(p),
                                         )
-                                    }),
+                                    })
+                                    .children(suggestions.iter().enumerate().map(|(i, name)| {
+                                        let fill = name.clone();
+                                        crate::controls::focus_ring(
+                                            div().id(("merge-suggestion", i)),
+                                            &t,
+                                        )
+                                        .role(Role::Button)
+                                        .aria_label(format!("Merge {name}"))
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(metrics::RADIUS)
+                                        .font(fonts::mono())
+                                        .text_size(px(12.))
+                                        .text_color(t.text)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.raised))
+                                        .child(name.clone())
+                                        .on_click(
+                                            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                                                this.fill(&fill, window, cx)
+                                            }),
+                                        )
+                                    })),
                             )
                         },
                     )
@@ -647,6 +706,43 @@ mod tests {
         for x in opts.iter_mut().filter(|x| x.0 == o) {
             x.2 = v;
         }
+    }
+
+    #[test]
+    fn merge_suggests_branches_as_you_type() {
+        let b: Vec<String> = [
+            "main",
+            "feature/login",
+            "fix-logo",
+            "origin/feature/login",
+            "origin/main",
+        ]
+        .map(String::from)
+        .to_vec();
+        assert_eq!(
+            super::branch_suggestions(&b, ""),
+            [
+                "main",
+                "feature/login",
+                "fix-logo",
+                "origin/feature/login",
+                "origin/main"
+            ]
+        );
+        // Starting with the text first, then containing it; any case.
+        assert_eq!(
+            super::branch_suggestions(&b, "F"),
+            ["feature/login", "fix-logo", "origin/feature/login"]
+        );
+        assert_eq!(
+            super::branch_suggestions(&b, "log"),
+            ["feature/login", "fix-logo", "origin/feature/login"]
+        );
+        assert!(
+            super::branch_suggestions(&b, "main").is_empty(),
+            "exact name"
+        );
+        assert!(super::branch_suggestions(&b, "zzz").is_empty());
     }
 
     #[test]
