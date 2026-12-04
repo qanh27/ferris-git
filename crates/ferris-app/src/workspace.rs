@@ -965,6 +965,17 @@ impl Tool {
     }
 }
 
+/// What VoiceOver says for a toolbar button: its label, and the count its
+/// badge shows ("Pull, 3 behind").
+fn tool_name(id: &str, label: &str, badge: u32) -> String {
+    match (id, badge) {
+        (_, 0) => label.to_owned(),
+        ("pull", n) => format!("{label}, {n} behind"),
+        ("push", n) => format!("{label}, {n} ahead"),
+        (_, n) => format!("{label}, {n}"),
+    }
+}
+
 fn tool(t: &Theme, tool: Tool) -> impl IntoElement {
     let enabled = tool.disabled.is_none();
     let fg = match (enabled, tool.primary, tool.quiet) {
@@ -975,6 +986,13 @@ fn tool(t: &Theme, tool: Tool) -> impl IntoElement {
     };
     let base = div()
         .id(tool.id)
+        .role(Role::Button)
+        .aria_label(tool_name(
+            tool.id,
+            tool.label,
+            if enabled { tool.badge } else { 0 },
+        ))
+        .when_some(tool.disabled, |d, why| d.aria_description(why))
         .h(metrics::TOOLBAR_BUTTON)
         .min_w(px(64.))
         .px(px(10.))
@@ -1113,6 +1131,14 @@ fn oid(hex: &str) -> Option<ferris_core::Oid> {
 mod tests {
     use super::path_from_file_url;
     use std::path::PathBuf;
+
+    #[test]
+    fn toolbar_buttons_say_their_badge() {
+        use super::tool_name;
+        assert_eq!(tool_name("pull", "Pull", 3), "Pull, 3 behind");
+        assert_eq!(tool_name("push", "Push", 1), "Push, 1 ahead");
+        assert_eq!(tool_name("fetch", "Fetch", 0), "Fetch");
+    }
 
     #[test]
     fn the_theme_setting_overrides_macos() {
