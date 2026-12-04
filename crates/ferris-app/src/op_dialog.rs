@@ -18,6 +18,10 @@ pub enum DialogKind {
         branch: String,
         upstream: String,
         behind: u32,
+        /// Whether `pull.rebase` / `pull.ff` say how to pull. When not,
+        /// "As set for this repository" fails on diverged branches, so the
+        /// dialog starts on Merge.
+        configured: bool,
     },
     Push {
         branch: String,
@@ -104,6 +108,19 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<&'static str>)> {
             Some(("How to merge", MERGE_MODES.iter().map(|m| m.1).collect()))
         }
         _ => None,
+    }
+}
+
+/// The radio picked when the dialog opens.
+fn initial_choice(kind: &DialogKind) -> usize {
+    match kind {
+        DialogKind::Pull {
+            configured: false, ..
+        } => PULL_MODES
+            .iter()
+            .position(|m| m.0 == PullMode::Merge)
+            .unwrap_or(0),
+        _ => 0,
     }
 }
 
@@ -270,6 +287,7 @@ impl DialogKind {
                 branch,
                 upstream,
                 behind,
+                ..
             } => {
                 let mut s = format!("Into {branch} from {upstream}");
                 if *behind > 0 {
@@ -353,9 +371,9 @@ impl OpDialog {
         });
         Self {
             opts: options(&kind),
+            choice: initial_choice(&kind),
             kind,
             input,
-            choice: 0,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
             _sub: sub,
@@ -618,7 +636,7 @@ impl Render for OpDialog {
 mod tests {
     use ferris_service::{GitOp, MergeMode, PullMode};
 
-    use super::{DialogKind, Opt, build, choices, name_problem, options};
+    use super::{DialogKind, Opt, build, choices, initial_choice, name_problem, options};
 
     fn set(opts: &mut [(Opt, String, bool)], o: Opt, v: bool) {
         for x in opts.iter_mut().filter(|x| x.0 == o) {
@@ -632,6 +650,7 @@ mod tests {
             branch: "main".into(),
             upstream: "origin/main".into(),
             behind: 3,
+            configured: true,
         };
         assert_eq!(kind.context(), "Into main from origin/main, 3 behind");
         for (i, mode) in [
@@ -645,6 +664,24 @@ mod tests {
         {
             assert_eq!(build(&kind, "", &[], i), Ok(GitOp::Pull { mode }));
         }
+    }
+
+    #[test]
+    fn pull_starts_on_merge_when_nothing_is_configured() {
+        let pull = |configured| DialogKind::Pull {
+            branch: "main".into(),
+            upstream: "origin/main".into(),
+            behind: 1,
+            configured,
+        };
+        assert_eq!(initial_choice(&pull(true)), 0, "as set");
+        assert_eq!(
+            build(&pull(false), "", &[], initial_choice(&pull(false))),
+            Ok(GitOp::Pull {
+                mode: PullMode::Merge
+            }),
+            "git refuses a diverged pull with nothing set"
+        );
     }
 
     #[test]

@@ -812,6 +812,7 @@ impl RepoView {
                     branch,
                     upstream,
                     behind,
+                    configured: self.service.pull_is_configured(),
                 }
             }
             Command::Push => DialogKind::Push {

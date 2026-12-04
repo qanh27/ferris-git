@@ -37,6 +37,24 @@ impl Repository {
         (!name.is_empty() && !email.is_empty()).then_some((name, email))
     }
 
+    /// Whether `pull.rebase`, `pull.ff` or the current branch's
+    /// `branch.<name>.rebase` is set. When none is, a plain `git pull` on
+    /// diverged branches refuses and asks how to reconcile them.
+    pub fn pull_is_configured(&self) -> bool {
+        let repo = self.local();
+        let config = repo.config_snapshot();
+        let branch = repo
+            .head_name()
+            .ok()
+            .flatten()
+            .map(|n| n.shorten().to_string());
+        ["pull.rebase", "pull.ff"]
+            .into_iter()
+            .map(str::to_owned)
+            .chain(branch.map(|b| format!("branch.{b}.rebase")))
+            .any(|key| config.string(key.as_str()).is_some())
+    }
+
     /// Full message and changed files for one commit. Changes are against the
     /// first parent (the root commit diffs against the empty tree), with rename
     /// detection as configured for the repository (`diff.renames`, default on).
@@ -161,5 +179,22 @@ mod tests {
             repo.commit(missing),
             Err(GitError::NotFound { .. })
         ));
+    }
+
+    #[test]
+    fn pull_is_configured_follows_the_three_keys() {
+        let fx = ferris_testutil::fixture("linear");
+        let open = || Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let branch = fx.git(&["branch", "--show-current"]);
+        let key = format!("branch.{}.rebase", branch.trim());
+        for (k, v) in [
+            ("pull.rebase", "false"),
+            ("pull.ff", "only"),
+            (key.as_str(), "true"),
+        ] {
+            fx.git(&["config", k, v]);
+            assert!(open().pull_is_configured(), "{k} is set");
+            fx.git(&["config", "--unset", k]);
+        }
     }
 }
