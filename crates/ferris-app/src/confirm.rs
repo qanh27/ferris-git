@@ -317,9 +317,10 @@ mod tests {
         assert_eq!(calls.len(), 1, "one discard call in the app");
         let (file, at, text) = &calls[0];
         assert_eq!(file, "repo_view.rs");
-        let body = text.find("fn ask_discard").unwrap();
+        // confirm_then runs every confirmed dialog's action.
+        let body = text.find("fn confirm_then").unwrap();
         let end = body + text[body..].find("\n    fn ").unwrap();
-        assert!((body..end).contains(at), "the call is in ask_discard");
+        assert!((body..end).contains(at), "the call is in confirm_then");
         let handler = &text[body..*at];
         assert!(
             handler.contains("ConfirmEvent::Confirmed"),

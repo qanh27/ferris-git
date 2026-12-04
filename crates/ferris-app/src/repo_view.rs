@@ -322,17 +322,35 @@ impl RepoView {
     /// only its Confirmed runs the discard.
     fn ask_discard(&mut self, what: Discard, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| ConfirmDialog::discard(&what, cx));
+        self.confirm_then(dialog, Pending::Discard(what), cx);
+    }
+
+    /// Show a confirm dialog; only its Confirmed runs `pending`.
+    fn confirm_then(
+        &mut self,
+        dialog: Entity<ConfirmDialog>,
+        pending: Pending,
+        cx: &mut Context<Self>,
+    ) {
         let sub = cx.subscribe(&dialog, |this, _, event: &ConfirmEvent, cx| {
-            if let Some((_, Pending::Discard(what), _, _)) = this.confirm.take()
-                && *event == ConfirmEvent::Confirmed
-            {
-                this.service.discard(what);
+            let Some((_, pending, _, _)) = this.confirm.take() else {
+                return;
+            };
+            if matches!(pending, Pending::Discard(_)) {
+                // Back to the file lists.
+                this.show_pending = this.screen == Screen::FileStatus;
             }
-            // Back to the file lists.
-            this.show_pending = this.screen == Screen::FileStatus;
+            if *event == ConfirmEvent::Confirmed {
+                match pending {
+                    Pending::Discard(what) => this.service.discard(what),
+                    Pending::StashCheckout(op) => this.service.stash_then_switch(op),
+                    Pending::ForcePush(op) => this.start(op, cx),
+                    Pending::Run(op) => this.service.run_op(op),
+                }
+            }
             cx.notify();
         });
-        self.confirm = Some((dialog, Pending::Discard(what), true, sub));
+        self.confirm = Some((dialog, pending, true, sub));
         cx.notify();
     }
 
@@ -340,16 +358,7 @@ impl RepoView {
     fn ask_stash_checkout(&mut self, op: GitOp, paths: &[PathBuf], cx: &mut Context<Self>) {
         let branch = op.switches_to().unwrap_or_default().to_owned();
         let dialog = cx.new(|cx| ConfirmDialog::stash_and_checkout(&branch, paths, cx));
-        let sub = cx.subscribe(&dialog, |this, _, event: &ConfirmEvent, cx| {
-            if let Some((_, Pending::StashCheckout(op), _, _)) = this.confirm.take()
-                && *event == ConfirmEvent::Confirmed
-            {
-                this.service.stash_then_switch(op);
-            }
-            cx.notify();
-        });
-        self.confirm = Some((dialog, Pending::StashCheckout(op), true, sub));
-        cx.notify();
+        self.confirm_then(dialog, Pending::StashCheckout(op), cx);
     }
 
     /// Dev aid (snapshot builds): `FERRIS_SNAPSHOT_OPEN=<ref>` double-clicks
@@ -536,7 +545,11 @@ impl RepoView {
                         cx,
                     )
                 });
-                self.ask_with(dialog, GitOp::CheckoutCommit { commit: id }, cx);
+                self.confirm_then(
+                    dialog,
+                    Pending::Run(GitOp::CheckoutCommit { commit: id }),
+                    cx,
+                );
             }
             CommitAction::BranchHere(id) => {
                 let kind = DialogKind::Branch {
@@ -990,21 +1003,7 @@ impl RepoView {
         cx: &mut Context<Self>,
     ) {
         let dialog = cx.new(|cx| ConfirmDialog::danger(question, note, action, cx));
-        self.ask_with(dialog, op, cx);
-    }
-
-    /// Show `dialog`; confirming runs `op`.
-    fn ask_with(&mut self, dialog: Entity<ConfirmDialog>, op: GitOp, cx: &mut Context<Self>) {
-        let sub = cx.subscribe(&dialog, |this, _, event: &ConfirmEvent, cx| {
-            if let Some((_, Pending::Run(op), _, _)) = this.confirm.take()
-                && *event == ConfirmEvent::Confirmed
-            {
-                this.service.run_op(op);
-            }
-            cx.notify();
-        });
-        self.confirm = Some((dialog, Pending::Run(op), true, sub));
-        cx.notify();
+        self.confirm_then(dialog, Pending::Run(op), cx);
     }
 
     /// Dev aid (snapshot builds): `FERRIS_SNAPSHOT_COMMAND=pull|push|fetch|
@@ -1158,16 +1157,7 @@ impl RepoView {
 
     fn ask_force_push(&mut self, op: GitOp, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| ConfirmDialog::force_push(&op, cx));
-        let sub = cx.subscribe(&dialog, |this, _, event: &ConfirmEvent, cx| {
-            if let Some((_, Pending::ForcePush(op), _, _)) = this.confirm.take()
-                && *event == ConfirmEvent::Confirmed
-            {
-                this.start(op, cx);
-            }
-            cx.notify();
-        });
-        self.confirm = Some((dialog, Pending::ForcePush(op), true, sub));
-        cx.notify();
+        self.confirm_then(dialog, Pending::ForcePush(op), cx);
     }
 
     fn show_screen(&mut self, screen: Screen, cx: &mut Context<Self>) {
@@ -1644,7 +1634,7 @@ enum Pending {
     Discard(Discard),
     StashCheckout(GitOp),
     ForcePush(GitOp),
-    /// A delete or drop from a sidebar menu.
+    /// A delete or drop from a sidebar menu, or a detached checkout.
     Run(GitOp),
 }
 
