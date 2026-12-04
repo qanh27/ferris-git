@@ -318,6 +318,16 @@ impl RepoView {
         self.list.read(cx).focus_handle(cx)
     }
 
+    /// What to focus when this tab comes forward: the list of the screen it
+    /// shows. `None` for Recently discarded, which has no list.
+    pub fn screen_focus(&self, cx: &App) -> Option<FocusHandle> {
+        match self.screen {
+            Screen::History => Some(self.history_focus(cx)),
+            Screen::FileStatus => Some(self.file_status.read(cx).list_focus(cx)),
+            Screen::Discarded => None,
+        }
+    }
+
     /// Every discard goes through here: it opens the confirm dialog, and
     /// only its Confirmed runs the discard.
     fn ask_discard(&mut self, what: Discard, cx: &mut Context<Self>) {

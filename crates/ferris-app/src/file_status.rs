@@ -400,9 +400,14 @@ impl FileStatusView {
                 self.take_selection(side, cx);
             }
         }
-        let side = self.side.unwrap_or(Side::Unstaged);
-        let focus = self.list(side).read(cx).focus_handle(cx);
+        let focus = self.list_focus(cx);
         window.focus(&focus, cx);
+    }
+
+    /// The file list that has the selection (Unstaged when none does).
+    pub fn list_focus(&self, cx: &App) -> FocusHandle {
+        let side = self.side.unwrap_or(Side::Unstaged);
+        self.list(side).read(cx).focus_handle(cx)
     }
 
     /// Put the cursor in the commit form's Summary.

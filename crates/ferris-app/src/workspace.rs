@@ -136,11 +136,14 @@ impl Workspace {
         self.repos.get(self.active)
     }
 
+    /// Focus what the active tab shows. The history list is not drawn on
+    /// File Status, and focusing it there left every shortcut dead until a
+    /// click; with no list (Recently discarded) the window root takes it.
     fn focus_active(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let target = self.active_repo().map_or_else(
-            || self.focus.clone(),
-            |repo| repo.read(cx).history_focus(cx),
-        );
+        let target = self
+            .active_repo()
+            .and_then(|repo| repo.read(cx).screen_focus(cx))
+            .unwrap_or_else(|| self.focus.clone());
         window.focus(&target, cx);
     }
 
