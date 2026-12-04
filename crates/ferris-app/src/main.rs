@@ -1,5 +1,6 @@
 //! ferris-git desktop app entry point.
 
+mod about_window;
 mod actions;
 mod assets;
 mod clone_dialog;

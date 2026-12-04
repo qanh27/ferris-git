@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ferris-git: third-party notices</title>
+<style>
+  body { font: 14px/1.5 -apple-system, sans-serif; max-width: 860px; margin: 32px auto; padding: 0 24px; color: #1a1f2e; }
+  h1 { font-size: 22px; } h2 { font-size: 17px; margin-top: 32px; }
+  ul.crates { columns: 2; padding-left: 18px; } pre { white-space: pre-wrap; background: #f4f3ee; padding: 12px; border-radius: 4px; font-size: 12px; }
+  @media (prefers-color-scheme: dark) { body { background: #0b1230; color: #f4f3ee; } pre { background: #18244d; } a { color: #7fa3ff; } }
+</style>
+</head>
+<body>
+<h1>Third-party notices</h1>
+<p>ferris-git is built with the open-source software below. Each license is listed once, with the crates it covers.</p>
+<ul>
+{{#each overview}}  <li><a href="#{{id}}">{{name}}</a> ({{count}})</li>
+{{/each}}</ul>
+{{#each licenses}}
+<h2 id="{{id}}">{{name}}</h2>
+<ul class="crates">
+{{#each used_by}}  <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+{{/each}}</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</body>
+</html>

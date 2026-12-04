@@ -30,6 +30,8 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} but Cargo.toml says ${version}" >&2
             exit 1
           fi
+      - name: Install cargo-about (license notices)
+        run: cargo install cargo-about --locked --features cli --version 0.9.3
       - name: Build the app and the disk image
         run: make dmg
       - name: Zip the app too
