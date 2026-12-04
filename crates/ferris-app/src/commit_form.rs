@@ -36,6 +36,18 @@ pub struct CommitTarget {
     pub head_message: Option<String>,
     /// Why "Push after commit" can't be ticked; `None` when it can.
     pub push_unavailable: Option<&'static str>,
+    /// The upstream (`origin/main`) when the last commit is already on it,
+    /// so amending it rewrites pushed history.
+    pub pushed_to: Option<String>,
+}
+
+/// The warning shown while Amend is ticked over a pushed commit.
+pub fn amend_warning(amend: bool, pushed_to: Option<&str>) -> Option<String> {
+    pushed_to.filter(|_| amend).map(|upstream| {
+        format!(
+            "This commit is already on {upstream}. Amending it means you'll need to force push."
+        )
+    })
 }
 
 pub enum CommitFormEvent {
@@ -432,6 +444,14 @@ impl Render for CommitForm {
                 }
             }))
             .child(self.top_row(&t, cx))
+            .children(
+                amend_warning(self.amend, self.target.pushed_to.as_deref()).map(|w| {
+                    div()
+                        .text_size(px(12.))
+                        .text_color(t.tags.modified)
+                        .child(w)
+                }),
+            )
             .child(
                 Self::field(&t, summary_focused)
                     // gpui-base's input has no accessibility node, so the
@@ -545,12 +565,25 @@ mod tests {
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    use super::amend_warning;
     use ferris_service::CommitOptions;
     use gpui_kit::{Entity, TestAppContext, VisualTestContext};
 
     use super::{
         CommitForm, CommitFormEvent, CommitTarget, button_label, join_message, split_message,
     };
+
+    #[test]
+    fn amend_warns_only_over_a_pushed_commit() {
+        assert_eq!(
+            amend_warning(true, Some("origin/main")).as_deref(),
+            Some(
+                "This commit is already on origin/main. Amending it means you'll need to force push."
+            )
+        );
+        assert_eq!(amend_warning(false, Some("origin/main")), None, "Amend off");
+        assert_eq!(amend_warning(true, None), None, "not pushed");
+    }
 
     #[test]
     fn messages_split_and_join() {
@@ -594,6 +627,7 @@ mod tests {
                     staged: 2,
                     head_message: Some("Last one\n\nWith a body.\n".into()),
                     push_unavailable: None,
+                    pushed_to: None,
                 },
                 cx,
             );
