@@ -79,6 +79,77 @@ pub fn store_login_in(env: &GitEnv, dir: &Path, helper: &str, login: &Login) -> 
     store_with(&GitCommand::new(env.clone(), dir), helper, login)
 }
 
+/// The password `helper` (`osxkeychain`, or `store --file=…` in tests)
+/// holds for `username` at `url` (`https://github.com`); `None` when it has
+/// none. The helper is asked directly, so git never prompts.
+pub fn stored_password_in(
+    env: &GitEnv,
+    dir: &Path,
+    helper: &str,
+    url: &str,
+    username: &str,
+) -> Result<Option<String>> {
+    let (protocol, host) = url.split_once("://").ok_or_else(|| GitError::Other {
+        command: "git credential get".to_owned(),
+        stderr: format!("{url} isn't a URL"),
+    })?;
+    if [url, username].iter().any(|f| f.contains(['\n', '\0'])) {
+        return Err(GitError::Other {
+            command: "git credential get".to_owned(),
+            stderr: "a login can't contain a line break".to_owned(),
+        });
+    }
+    let mut words = helper.split_whitespace();
+    let name = words.next().unwrap_or("osxkeychain");
+    let mut args = vec![format!("credential-{name}")];
+    args.extend(words.map(str::to_owned));
+    args.push("get".to_owned());
+    let input = format!("protocol={protocol}\nhost={host}\nusername={username}\n\n");
+    let out = GitCommand::new(env.clone(), dir).run_with(Request::new(args).stdin(input))?;
+    if !out.success() {
+        return Err(classify(&out));
+    }
+    Ok(out
+        .stdout_str()
+        .lines()
+        .find_map(|l| l.strip_prefix("password="))
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned))
+}
+
+/// Forget the login for `username` at `url` in `helper` only.
+pub fn erase_login_in(
+    env: &GitEnv,
+    dir: &Path,
+    helper: &str,
+    url: &str,
+    username: &str,
+) -> Result<()> {
+    if [url, username].iter().any(|f| f.contains(['\n', '\0'])) {
+        return Err(GitError::Other {
+            command: "git credential reject".to_owned(),
+            stderr: "a login can't contain a line break".to_owned(),
+        });
+    }
+    let only = format!("credential.helper={helper}");
+    let out = GitCommand::new(env.clone(), dir).run_with(
+        Request::new([
+            "-c",
+            "credential.helper=",
+            "-c",
+            only.as_str(),
+            "credential",
+            "reject",
+        ])
+        .stdin(format!("url={url}\nusername={username}\n\n")),
+    )?;
+    if out.success() {
+        Ok(())
+    } else {
+        Err(classify(&out))
+    }
+}
+
 fn helper_with(cli: &GitCommand) -> Result<Option<String>> {
     let out = cli.run(["config", "--get-all", "credential.helper"])?;
     // Exit 1: not set.
@@ -133,6 +204,36 @@ fn store_with(cli: &GitCommand, helper: &str, login: &Login) -> Result<()> {
 mod tests {
     use super::{Login, prompt_url, split_user};
     use crate::{GitEnv, Repository};
+
+    #[test]
+    fn logins_are_stored_read_back_and_erased_in_one_helper() {
+        let env = GitEnv::detect().unwrap();
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let file = dir.path().join("creds");
+        let helper = format!("store --file={}", file.display());
+        let url = "https://github.com";
+        let got = || super::stored_password_in(&env, dir.path(), &helper, url, "ada").unwrap();
+        assert_eq!(got(), None);
+        super::store_login_in(
+            &env,
+            dir.path(),
+            &helper,
+            &Login {
+                url: url.into(),
+                username: "ada".into(),
+                password: "tok123".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(got().as_deref(), Some("tok123"));
+        assert_eq!(
+            super::stored_password_in(&env, dir.path(), &helper, url, "bob").unwrap(),
+            None,
+            "another user"
+        );
+        super::erase_login_in(&env, dir.path(), &helper, url, "ada").unwrap();
+        assert_eq!(got(), None);
+    }
 
     #[test]
     fn reads_prompts() {

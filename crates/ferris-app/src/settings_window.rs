@@ -207,6 +207,7 @@ pub struct SettingsWindow {
     /// The window's scroll position, which its scrollbar follows.
     scroll: ScrollHandle,
     custom: Entity<crate::custom_actions::CustomActionsEditor>,
+    accounts: Entity<crate::accounts::AccountsEditor>,
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
@@ -326,6 +327,7 @@ impl SettingsWindow {
             git_check: Task::ready(()),
             scroll: ScrollHandle::new(),
             custom: cx.new(|cx| crate::custom_actions::CustomActionsEditor::new(window, cx)),
+            accounts: cx.new(|cx| crate::accounts::AccountsEditor::new(window, cx)),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -834,6 +836,14 @@ impl Render for SettingsWindow {
             .child(fetching)
             .child(tools)
             .child(git)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(section_head(&t, "ACCOUNTS"))
+                    .child(self.accounts.clone()),
+            )
             .child(
                 div()
                     .flex()

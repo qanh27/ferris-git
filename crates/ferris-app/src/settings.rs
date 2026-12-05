@@ -38,6 +38,8 @@ pub struct Settings {
     pub clone_into: Option<PathBuf>,
     /// The person's own commands, in the commit, file and Repository menus.
     pub custom_actions: Vec<crate::custom_actions::CustomAction>,
+    /// Signed-in hosting accounts; their tokens are in the Keychain.
+    pub accounts: Vec<ferris_core::Account>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,7 @@ impl Default for Settings {
             git_path: None,
             clone_into: None,
             custom_actions: Vec::new(),
+            accounts: Vec::new(),
         }
     }
 }

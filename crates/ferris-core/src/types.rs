@@ -610,3 +610,45 @@ impl FlowConfig {
         })
     }
 }
+
+/// A hosting service an account can sign in to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum Hosting {
+    #[serde(rename = "github")]
+    GitHub,
+    #[serde(rename = "bitbucket")]
+    Bitbucket,
+}
+
+impl Hosting {
+    pub const ALL: [Hosting; 2] = [Hosting::GitHub, Hosting::Bitbucket];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Hosting::GitHub => "GitHub",
+            Hosting::Bitbucket => "Bitbucket",
+        }
+    }
+
+    /// Where git sends HTTPS logins, and where a token is filed.
+    pub fn git_url(self) -> &'static str {
+        match self {
+            Hosting::GitHub => "https://github.com",
+            Hosting::Bitbucket => "https://bitbucket.org",
+        }
+    }
+
+    pub fn api(self) -> &'static str {
+        match self {
+            Hosting::GitHub => "https://api.github.com",
+            Hosting::Bitbucket => "https://api.bitbucket.org/2.0",
+        }
+    }
+}
+
+/// A signed-in account; its token is in the Keychain, not here.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Account {
+    pub hosting: Hosting,
+    pub username: String,
+}

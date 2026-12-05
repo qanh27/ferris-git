@@ -1,6 +1,7 @@
 //! ferris-git desktop app entry point.
 
 mod about_window;
+mod accounts;
 mod actions;
 mod assets;
 mod blame_view;
