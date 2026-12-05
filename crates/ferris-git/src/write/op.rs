@@ -1695,6 +1695,31 @@ impl Repository {
         if let Some(stash) = op.stash() {
             self.check_stash(stash)?;
         }
+        // git reads a name that is both a tag and a branch as the tag, so a
+        // merge or rebase of the branch would quietly use the tag instead.
+        let named: Vec<&str> = match op {
+            GitOp::Merge { branch, .. } => vec![branch],
+            GitOp::Rebase { onto } => vec![onto],
+            GitOp::CreateBranch {
+                start: Some(start), ..
+            } => vec![start],
+            GitOp::FlowStart { base, .. } => vec![base],
+            GitOp::FlowFinish {
+                branch,
+                production,
+                development,
+                ..
+            } => vec![branch, production, development],
+            _ => Vec::new(),
+        };
+        if let Some(name) = named.into_iter().find(|n| self.is_branch_and_tag(n)) {
+            return Err(GitError::Other {
+                command: op.command_line(),
+                stderr: format!(
+                    "'{name}' is both a branch and a tag, and git would use the tag. Rename one of them first."
+                ),
+            });
+        }
         if let GitOp::Sequencer { sequence, action } = op {
             let now = Sequence::of(self.state()?);
             if now != Some(*sequence) || !sequence.allows(*action) {
@@ -1771,6 +1796,24 @@ impl Repository {
         }
         if let GitOp::WriteResolved { path, content } = op {
             let workdir = self.require_workdir()?;
+            // Writing through a symlink (the file, or a folder on its way)
+            // would change the file it points at, perhaps outside the repo.
+            let through_link = path
+                .ancestors()
+                .filter(|a| !a.as_os_str().is_empty())
+                .any(|a| {
+                    std::fs::symlink_metadata(workdir.join(a))
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                });
+            if through_link {
+                return Err(GitError::Other {
+                    command: op.command_line(),
+                    stderr: format!(
+                        "{} is a symbolic link. Resolve it by taking Mine or Theirs.",
+                        path.display()
+                    ),
+                });
+            }
             std::fs::write(workdir.join(path), content).map_err(|e| GitError::Other {
                 command: op.command_line(),
                 stderr: format!("couldn't write {}: {e}", path.display()),
@@ -2005,6 +2048,18 @@ impl Repository {
             stderr: out.stderr,
             duration: started.elapsed(),
         })
+    }
+
+    /// Whether `refs/heads/<name>` and `refs/tags/<name>` both exist.
+    fn is_branch_and_tag(&self, name: &str) -> bool {
+        let repo = self.local();
+        let exists = |full: String| {
+            repo.try_find_reference(full.as_str())
+                .ok()
+                .flatten()
+                .is_some()
+        };
+        exists(format!("refs/heads/{name}")) && exists(format!("refs/tags/{name}"))
     }
 
     fn take_side(
@@ -2950,6 +3005,50 @@ done
             fx.git(&["commit", "-q", "-m", "Main"]);
         }
         fx
+    }
+
+    /// git takes a name that is both a tag and a branch as the tag: the
+    /// merge is refused rather than quietly merging the tag's commit.
+    #[test]
+    fn a_branch_named_like_a_tag_is_refused() {
+        let fx = merge_fixture(true);
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        fx.git(&["tag", "side", "HEAD~1"]);
+        let err = open(&fx)
+            .run_op(&merge("side", MergeMode::Default), &OpContext::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("both a branch and a tag"), "{err}");
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before, "nothing merged");
+        // Without the tag it merges.
+        fx.git(&["tag", "-d", "side"]);
+        open(&fx)
+            .run_op(&merge("side", MergeMode::Default), &OpContext::default())
+            .unwrap();
+        assert_eq!(parents(&fx), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_merged_result_is_not_written_through_a_symlink() {
+        let fx = merge_fixture(false);
+        let outside = ferris_testutil::TempDir::new().unwrap();
+        let target = outside.path().join("target.txt");
+        std::fs::write(&target, "untouched\n").unwrap();
+        std::os::unix::fs::symlink(&target, fx.path().join("link.txt")).unwrap();
+        std::os::unix::fs::symlink(outside.path(), fx.path().join("dir")).unwrap();
+        for path in ["link.txt", "dir/target.txt"] {
+            let err = open(&fx)
+                .run_op(
+                    &GitOp::WriteResolved {
+                        path: path.into(),
+                        content: "merged\n".into(),
+                    },
+                    &OpContext::default(),
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("symbolic link"), "{err}");
+        }
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "untouched\n");
     }
 
     #[test]

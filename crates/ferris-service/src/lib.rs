@@ -365,6 +365,22 @@ impl RepoService {
                 inner.send(Event::OpFinished(op));
                 return Ok(());
             }
+            // Abort puts every tracked file back as it was before the merge
+            // or rebase, conflict fixes included: keep them first.
+            if let GitOp::Sequencer {
+                action: SequencerAction::Abort,
+                ..
+            } = op
+            {
+                let backups = inner.repo.back_up_tracked_changes(
+                    Vec::new(),
+                    &op.description(),
+                    &OpContext::default(),
+                )?;
+                if !backups.is_empty() {
+                    inner.send(Event::Discarded(backups));
+                }
+            }
             if !op.is_network() {
                 return finish_op(inner, op, &OpContext::default());
             }

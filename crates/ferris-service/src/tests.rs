@@ -1073,6 +1073,37 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
     assert_eq!(states(&events), [RepoState::Merging]);
 }
 
+/// Abort puts conflicted files back as they were before the merge: a fix
+/// made by hand is kept in Recently discarded first.
+#[test]
+fn abort_backs_up_conflict_fixes() {
+    let (fx, svc, rx) = service("conflict");
+    std::fs::write(fx.path().join("both_modified.txt"), "fixed by hand\n").unwrap();
+    svc.run_op(GitOp::Sequencer {
+        sequence: Sequence::Merge,
+        action: SequencerAction::Abort,
+    });
+    let events = drain(&rx, Duration::from_millis(2_000));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::OpFinished(_))),
+        "{events:?}"
+    );
+    let backup = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Discarded(b) => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .find(|b| b.path == std::path::Path::new("both_modified.txt"))
+        .expect("the fix was backed up");
+    assert_eq!(
+        fx.git(&["cat-file", "-p", &backup.blob.to_string()]),
+        "fixed by hand"
+    );
+    assert!(fx.git(&["status", "--porcelain"]).is_empty(), "aborted");
+}
+
 /// git names a rename/delete conflict's paths in free text, so they come
 /// from status; the banner must not say "0 files".
 #[test]
