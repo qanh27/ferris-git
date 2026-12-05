@@ -147,9 +147,11 @@ pub fn lines(blob: &[u8]) -> Vec<String> {
     out
 }
 
-/// Highlight a whole blob. Slow (about 1 s per 20k lines): call it off the UI
-/// thread. None if the blob is too big or has minified lines.
-pub fn highlight(blob: &[u8], syntax: &SyntaxReference) -> Option<Vec<LineSpans>> {
+/// Highlight a blob's first `upto` lines (the last line its diff shows:
+/// syntect's state runs from the top, but nothing after that line is
+/// drawn). Slow (about 1 s per 10-20k lines): call it off the UI thread.
+/// None if the blob is too big or has minified lines.
+pub fn highlight(blob: &[u8], syntax: &SyntaxReference, upto: usize) -> Option<Vec<LineSpans>> {
     if blob.len() > MAX_BLOB_BYTES {
         return None;
     }
@@ -161,9 +163,9 @@ pub fn highlight(blob: &[u8], syntax: &SyntaxReference) -> Option<Vec<LineSpans>
     let highlighter = Highlighter::new(marker_theme());
     let mut parse = ParseState::new(syntax);
     let mut state = HighlightState::new(&highlighter, ScopeStack::new());
-    let mut out = Vec::with_capacity(text.len());
+    let mut out = Vec::with_capacity(text.len().min(upto));
     let mut with_nl = String::new();
-    for line in &text {
+    for line in text.iter().take(upto) {
         with_nl.clear();
         with_nl.push_str(line);
         with_nl.push('\n');
@@ -196,7 +198,7 @@ mod tests {
     fn tokens(src: &str, path: &str) -> Vec<Vec<(String, Token)>> {
         let syntax = syntax_for(Path::new(path), src.lines().next().unwrap_or("")).unwrap();
         let text = lines(src.as_bytes());
-        highlight(src.as_bytes(), syntax)
+        highlight(src.as_bytes(), syntax, usize::MAX)
             .unwrap()
             .into_iter()
             .zip(&text)
@@ -207,6 +209,17 @@ mod tests {
                     .collect()
             })
             .collect()
+    }
+
+    #[test]
+    fn highlighting_stops_at_the_last_line_asked_for() {
+        let src = "/* a\nstill comment */\nfn main() {}\nfn other() {}\n";
+        let rs = syntax_for(Path::new("a.rs"), "").unwrap();
+        let all = highlight(src.as_bytes(), rs, usize::MAX).unwrap();
+        let top = highlight(src.as_bytes(), rs, 3).unwrap();
+        assert_eq!(all.len(), 4);
+        assert_eq!(top[..], all[..3], "same spans, state carried from the top");
+        assert_eq!(highlight(src.as_bytes(), rs, 99).unwrap().len(), 4);
     }
 
     #[test]
@@ -245,7 +258,7 @@ mod tests {
         assert!(syntax_for(Path::new("notes.txt"), "hello").is_none());
         let rs = syntax_for(Path::new("a.rs"), "").unwrap();
         let long = format!("let x = {};\n", "1+".repeat(3_000));
-        assert!(highlight(long.as_bytes(), rs).is_none());
+        assert!(highlight(long.as_bytes(), rs, usize::MAX).is_none());
     }
 
     #[test]
