@@ -914,6 +914,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &actions::ResolveFile, _, cx| {
                 this.file(FileAction::Resolve(a.path.clone(), a.side), cx)
             }))
+            .on_action(cx.listener(|this, a: &actions::LogFile, _, cx| {
+                this.file(FileAction::Log(a.path.clone()), cx)
+            }))
             .on_action(cx.listener(|this, a: &actions::MergeToolFile, _, cx| {
                 this.file(FileAction::MergeTool(a.path.clone()), cx)
             }))

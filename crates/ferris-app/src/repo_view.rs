@@ -31,6 +31,7 @@ use crate::controls::{checkbox, segment};
 use crate::details;
 use crate::diff_view::DiffView;
 use crate::discarded;
+use crate::file_history::{FileHistoryEvent, FileHistoryView};
 use crate::file_status::{FileStatusEvent, FileStatusView};
 use crate::fonts;
 use crate::format::{now_secs, relative_date, thousands};
@@ -73,6 +74,8 @@ pub enum Screen {
     FileStatus,
     History,
     Discarded,
+    /// One file's commits (Log Selected…).
+    FileHistory,
 }
 
 pub struct RepoView {
@@ -121,6 +124,10 @@ pub struct RepoView {
     /// The last commit's message, for Amend; read when refs change.
     head_message: Option<String>,
     _file_status_events: Subscription,
+    file_history: Entity<FileHistoryView>,
+    /// The screen File history goes back to.
+    history_back: Screen,
+    _file_history_events: Subscription,
     name: SharedString,
     service: RepoService,
     /// The History filters.
@@ -242,7 +249,41 @@ impl RepoView {
                     FileStatusEvent::LoadDiff(spec) => this.load_diff(spec.clone(), cx),
                 },
             );
+            let read_log = service.file_log_reader();
+            let read_diff = service.diff_reader();
+            let file_history = cx.new(|cx| {
+                FileHistoryView::new(
+                    Arc::new(read_log),
+                    Arc::new(read_diff),
+                    read_blob.clone(),
+                    cx,
+                )
+            });
+            let file_history_events = cx.subscribe(
+                &file_history,
+                |this: &mut Self, _, event: &FileHistoryEvent, cx| match event {
+                    FileHistoryEvent::Back => this.show_screen(this.history_back, cx),
+                    FileHistoryEvent::ShowCommit(id) => {
+                        this.show_screen(Screen::History, cx);
+                        this.select_commit(*id, cx);
+                    }
+                    FileHistoryEvent::Failed(message) => {
+                        this.banner = Some(Banner {
+                            message: message.clone(),
+                            command: None,
+                            open: false,
+                            conflict: false,
+                        });
+                        cx.notify();
+                    }
+                },
+            );
             let screen = initial_screen();
+            if screen == Screen::FileHistory
+                && let Ok(file) = std::env::var("FERRIS_FILE")
+            {
+                file_history.update(cx, |v, cx| v.open(file.into(), cx));
+            }
             let applied = crate::settings::get(cx).clone();
             service.set_auto_fetch(applied.fetch_every());
             let settings = cx.observe_global::<crate::settings::Settings>(|this: &mut Self, cx| {
@@ -271,6 +312,9 @@ impl RepoView {
                 identity: service.identity(),
                 head_message: service.head_message().ok().flatten(),
                 _file_status_events: file_status_events,
+                file_history,
+                history_back: Screen::History,
+                _file_history_events: file_history_events,
                 diff: cx.new(|cx| DiffView::new(read_blob, cx)),
                 path,
                 name,
@@ -346,6 +390,7 @@ impl RepoView {
             Screen::History => Some(self.history_focus(cx)),
             Screen::FileStatus => Some(self.file_status.read(cx).list_focus(cx)),
             Screen::Discarded => None,
+            Screen::FileHistory => Some(self.file_history.read(cx).list_focus(cx)),
         }
     }
 
@@ -1369,6 +1414,13 @@ impl RepoView {
                 let op = GitOp::StopTracking { paths: vec![path] };
                 self.confirm_then(dialog, Pending::Run(op), cx);
             }
+            FileAction::Log(path) => {
+                if self.screen != Screen::FileHistory {
+                    self.history_back = self.screen;
+                }
+                self.file_history.update(cx, |v, cx| v.open(path, cx));
+                self.show_screen(Screen::FileHistory, cx);
+            }
             FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
                 paths: vec![path],
                 side,
@@ -1702,8 +1754,8 @@ impl RepoView {
     }
 }
 
-/// Snapshot builds can start on another screen: `FERRIS_SCREEN=status` or
-/// `FERRIS_SCREEN=discarded`.
+/// Snapshot builds can start on another screen: `FERRIS_SCREEN=status`,
+/// `discarded`, or `file-history` (with `FERRIS_FILE=<path>`).
 fn initial_screen() -> Screen {
     if !cfg!(feature = "snapshot") {
         return Screen::History;
@@ -1711,6 +1763,7 @@ fn initial_screen() -> Screen {
     match std::env::var("FERRIS_SCREEN").as_deref() {
         Ok("status") => Screen::FileStatus,
         Ok("discarded") => Screen::Discarded,
+        Ok("file-history") => Screen::FileHistory,
         _ => Screen::History,
     }
 }
@@ -1772,6 +1825,8 @@ pub enum FileAction {
     StopTracking(PathBuf),
     Resolve(PathBuf, ferris_service::ConflictSide),
     MergeTool(PathBuf),
+    /// Show the file's history.
+    Log(PathBuf),
 }
 
 /// What a sidebar menu item asks for; see `side_menu`.
@@ -1880,6 +1935,11 @@ impl Render for RepoView {
                     window.focus(&focus, cx);
                 }
                 Screen::Discarded => self.show_pending = false,
+                Screen::FileHistory => {
+                    self.show_pending = false;
+                    let focus = self.file_history.read(cx).list_focus(cx);
+                    window.focus(&focus, cx);
+                }
             }
         }
         let backups = discarded::for_repo(cx, &self.path);
@@ -1897,6 +1957,12 @@ impl Render for RepoView {
                 .flex()
                 .flex_col()
                 .child(self.file_status.clone()),
+            Screen::FileHistory => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.file_history.clone()),
             Screen::History => div()
                 .flex_1()
                 .min_h_0()

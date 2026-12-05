@@ -60,6 +60,15 @@ pub enum ChangeKind {
     TypeChanged,
 }
 
+/// One commit in a file's history: what it did to the file, and the file's
+/// path in it (which changes across renames).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileCommit {
+    pub summary: CommitSummary,
+    pub path: PathBuf,
+    pub change: ChangeKind,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RefKind {
     LocalBranch,

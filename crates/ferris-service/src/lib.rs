@@ -469,6 +469,24 @@ impl RepoService {
         move |id| inner.repo.message(id)
     }
 
+    /// Reads a file's history from any thread (File history).
+    pub fn file_log_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path) -> Result<Vec<ferris_core::FileCommit>> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |path| inner.repo.file_log(path)
+    }
+
+    /// Diffs from any thread, for screens with their own selection (File
+    /// history), so their loads never cross the History tab's.
+    pub fn diff_reader(
+        &self,
+    ) -> impl Fn(&DiffSpec) -> Result<Vec<FileDiff>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |spec| inner.repo.diff(spec, &ferris_core::DiffOptions::default())
+    }
+
     /// Reads blobs from any thread (the UI highlights on its own executor).
     pub fn blob_reader(&self) -> impl Fn(Oid) -> Result<Vec<u8>> + Send + Sync + 'static {
         let inner = self.inner.clone();
