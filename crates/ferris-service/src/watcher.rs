@@ -67,10 +67,17 @@ pub(crate) fn classify(git_dir: &Path, path: &Path) -> Changes {
         return Changes::default(); // the rename that follows is what counts
     }
     let first = rel.components().next().map(|c| c.as_os_str());
+    // `config`: remotes added or changed from the terminal.
     let refs = rel == Path::new("HEAD")
         || rel == Path::new("packed-refs")
+        || rel == Path::new("config")
         || first.is_some_and(|c| c == "refs");
-    let index = rel == Path::new("index");
+    // A commit or checkout inside a submodule changes the parent's status,
+    // though nothing in the parent's working tree changes.
+    let submodule = first.is_some_and(|c| c == "modules")
+        && (rel.file_name().is_some_and(|n| n == "HEAD" || n == "index")
+            || rel.components().any(|c| c.as_os_str() == "refs"));
+    let index = rel == Path::new("index") || submodule;
     let state = first.is_some_and(|c| STATE_MARKERS.iter().any(|m| c == *m));
     Changes {
         refs,
@@ -135,7 +142,17 @@ pub(crate) fn start(
     let (tx, rx) = unbounded::<Changes>();
     let (g, c, w) = (git_root.clone(), common_root.clone(), work_root.clone());
     let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        let Ok(event) = res else { return };
+        // An error (an overflow, a rescan) may have dropped events: assume
+        // everything changed rather than show stale lists.
+        let Ok(event) = res else {
+            let _ = tx.send(Changes {
+                refs: true,
+                index: true,
+                worktree: true,
+                state: true,
+            });
+            return;
+        };
         let mut changes = Changes::default();
         for path in &event.paths {
             changes.add(classify_any(&g, c.as_deref(), w.as_deref(), path));
@@ -221,6 +238,10 @@ mod tests {
         assert!(!c("objects/ab/cdef").any());
         assert!(!c("logs/HEAD").any());
         assert!(!c("COMMIT_EDITMSG").any());
+        assert!(c("config").refs, "a remote added in the terminal");
+        assert!(c("modules/lib/HEAD").index, "a submodule checked out");
+        assert!(c("modules/lib/refs/heads/main").index, "a submodule commit");
+        assert!(!c("modules/lib/objects/ab/cd").any());
         for marker in [
             "MERGE_HEAD",
             "CHERRY_PICK_HEAD",

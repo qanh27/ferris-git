@@ -856,6 +856,38 @@ fn big_origin(fx: &ferris_testutil::Fixture) -> std::path::PathBuf {
     bare
 }
 
+/// Cancel reaches a network op still queued behind another write: it is
+/// cancelled when its turn comes, and the write ahead runs on.
+#[test]
+fn a_queued_fetch_can_be_cancelled() {
+    let (fx, svc, rx) = service("linear");
+    let _bare = big_origin(&fx);
+    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    run_write(&svc.inner, "op", move |_| {
+        let _ = wait.recv_timeout(WAIT);
+        Ok(())
+    });
+    let fetch = GitOp::Fetch {
+        remote: Some("origin".into()),
+        prune: false,
+    };
+    svc.run_op(fetch.clone());
+    svc.cancel_job();
+    release.send(()).unwrap();
+    loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Event::OpCancelled(op) => {
+                assert_eq!(op, fetch);
+                break;
+            }
+            Event::OpFinished(_) => panic!("the cancelled fetch ran"),
+            Event::JobFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert!(fx.git(&["branch", "-r"]).is_empty(), "nothing fetched");
+}
+
 #[test]
 fn a_fetch_reports_progress_and_can_be_cancelled() {
     let (fx, svc, rx) = service("linear");

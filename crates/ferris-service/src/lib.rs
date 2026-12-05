@@ -112,6 +112,16 @@ pub struct RepoService {
     watcher: Option<watcher::Watcher>,
 }
 
+/// Closing the repository stops the work nobody will see: a history walk
+/// still running ends at its next row, and a network op is cancelled.
+/// Jobs already queued hold `Inner` and run, but send to no one.
+impl Drop for RepoService {
+    fn drop(&mut self) {
+        self.inner.history_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_job();
+    }
+}
+
 struct Inner {
     repo: Repository,
     events: Sender<Event>,
@@ -148,6 +158,9 @@ struct Inner {
     refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
+    /// The user's last network op, from when it is asked for: Cancel stops
+    /// it even while it waits behind another write.
+    queued_cancel: Mutex<Option<CancelToken>>,
     /// Taken as Clean until read.
     state: Mutex<RepoState>,
     /// Writes queued or running; auto-fetch waits until there are none.
@@ -189,6 +202,7 @@ impl RepoService {
             refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
             job_cancel: Mutex::new(None),
+            queued_cancel: Mutex::new(None),
             state: Mutex::new(RepoState::Clean),
             auto_fetch: Mutex::new(autofetch::AutoFetch::new(
                 Some(AUTO_FETCH_EVERY),
@@ -334,6 +348,11 @@ impl RepoService {
     /// failure sends `JobFailed` with the classified error.
     pub fn run_op(&self, op: GitOp) {
         tracing::info!("op: {}", op.command_line());
+        let queued = op.is_network().then(|| {
+            let token = CancelToken::new();
+            *self.inner.queued_cancel.lock() = Some(token.clone());
+            token
+        });
         run_write(&self.inner, "op", move |inner| {
             // A reset backs up what it would lose and reports where it was.
             if let GitOp::Reset { target, mode } = op {
@@ -356,7 +375,13 @@ impl RepoService {
                 progress: Some(progress_sink(move |p| {
                     let _ = events.send(Event::Progress(reported.clone(), p));
                 })),
-                cancel: cancellable(inner),
+                cancel: match queued {
+                    Some(token) => {
+                        *inner.job_cancel.lock() = Some(token.clone());
+                        token
+                    }
+                    None => cancellable(inner),
+                },
             };
             finish_op(inner, op, &ctx)
         });
@@ -409,9 +434,13 @@ impl RepoService {
 
     /// Stop the running fetch, pull or push. Git is stopped and the
     /// repository is left as it was before the op's last step.
+    /// Cancel the user's network op, queued or running, and whatever
+    /// network job runs now (an auto-fetch it waits behind, say).
     pub fn cancel_job(&self) {
-        if let Some(cancel) = self.inner.job_cancel.lock().as_ref() {
-            cancel.cancel();
+        for slot in [&self.inner.queued_cancel, &self.inner.job_cancel] {
+            if let Some(cancel) = slot.lock().as_ref() {
+                cancel.cancel();
+            }
         }
     }
 
