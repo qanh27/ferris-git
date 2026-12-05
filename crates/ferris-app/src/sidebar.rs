@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use ferris_core::{Oid, RefInfo, RefKind, StashInfo};
+use ferris_core::{Oid, RefInfo, RefKind, StashInfo, SubmoduleInfo, SubmoduleState};
 
 /// What a ref row's swatch looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +42,10 @@ pub enum Row {
         index: usize,
         message: String,
     },
+    Submodule {
+        path: std::path::PathBuf,
+        state: SubmoduleState,
+    },
 }
 
 /// What double-clicking a ref row does.
@@ -75,6 +79,7 @@ pub fn open_action(swatch: Swatch, full: &str, current: bool, locals: &[&str]) -
 pub struct Refs<'a> {
     pub refs: &'a [RefInfo],
     pub stashes: &'a [StashInfo],
+    pub submodules: &'a [SubmoduleInfo],
     /// Short name of the checked-out branch.
     pub head_branch: Option<&'a str>,
     /// Line ink index for a commit in the list, if it is loaded.
@@ -225,6 +230,14 @@ pub fn rows(input: &Refs<'_>) -> Vec<Row> {
             message: s.message.clone(),
         }));
     }
+
+    if !input.submodules.is_empty() {
+        out.push(Row::Section("SUBMODULES"));
+        out.extend(input.submodules.iter().map(|s| Row::Submodule {
+            path: s.path.clone(),
+            state: s.state,
+        }));
+    }
     out
 }
 
@@ -233,7 +246,7 @@ mod tests {
     use std::collections::HashSet;
 
     use super::{Refs, Row, rows};
-    use ferris_core::{Oid, RefInfo, RefKind, StashInfo, Upstream};
+    use ferris_core::{Oid, RefInfo, RefKind, StashInfo, SubmoduleInfo, SubmoduleState, Upstream};
 
     fn oid(b: u8) -> Oid {
         Oid::from_hex(format!("{b:02x}").repeat(20).as_bytes()).unwrap()
@@ -274,6 +287,7 @@ mod tests {
                     note.as_ref().map(|n| format!(" ({n})")).unwrap_or_default()
                 ),
                 Row::Stash { index, message } => format!("stash@{{{index}}} {message}"),
+                Row::Submodule { path, state } => format!("{} [{state:?}]", path.display()),
             })
             .collect()
     }
@@ -315,6 +329,11 @@ mod tests {
         let out = rows(&Refs {
             refs: &refs,
             stashes: &stashes,
+            submodules: &[SubmoduleInfo {
+                path: "vendor/lib".into(),
+                commit: oid(7),
+                state: SubmoduleState::Moved,
+            }],
             head_branch: Some("dev"),
             ink_of: &ink,
             toggled: &toggled,
@@ -338,6 +357,8 @@ mod tests {
                 "v1.0 [Tag]",
                 "STASHES",
                 "stash@{0} On main: wip",
+                "SUBMODULES",
+                "vendor/lib [Moved]",
             ]
         );
     }
@@ -349,6 +370,7 @@ mod tests {
         let out = rows(&Refs {
             refs: &refs[..4],
             stashes: &[],
+            submodules: &[],
             head_branch: None,
             ink_of: &ink,
             toggled: &HashSet::new(),

@@ -67,6 +67,7 @@ impl RepoView {
         let rows = sidebar::rows(&sidebar::Refs {
             refs: &self.refs,
             stashes: &self.stashes,
+            submodules: &self.submodules,
             head_branch,
             ink_of: &ink_of,
             toggled: &self.toggled,
@@ -427,6 +428,52 @@ impl RepoView {
                     .child(message),
             )
             .into_any_element(),
+            sidebar::Row::Submodule { path, state } => {
+                let open = path.clone();
+                let fresh = state == ferris_core::SubmoduleState::NotInitialized;
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-submodule".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::Submodule {
+                        path: path.clone(),
+                        state,
+                    },
+                )
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 && !fresh && !event.modifiers().control {
+                        window.dispatch_action(
+                            Box::new(crate::actions::OpenSubmodule { path: open.clone() }),
+                            cx,
+                        );
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font(fonts::mono())
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(if fresh { t.faint } else { t.text })
+                        .child(path.display().to_string()),
+                )
+                .when_some(state.note(), |d, note| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(type_scale::SMALL_SIZE))
+                            .text_color(if state == ferris_core::SubmoduleState::Conflicted {
+                                t.del_fg
+                            } else {
+                                t.faint
+                            })
+                            .child(note),
+                    )
+                })
+                .into_any_element()
+            }
         }
     }
 

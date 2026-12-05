@@ -163,6 +163,7 @@ pub struct RepoView {
     head: Option<Head>,
     refs: Arc<Vec<RefInfo>>,
     stashes: Arc<Vec<StashInfo>>,
+    submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
     /// Line ink of each local branch tip that is in the list.
     tip_inks: HashMap<Oid, usize>,
     /// Sidebar folders the user opened or closed.
@@ -371,6 +372,7 @@ impl RepoView {
                 head: None,
                 refs: Arc::default(),
                 stashes: Arc::default(),
+                submodules: Arc::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
                 sidebar_scroll: ScrollHandle::new(),
@@ -1181,6 +1183,12 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `add-submodule:` opens the Add Submodule dialog.
+        if command == "add-submodule:" {
+            self.dev_commanded = true;
+            self.add_submodule(window, cx);
+            return;
+        }
         // `merge:<path>` opens the built-in merge on a conflicted file.
         if let Some(path) = command.strip_prefix("merge:") {
             self.dev_commanded = true;
@@ -1648,6 +1656,45 @@ impl RepoView {
 
     /// Ask, then rebase the current branch onto `onto` (a branch, or a
     /// commit id, shown short).
+    /// Update (or initialize) one submodule. Moving a checkout that was
+    /// moved by hand asks first: its commit is left behind, in its reflog.
+    pub fn update_submodule(&mut self, path: PathBuf, init: bool, cx: &mut Context<Self>) {
+        let op = GitOp::SubmoduleUpdate {
+            paths: vec![path.clone()],
+            init,
+        };
+        let moved = self
+            .submodules
+            .iter()
+            .any(|s| s.path == path && s.state == ferris_core::SubmoduleState::Moved);
+        if !moved {
+            self.service.run_op(op);
+            return;
+        }
+        let shown = path.display().to_string();
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::ask(
+                format!("Update {shown} to the recorded commit?"),
+                format!(
+                    "{shown} is checked out at another commit. Updating checks out the commit this repository records, so its own HEAD is detached there. The commit it is on now stays in its reflog. Uncommitted changes in it stop the update."
+                ),
+                "Update",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(op), cx);
+    }
+
+    pub fn sync_submodule(&mut self, path: PathBuf) {
+        self.service
+            .run_op(GitOp::SubmoduleSync { paths: vec![path] });
+    }
+
+    pub fn add_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workdir = self.path().to_path_buf();
+        self.open_op_dialog(DialogKind::Submodule { workdir }, window, cx);
+    }
+
     pub fn ask_rebase(&mut self, onto: String, cx: &mut Context<Self>) {
         let Some(branch) = self.current_branch() else {
             self.fail(
@@ -1808,6 +1855,7 @@ impl RepoView {
                 self.refs = refs;
                 self.head_message = self.service.head_message().ok().flatten();
                 self.stashes = self.service.stashes();
+                self.submodules = self.service.submodules();
                 self.head = self.service.head();
                 self.refresh_rows(cx);
                 self.dev_open();

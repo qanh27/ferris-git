@@ -118,6 +118,14 @@ Set user.email for this repository to ada@example.com
     git -c color.ui=false -c core.quotePath=false config --local -- user.email ada@example.com
 Save the merged src/a.rs and stage it
     write src/a.rs; git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- src/a.rs
+Add submodule vendor/lib from https://github.com/org/lib.git
+    git -c color.ui=false -c core.quotePath=false submodule add --progress -- https://github.com/org/lib.git vendor/lib
+Initialize and update every submodule
+    git -c color.ui=false -c core.quotePath=false submodule update --progress --init --
+Update submodule vendor/lib to the recorded commit
+    git -c color.ui=false -c core.quotePath=false submodule update --progress -- vendor/lib
+Sync the URL of 2 submodules
+    git -c color.ui=false -c core.quotePath=false submodule sync -- a b
 Use the global user.name in this repository
     git -c color.ui=false -c core.quotePath=false config --local --unset-all user.name
 Rebase 0 commits interactively onto 1111111

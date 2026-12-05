@@ -63,6 +63,10 @@ pub enum DialogKind {
         /// In the index: ignoring it also stops tracking it.
         tracked: bool,
     },
+    /// Add a submodule: a URL, and a path that defaults to the URL's name.
+    Submodule {
+        workdir: std::path::PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +302,8 @@ fn build(
             include_untracked: on(Opt::Untracked),
             keep_index: on(Opt::KeepIndex),
         },
+        // Two fields: built by `submodule_op`.
+        DialogKind::Submodule { .. } => return Err(None),
         DialogKind::Ignore { path, tracked } => {
             let pattern = text.trim();
             if pattern.is_empty() {
@@ -311,6 +317,51 @@ fn build(
                 untrack: if *tracked { vec![path.into()] } else { vec![] },
             }
         }
+    })
+}
+
+/// The folder git would clone `url` into: its last part without `.git`.
+fn default_path(url: &str) -> String {
+    let last = url
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\', ':'])
+        .next()
+        .unwrap_or("");
+    last.strip_suffix(".git").unwrap_or(last).to_owned()
+}
+
+/// Add Submodule's op from its two fields; `Err(None)` while the URL is
+/// empty.
+fn submodule_op(workdir: &std::path::Path, url: &str, path: &str) -> Result<GitOp, Option<String>> {
+    let url = url.trim();
+    if url.is_empty() {
+        return Err(None);
+    }
+    let path = match path.trim() {
+        "" => default_path(url),
+        p => p.trim_end_matches('/').to_owned(),
+    };
+    let rel = std::path::Path::new(&path);
+    let outside = rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)));
+    if path.is_empty() || outside {
+        return Err(Some("Choose a folder inside this repository".to_owned()));
+    }
+    if path == ".git" || path.starts_with(".git/") {
+        return Err(Some("Choose a folder outside .git".to_owned()));
+    }
+    // An empty folder is fine: git clones into it.
+    let full = workdir.join(rel);
+    let occupied = full.is_file()
+        || std::fs::read_dir(&full).is_ok_and(|mut entries| entries.next().is_some());
+    if occupied {
+        return Err(Some(format!("{path} already exists")));
+    }
+    Ok(GitOp::SubmoduleAdd {
+        url: url.to_owned(),
+        path: path.into(),
     })
 }
 
@@ -339,7 +390,10 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
             v
         }
         DialogKind::Branch { .. } => vec![(Opt::Checkout, "Check it out".to_owned(), true)],
-        DialogKind::Tag { .. } | DialogKind::Merge { .. } | DialogKind::Ignore { .. } => vec![],
+        DialogKind::Tag { .. }
+        | DialogKind::Merge { .. }
+        | DialogKind::Ignore { .. }
+        | DialogKind::Submodule { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
             (
@@ -369,6 +423,7 @@ impl DialogKind {
             DialogKind::Tag { .. } => "New tag".to_owned(),
             DialogKind::Merge { .. } => "Merge".to_owned(),
             DialogKind::Ignore { .. } => "Ignore".to_owned(),
+            DialogKind::Submodule { .. } => "Add submodule".to_owned(),
         }
     }
 
@@ -422,6 +477,10 @@ impl DialogKind {
             } => format!(
                 "Adds a line to the .gitignore at the top of the repository. {path} is tracked, so it also stops being tracked: it stays on disk, and the next commit records it as deleted."
             ),
+            DialogKind::Submodule { .. } => {
+                "Clones a repository into a folder of this one, and stages it with its .gitmodules entry."
+                    .to_owned()
+            }
         }
     }
 
@@ -431,6 +490,15 @@ impl DialogKind {
             DialogKind::Merge { .. } => Some("Branch"),
             DialogKind::Stash { .. } => Some("Message (optional)"),
             DialogKind::Ignore { .. } => Some("Pattern"),
+            DialogKind::Submodule { .. } => Some("Repository URL"),
+            _ => None,
+        }
+    }
+
+    /// The second field's label; only Add Submodule has one.
+    fn second_field(&self) -> Option<&'static str> {
+        match self {
+            DialogKind::Submodule { .. } => Some("Folder (optional)"),
             _ => None,
         }
     }
@@ -444,6 +512,7 @@ impl DialogKind {
             DialogKind::Tag { .. } => "Create tag",
             DialogKind::Merge { .. } => "Merge",
             DialogKind::Ignore { .. } => "Ignore",
+            DialogKind::Submodule { .. } => "Add submodule",
         }
     }
 }
@@ -451,6 +520,8 @@ impl DialogKind {
 pub struct OpDialog {
     kind: DialogKind,
     input: Option<Entity<InputState>>,
+    /// The second field, when the kind has one.
+    second: Option<Entity<InputState>>,
     opts: Vec<(Opt, String, bool)>,
     choice: usize,
     /// Merge only: the branch names lowercased, and the suggestions for the
@@ -462,6 +533,7 @@ pub struct OpDialog {
     /// Tracked on the dialog, to keep Tab inside it.
     root: FocusHandle,
     _sub: Option<Subscription>,
+    _second_sub: Option<Subscription>,
 }
 
 impl OpDialog {
@@ -479,6 +551,16 @@ impl OpDialog {
                     state.set_value(value, window, cx);
                 }
                 state
+            })
+        });
+        let second = kind
+            .second_field()
+            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("The repository's name")));
+        let second_sub = second.as_ref().map(|input| {
+            cx.subscribe(input, |this: &mut Self, _, e: &InputEvent, cx| match e {
+                InputEvent::PressEnter { .. } => this.submit(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
             })
         });
         let sub = input.as_ref().map(|input| {
@@ -504,10 +586,12 @@ impl OpDialog {
             choice: initial_choice(&kind),
             kind,
             input,
+            second,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
             root: cx.focus_handle(),
             _sub: sub,
+            _second_sub: second_sub,
         };
         this.suggestions = this.suggest(cx);
         this
@@ -536,6 +620,14 @@ impl OpDialog {
     }
 
     fn current(&self, cx: &App) -> Result<GitOp, Option<String>> {
+        if let DialogKind::Submodule { workdir } = &self.kind {
+            let path = self
+                .second
+                .as_ref()
+                .map(|i| i.read(cx).value().to_string())
+                .unwrap_or_default();
+            return submodule_op(workdir, &self.text(cx), &path);
+        }
         build(&self.kind, &self.text(cx), &self.opts, self.choice)
     }
 
@@ -570,6 +662,12 @@ impl Render for OpDialog {
             i.update(cx, |s, _| s.set_editor_style(style));
             i.read(cx).focus_handle(cx).is_focused(window)
         });
+        let second_focused = self.second.as_ref().is_some_and(|i| {
+            let style = CommitForm::style(&t);
+            i.update(cx, |s, _| s.set_editor_style(style));
+            i.read(cx).focus_handle(cx).is_focused(window)
+        });
+        let two_fields = self.second.is_some();
         // Dev aid (snapshot builds): FERRIS_SNAPSHOT_CONFIRM=yes presses the
         // action button, so a scripted run can push or pull.
         if cfg!(feature = "snapshot")
@@ -608,6 +706,7 @@ impl Render for OpDialog {
                 let fields: Vec<_> = this
                     .input
                     .iter()
+                    .chain(this.second.iter())
                     .map(|i| i.read(cx).focus_handle(cx))
                     .collect();
                 match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
@@ -662,7 +761,7 @@ impl Render for OpDialog {
                                                 div().flex_1().min_w_0().child(Input::new(&input)),
                                             ),
                                     )
-                                    .when_some(problem.clone(), |d, p| {
+                                    .when_some(problem.clone().filter(|_| !two_fields), |d, p| {
                                         d.child(
                                             div().text_size(px(12.)).text_color(t.del_fg).child(p),
                                         )
@@ -692,6 +791,32 @@ impl Render for OpDialog {
                                             }),
                                         )
                                     })),
+                            )
+                        },
+                    )
+                    .when_some(
+                        self.kind.second_field().zip(self.second.clone()),
+                        |d, (name, input)| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(label(name))
+                                    .child(
+                                        CommitForm::field(&t, second_focused)
+                                            .h(px(32.))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div().flex_1().min_w_0().child(Input::new(&input)),
+                                            ),
+                                    )
+                                    .when_some(problem.clone(), |d, p| {
+                                        d.child(
+                                            div().text_size(px(12.)).text_color(t.del_fg).child(p),
+                                        )
+                                    }),
                             )
                         },
                     )
@@ -1144,5 +1269,38 @@ mod tests {
                 keep_index: true,
             })
         );
+    }
+
+    #[test]
+    fn add_submodule_needs_a_url_and_a_free_folder_inside() {
+        use super::{default_path, submodule_op};
+        assert_eq!(default_path("https://github.com/org/lib.git"), "lib");
+        assert_eq!(default_path("git@github.com:org/lib.git/"), "lib");
+        assert_eq!(default_path("../shared"), "shared");
+
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("taken")).unwrap();
+        std::fs::write(root.join("taken/a"), "x").unwrap();
+        std::fs::create_dir_all(root.join("empty")).unwrap();
+        assert_eq!(submodule_op(root, " ", ""), Err(None));
+        assert_eq!(
+            submodule_op(root, "https://h/org/lib.git", ""),
+            Ok(GitOp::SubmoduleAdd {
+                url: "https://h/org/lib.git".into(),
+                path: "lib".into()
+            })
+        );
+        assert_eq!(
+            submodule_op(root, "u/x.git", "vendor/x/"),
+            Ok(GitOp::SubmoduleAdd {
+                url: "u/x.git".into(),
+                path: "vendor/x".into()
+            })
+        );
+        assert!(submodule_op(root, "u/x.git", "empty").is_ok());
+        for bad in ["taken", "../out", "/abs", ".git/x", "a/../b"] {
+            assert!(submodule_op(root, "u/x.git", bad).is_err(), "{bad}");
+        }
     }
 }

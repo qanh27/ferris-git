@@ -776,6 +776,29 @@ impl Render for Workspace {
                     }
                 }),
             )
+            .on_action(cx.listener(|this, a: &actions::OpenSubmodule, w, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).path().join(&a.path);
+                    this.open_path(path, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::UpdateSubmodule, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| {
+                        repo.update_submodule(a.path.clone(), a.init, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::SyncSubmodule, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.sync_submodule(a.path.clone()));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::AddSubmodule, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.add_submodule(w, cx));
+                }
+            }))
             .on_action(cx.listener(|this, a: &actions::RebaseOnto, _, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.ask_rebase(a.onto.clone(), cx));

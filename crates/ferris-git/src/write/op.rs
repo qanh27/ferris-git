@@ -132,6 +132,21 @@ pub enum GitOp {
     RemoveRemote {
         name: String,
     },
+    /// Clone `url` into `path` as a new submodule, staged.
+    SubmoduleAdd {
+        url: String,
+        path: PathBuf,
+    },
+    /// Check submodules out at their recorded commits, cloning (`init`)
+    /// those not yet here. No paths: every submodule.
+    SubmoduleUpdate {
+        paths: Vec<PathBuf>,
+        init: bool,
+    },
+    /// Copy submodule URLs from .gitmodules into this repository's config.
+    SubmoduleSync {
+        paths: Vec<PathBuf>,
+    },
     /// Write `content` to a conflicted file and stage it (the built-in
     /// merge's Save). Goes through `Discard::Resolved`, which backs the
     /// file up first.
@@ -644,6 +659,20 @@ impl GitOp {
             GitOp::WriteResolved { path, .. } => {
                 format!("Save the merged {} and stage it", path.display())
             }
+            GitOp::SubmoduleAdd { url, path } => {
+                format!("Add submodule {} from {url}", path.display())
+            }
+            GitOp::SubmoduleUpdate { paths, init } => {
+                let which = submodule_names(paths);
+                if *init {
+                    format!("Initialize and update {which}")
+                } else {
+                    format!("Update {which} to the recorded commit")
+                }
+            }
+            GitOp::SubmoduleSync { paths } => {
+                format!("Sync the URL of {}", submodule_names(paths))
+            }
             GitOp::Push {
                 remote,
                 branch,
@@ -774,6 +803,8 @@ impl GitOp {
                 | GitOp::Push { .. }
                 | GitOp::PushTag { .. }
                 | GitOp::DeleteRemoteTag { .. }
+                | GitOp::SubmoduleAdd { .. }
+                | GitOp::SubmoduleUpdate { .. }
         )
     }
 
@@ -1075,6 +1106,30 @@ impl GitOp {
                 plain(&["config", "--local", "--unset-all", key.config_key()]),
                 None,
             ),
+            GitOp::SubmoduleAdd { url, path } => {
+                let mut args: Vec<OsString> =
+                    ["submodule", "add", "--progress", "--", url.as_str()]
+                        .map(OsString::from)
+                        .into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::SubmoduleUpdate { paths, init } => {
+                let mut args: Vec<OsString> = vec!["submodule".into(), "update".into()];
+                args.push("--progress".into());
+                if *init {
+                    args.push("--init".into());
+                }
+                args.push("--".into());
+                args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+                (args, None)
+            }
+            GitOp::SubmoduleSync { paths } => {
+                let mut args: Vec<OsString> =
+                    ["submodule", "sync", "--"].map(OsString::from).into();
+                args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+                (args, None)
+            }
             // The file is written by `run_op`; git only stages it.
             GitOp::WriteResolved { path, .. } => {
                 (with_paths(&["add"], std::slice::from_ref(path)), None)
@@ -1210,6 +1265,15 @@ fn tool_args(
     base.extend(extra);
     args.extend(with_paths(&base, std::slice::from_ref(path)));
     args
+}
+
+/// "vendor/lib", "2 submodules" or "every submodule".
+fn submodule_names(paths: &[PathBuf]) -> String {
+    match paths {
+        [] => "every submodule".to_owned(),
+        [one] => format!("submodule {}", one.display()),
+        many => format!("{} submodules", many.len()),
+    }
 }
 
 fn with_paths(base: &[&str], paths: &[PathBuf]) -> Vec<OsString> {
@@ -1798,6 +1862,21 @@ mod tests {
             GitOp::WriteResolved {
                 path: "src/a.rs".into(),
                 content: "x\n".into(),
+            },
+            GitOp::SubmoduleAdd {
+                url: "https://github.com/org/lib.git".into(),
+                path: "vendor/lib".into(),
+            },
+            GitOp::SubmoduleUpdate {
+                paths: vec![],
+                init: true,
+            },
+            GitOp::SubmoduleUpdate {
+                paths: vec!["vendor/lib".into()],
+                init: false,
+            },
+            GitOp::SubmoduleSync {
+                paths: vec!["a".into(), "b".into()],
             },
             GitOp::SetIdentity {
                 key: IdentityKey::Name,
@@ -3722,6 +3801,124 @@ done
         );
         assert_eq!(fx.git(&["tag", "-l"]), "v1.0");
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn submodules_initialize_update_sync_and_add() {
+        use ferris_core::SubmoduleState::*;
+        let fx = ferris_testutil::fixture("submodule");
+        // git refuses file:// submodule clones unless told.
+        fx.git(&["config", "protocol.file.allow", "always"]);
+        let repo = open(&fx);
+        let states = || -> Vec<(String, ferris_core::SubmoduleState)> {
+            repo.submodules()
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.path.display().to_string(), s.state))
+                .collect()
+        };
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+
+        // Init clones a submodule that isn't here.
+        fx.git(&["submodule", "deinit", "-q", "-f", "vendor/lib"]);
+        assert_eq!(states(), [("vendor/lib".into(), NotInitialized)]);
+        run(
+            &repo,
+            GitOp::SubmoduleUpdate {
+                paths: vec![],
+                init: true,
+            },
+        );
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+        assert!(fx.path().join("vendor/lib/lib.txt").exists());
+
+        // Update brings a moved checkout back to the recorded commit; the
+        // commit it was on stays in the submodule's reflog.
+        let sub = |args: &[&str]| {
+            let mut all = vec!["-C", "vendor/lib"];
+            all.extend_from_slice(args);
+            fx.git(&all)
+        };
+        let recorded = sub(&["rev-parse", "HEAD"]);
+        sub(&["checkout", "-q", "main"]);
+        let moved_to = sub(&["rev-parse", "HEAD"]);
+        assert_eq!(states(), [("vendor/lib".into(), Moved)]);
+        run(
+            &repo,
+            GitOp::SubmoduleUpdate {
+                paths: vec!["vendor/lib".into()],
+                init: false,
+            },
+        );
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+        assert_eq!(sub(&["rev-parse", "HEAD"]), recorded);
+        assert_eq!(sub(&["rev-parse", "HEAD@{1}"]), moved_to, "recoverable");
+
+        // Sync copies a changed .gitmodules URL into the config.
+        let url = "https://example.com/lib.git";
+        fx.git(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.vendor/lib.url",
+            url,
+        ]);
+        run(
+            &repo,
+            GitOp::SubmoduleSync {
+                paths: vec!["vendor/lib".into()],
+            },
+        );
+        assert_eq!(fx.git(&["config", "submodule.vendor/lib.url"]), url);
+        fx.git(&["checkout", "-q", "--", ".gitmodules"]);
+
+        // Add clones a new one, staged with its .gitmodules entry. git
+        // refuses a file:// clone for a new submodule however the repo is
+        // configured, so this git allows it on its command line.
+        let wrapper = fx.path().join(".fixture-home/git-allow-file");
+        let mut env = GitEnv::detect().unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' -c protocol.file.allow=always \"$@\"\n",
+                env.git.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        env.git = wrapper;
+        let repo = Repository::open(fx.path(), &env).unwrap();
+        run(
+            &repo,
+            GitOp::SubmoduleAdd {
+                url: "./.fixture-home/lib.git".into(),
+                path: "vendor/lib2".into(),
+            },
+        );
+        assert_eq!(
+            states(),
+            [
+                ("vendor/lib".into(), UpToDate),
+                ("vendor/lib2".into(), UpToDate)
+            ]
+        );
+        let staged = fx.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(staged, ".gitmodules\nvendor/lib2");
+        // An option-looking URL is a URL, not an option.
+        assert!(
+            repo.run_op(
+                &GitOp::SubmoduleAdd {
+                    url: "--help".into(),
+                    path: "x".into(),
+                },
+                &OpContext::default()
+            )
+            .is_err()
+        );
+        assert!(!fx.path().join("x").exists());
     }
 
     #[test]

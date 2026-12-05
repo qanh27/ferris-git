@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferris_core::{
     Backup, CommitDetail, DiffSpec, FileDiff, GitError, Head, Oid, Progress, RefInfo, RepoState,
-    Result, StashInfo, StatusEntry,
+    Result, StashInfo, StatusEntry, SubmoduleInfo,
 };
 use ferris_git::{CancelToken, Repository, progress_sink};
 use parking_lot::{Mutex, RwLock};
@@ -115,6 +115,7 @@ struct Inner {
     refs: RwLock<Arc<Vec<RefInfo>>>,
     head: RwLock<Option<Head>>,
     stashes: RwLock<Arc<Vec<StashInfo>>>,
+    submodules: RwLock<Arc<Vec<SubmoduleInfo>>>,
     remotes: RwLock<Arc<Vec<String>>>,
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
@@ -154,6 +155,7 @@ impl RepoService {
             refs: RwLock::default(),
             head: RwLock::default(),
             stashes: RwLock::default(),
+            submodules: RwLock::default(),
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
@@ -199,6 +201,11 @@ impl RepoService {
     /// The stash list as of the last refs load, newest first.
     pub fn stashes(&self) -> Arc<Vec<StashInfo>> {
         self.inner.stashes.read().clone()
+    }
+
+    /// The submodules as of the last refs reload.
+    pub fn submodules(&self) -> Arc<Vec<SubmoduleInfo>> {
+        self.inner.submodules.read().clone()
     }
 
     pub fn history(&self) -> Arc<HistorySnapshot> {
@@ -638,7 +645,13 @@ fn reload_refs(inner: &Arc<Inner>) {
         let refs = Arc::new(inner.repo.refs()?);
         let stashes = Arc::new(inner.repo.stashes()?);
         let remotes = Arc::new(inner.repo.remotes()?);
+        // A submodule list that can't be read shouldn't hide the refs.
+        let submodules = Arc::new(inner.repo.submodules().unwrap_or_else(|e| {
+            tracing::warn!("couldn't list submodules: {e}");
+            Vec::new()
+        }));
         inner.refs_latest.publish(generation, || {
+            *inner.submodules.write() = submodules;
             *inner.head.write() = Some(head);
             *inner.remotes.write() = remotes;
             *inner.stashes.write() = stashes;

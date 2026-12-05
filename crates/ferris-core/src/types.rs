@@ -30,6 +30,42 @@ pub struct CommitSummary {
     pub summary: String,
 }
 
+/// Where a submodule's checkout stands against the commit the repository
+/// records for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubmoduleState {
+    /// Listed in .gitmodules but never cloned here.
+    NotInitialized,
+    /// Checked out at the recorded commit.
+    UpToDate,
+    /// Checked out at another commit (moved inside it, or the repository
+    /// moved the record and it wasn't updated).
+    Moved,
+    /// The record itself is in a merge conflict.
+    Conflicted,
+}
+
+impl SubmoduleState {
+    /// The sidebar note; none when up to date.
+    pub fn note(self) -> Option<&'static str> {
+        match self {
+            SubmoduleState::NotInitialized => Some("not initialized"),
+            SubmoduleState::UpToDate => None,
+            SubmoduleState::Moved => Some("moved"),
+            SubmoduleState::Conflicted => Some("conflict"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmoduleInfo {
+    /// Relative to the repository's work tree.
+    pub path: std::path::PathBuf,
+    /// The checked-out commit, or the recorded one when not initialized.
+    pub commit: Oid,
+    pub state: SubmoduleState,
+}
+
 /// Conflict marker length for the built-in merge: long enough that no real
 /// line starts like a marker.
 pub const MERGE_MARKER_SIZE: usize = 31;

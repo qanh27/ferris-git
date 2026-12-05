@@ -10,3 +10,4 @@ pub mod refs;
 pub mod search;
 pub mod state;
 pub mod status;
+pub mod submodules;

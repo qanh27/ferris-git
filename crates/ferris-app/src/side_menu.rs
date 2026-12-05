@@ -6,7 +6,8 @@ use gpui_kit::{Action, App, Pixels, Point, Window};
 
 use crate::actions::{
     ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteTag, DropStash,
-    FetchRemote, MergeBranch, PopStash, Push, PushTag, RebaseOnto, TrackBranch,
+    FetchRemote, MergeBranch, OpenSubmodule, PopStash, Push, PushTag, RebaseOnto, SyncSubmodule,
+    TrackBranch, UpdateSubmodule,
 };
 use crate::sidebar::Open;
 
@@ -33,6 +34,10 @@ pub enum Target {
     },
     Stash {
         index: usize,
+    },
+    Submodule {
+        path: std::path::PathBuf,
+        state: ferris_core::SubmoduleState,
     },
 }
 
@@ -189,6 +194,45 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             Entry::Separator,
             item("Drop…", DropStash { index: *index }),
         ],
+        Target::Submodule { path, state } => {
+            use ferris_core::SubmoduleState::*;
+            let fresh = *state == NotInitialized;
+            let update = if fresh {
+                item(
+                    "Initialize",
+                    UpdateSubmodule {
+                        path: path.clone(),
+                        init: true,
+                    },
+                )
+            } else {
+                disabled_if(
+                    item(
+                        "Update to Recorded Commit…",
+                        UpdateSubmodule {
+                            path: path.clone(),
+                            init: false,
+                        },
+                    ),
+                    *state != Moved,
+                )
+            };
+            vec![
+                disabled_if(
+                    item("Open in New Tab", OpenSubmodule { path: path.clone() }),
+                    fresh,
+                ),
+                update,
+                item("Sync URL", SyncSubmodule { path: path.clone() }),
+                Entry::Separator,
+                item(
+                    "Copy Path",
+                    CopyText {
+                        text: path.display().to_string(),
+                    },
+                ),
+            ]
+        }
     }
 }
 
@@ -258,6 +302,10 @@ mod tests {
                 push_to: None,
             },
             Target::Stash { index: 2 },
+            Target::Submodule {
+                path: "vendor/lib".into(),
+                state: ferris_core::SubmoduleState::Moved,
+            },
         ]
     }
 
@@ -336,5 +384,28 @@ mod tests {
             .map(|i| i.0)
             .collect();
         assert_eq!(labels, ["Apply", "Pop", "Drop…"]);
+    }
+
+    #[test]
+    fn submodule_menu_follows_its_state() {
+        use ferris_core::SubmoduleState::*;
+        let menu = |state| {
+            items(&Target::Submodule {
+                path: "vendor/lib".into(),
+                state,
+            })
+            .into_iter()
+            .map(|(label, _, off)| (label, off))
+            .collect::<Vec<_>>()
+        };
+        let fresh = menu(NotInitialized);
+        assert_eq!(fresh[0], ("Open in New Tab".into(), true));
+        assert_eq!(fresh[1], ("Initialize".into(), false));
+        assert_eq!(menu(Moved)[1], ("Update to Recorded Commit…".into(), false));
+        assert_eq!(
+            menu(UpToDate)[1],
+            ("Update to Recorded Commit…".into(), true)
+        );
+        assert_eq!(menu(UpToDate)[0], ("Open in New Tab".into(), false));
     }
 }

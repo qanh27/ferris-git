@@ -32,6 +32,7 @@ actions!(
         JumpToCommit,
         ShowRepoSettings,
         OpenRepoConfig,
+        AddSubmodule,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -283,6 +284,28 @@ pub struct StopTrackingFile {
     pub path: std::path::PathBuf,
 }
 
+/// Open a submodule in its own tab.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct OpenSubmodule {
+    pub path: std::path::PathBuf,
+}
+
+/// Check a submodule out at its recorded commit; `init` clones it first.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct UpdateSubmodule {
+    pub path: std::path::PathBuf,
+    pub init: bool,
+}
+
+/// Copy a submodule's URL from .gitmodules into this repository's config.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct SyncSubmodule {
+    pub path: std::path::PathBuf,
+}
+
 /// Open the Ignore dialog for a file.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
@@ -424,6 +447,7 @@ pub fn menus() -> Vec<Menu> {
         ]),
         Menu::new("Repository").items(repo_menu_items().into_iter().chain([
             MenuItem::separator(),
+            MenuItem::action("Add Submodule…", AddSubmodule),
             MenuItem::action("Repository Settings…", ShowRepoSettings),
             MenuItem::separator(),
             MenuItem::action("Open in Terminal", OpenTerminal),
