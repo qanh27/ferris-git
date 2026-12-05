@@ -126,6 +126,14 @@ Apply fix.patch as commits
     git -c color.ui=false -c core.quotePath=false am --3way -- /tmp/fix.patch
 Apply wip.patch and stage it
     git -c color.ui=false -c core.quotePath=false apply --index -- /tmp/wip.patch
+Add a work tree at /src/app-topic on a new branch topic
+    git -c color.ui=false -c core.quotePath=false worktree add -b topic -- /src/app-topic
+Add a work tree at /src/app-old on old
+    git -c color.ui=false -c core.quotePath=false worktree add -- /src/app-old old
+Remove the work tree at /src/app-old
+    git -c color.ui=false -c core.quotePath=false worktree remove -- /src/app-old
+Forget work trees whose folders are gone
+    git -c color.ui=false -c core.quotePath=false worktree prune
 Save 0123456's files as proj-1.0.tar.gz
     git -c color.ui=false -c core.quotePath=false archive --format=tar.gz --prefix=proj-1.0/ -o /tmp/proj-1.0.tar.gz 0123456789abcdef0123456789abcdef01234567
 Set up git-flow: releases on main, development on develop

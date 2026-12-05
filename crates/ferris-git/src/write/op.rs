@@ -138,6 +138,21 @@ pub enum GitOp {
         source: PatchSource,
         dest: PathBuf,
     },
+    /// A new work tree at `path` (absolute) on `branch`: the branch is made
+    /// from HEAD when `new_branch`, else an existing one is checked out
+    /// there.
+    WorktreeAdd {
+        path: PathBuf,
+        branch: String,
+        new_branch: bool,
+    },
+    /// Remove a linked work tree. Git refuses when it has changes or is
+    /// locked, so nothing uncommitted is lost.
+    WorktreeRemove {
+        path: PathBuf,
+    },
+    /// Forget work trees whose folders are gone.
+    WorktreePrune,
     /// Save `commit`'s files as an archive (`dest`, absolute); the format
     /// comes from its extension: .zip, .tar.gz (.tgz) or .tar.
     Archive {
@@ -765,6 +780,17 @@ impl GitOp {
                     "Finish {branch}: merge it into {production} and {development}, and delete it"
                 ),
             },
+            GitOp::WorktreeAdd {
+                path,
+                branch,
+                new_branch,
+            } => format!(
+                "Add a work tree at {} on {}{branch}",
+                path.display(),
+                if *new_branch { "a new branch " } else { "" }
+            ),
+            GitOp::WorktreeRemove { path } => format!("Remove the work tree at {}", path.display()),
+            GitOp::WorktreePrune => "Forget work trees whose folders are gone".to_owned(),
             GitOp::Archive { commit, dest } => format!(
                 "Save {}'s files as {}",
                 commit.to_hex_with_len(7),
@@ -989,6 +1015,7 @@ impl GitOp {
             GitOp::Push { remote, branch, .. } => vec![remote, branch],
             GitOp::Merge { branch, .. } => vec![branch],
             GitOp::Rebase { onto } => vec![onto],
+            GitOp::WorktreeAdd { branch, .. } => vec![branch],
             GitOp::FlowInit {
                 production,
                 development,
@@ -1270,6 +1297,26 @@ impl GitOp {
                 args.push(file.as_os_str().to_owned());
                 (args, None)
             }
+            GitOp::WorktreeAdd {
+                path,
+                branch,
+                new_branch,
+            } => {
+                let mut args: Vec<OsString> = vec!["worktree".into(), "add".into()];
+                if *new_branch {
+                    args.extend(["-b".into(), branch.into(), "--".into(), path.into()]);
+                } else {
+                    args.extend(["--".into(), path.into(), branch.into()]);
+                }
+                (args, None)
+            }
+            GitOp::WorktreeRemove { path } => {
+                let mut args: Vec<OsString> =
+                    ["worktree", "remove", "--"].map(OsString::from).into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::WorktreePrune => (plain(&["worktree", "prune"]), None),
             GitOp::Archive { commit, dest } => {
                 let (format, folder) = archive_format(dest).unwrap_or(("zip", String::new()));
                 let mut args: Vec<OsString> = vec![
@@ -2252,6 +2299,20 @@ mod tests {
                 file: "/tmp/wip.patch".into(),
                 to: PatchDestination::Staged,
             },
+            GitOp::WorktreeAdd {
+                path: "/src/app-topic".into(),
+                branch: "topic".into(),
+                new_branch: true,
+            },
+            GitOp::WorktreeAdd {
+                path: "/src/app-old".into(),
+                branch: "old".into(),
+                new_branch: false,
+            },
+            GitOp::WorktreeRemove {
+                path: "/src/app-old".into(),
+            },
+            GitOp::WorktreePrune,
             GitOp::Archive {
                 commit: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
                 dest: "/tmp/proj-1.0.tar.gz".into(),
@@ -4318,6 +4379,73 @@ done
             fx.git(&["rev-parse", &main])
         );
         assert_eq!(fx.git(&["branch", "--list", "release/1.0"]), "");
+    }
+
+    #[test]
+    fn worktrees_are_added_listed_removed_and_pruned() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let main = fx.git(&["branch", "--show-current"]);
+        fx.git(&["branch", "old"]);
+        let (new_tree, old_tree) = (dir.path().join("new"), dir.path().join("old tree"));
+        run(
+            &repo,
+            GitOp::WorktreeAdd {
+                path: new_tree.clone(),
+                branch: "topic".into(),
+                new_branch: true,
+            },
+        );
+        run(
+            &repo,
+            GitOp::WorktreeAdd {
+                path: old_tree.clone(),
+                branch: "old".into(),
+                new_branch: false,
+            },
+        );
+        let list = repo.worktrees().unwrap();
+        let branches: Vec<_> = list
+            .iter()
+            .map(|w| w.branch.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(branches, [main.as_str(), "topic", "old"]);
+        assert!(list[0].is_main && list[0].is_current);
+        assert!(!list[1].is_current);
+        assert!(new_tree.join("file1.txt").exists());
+
+        // Changes in it: refused, and the file is still there.
+        std::fs::write(new_tree.join("wip.txt"), "wip\n").unwrap();
+        let err = repo
+            .run_op(
+                &GitOp::WorktreeRemove {
+                    path: new_tree.clone(),
+                },
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(!matches!(err, GitError::Cancelled), "{err:?}");
+        assert!(new_tree.join("wip.txt").exists());
+        std::fs::remove_file(new_tree.join("wip.txt")).unwrap();
+        run(
+            &repo,
+            GitOp::WorktreeRemove {
+                path: new_tree.clone(),
+            },
+        );
+        assert!(!new_tree.exists());
+        assert_eq!(
+            fx.git(&["rev-parse", "--verify", "topic"]).len(),
+            40,
+            "branch kept"
+        );
+
+        // A folder deleted by hand is pruned.
+        std::fs::remove_dir_all(&old_tree).unwrap();
+        assert!(repo.worktrees().unwrap()[1].prunable);
+        run(&repo, GitOp::WorktreePrune);
+        assert_eq!(repo.worktrees().unwrap().len(), 1);
     }
 
     #[test]

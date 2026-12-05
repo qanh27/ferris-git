@@ -79,6 +79,15 @@ pub enum DialogKind {
     Submodule {
         workdir: std::path::PathBuf,
     },
+    /// Add a worktree: a branch (existing, or a new one from HEAD) and a
+    /// folder, by default next to this repository.
+    Worktree {
+        workdir: std::path::PathBuf,
+        /// Local branches.
+        branches: Vec<String>,
+        /// Branches some worktree has checked out: git refuses a second.
+        checked_out: Vec<String>,
+    },
     /// Set up git-flow: which branch holds releases, which development.
     FlowInit {
         /// Local branches.
@@ -216,6 +225,54 @@ fn flow_step(kind: &DialogKind, choice: usize) -> Option<FlowStep> {
             .map(|c| c.1),
         _ => None,
     }
+}
+
+/// Where a worktree for `branch` goes by default: beside the repository,
+/// named `<repo>-<branch>` (slashes become dashes).
+fn worktree_default(workdir: &std::path::Path, branch: &str) -> std::path::PathBuf {
+    let repo = workdir
+        .file_name()
+        .map_or_else(|| "repo".to_owned(), |n| n.to_string_lossy().into_owned());
+    let name = format!("{repo}-{}", branch.replace('/', "-"));
+    workdir.parent().unwrap_or(workdir).join(name)
+}
+
+/// Add Worktree's op from its two fields. A folder that isn't absolute is
+/// beside the repository.
+fn worktree_op(
+    workdir: &std::path::Path,
+    branches: &[String],
+    checked_out: &[String],
+    branch: &str,
+    folder: &str,
+) -> Result<GitOp, Option<String>> {
+    let branch = branch.trim();
+    if branch.is_empty() {
+        return Err(None);
+    }
+    let exists = branches.iter().any(|b| b == branch);
+    if exists && checked_out.iter().any(|b| b == branch) {
+        return Err(Some(format!(
+            "{branch} is checked out in a worktree already"
+        )));
+    }
+    if !exists && let Some(why) = name_problem(branch, &[], "branch") {
+        return Err(Some(why));
+    }
+    let path = match folder.trim() {
+        "" => worktree_default(workdir, branch),
+        f => workdir.parent().unwrap_or(workdir).join(f),
+    };
+    let occupied = path.is_file()
+        || std::fs::read_dir(&path).is_ok_and(|mut entries| entries.next().is_some());
+    if occupied {
+        return Err(Some(format!("{} already exists", path.display())));
+    }
+    Ok(GitOp::WorktreeAdd {
+        path,
+        branch: branch.to_owned(),
+        new_branch: !exists,
+    })
 }
 
 /// Set Up Git Flow's op from its two fields.
@@ -496,7 +553,9 @@ fn build(
             }
         }
         // Two fields: built by `submodule_op` and `flow_init_op`.
-        DialogKind::Submodule { .. } | DialogKind::FlowInit { .. } => return Err(None),
+        DialogKind::Submodule { .. }
+        | DialogKind::FlowInit { .. }
+        | DialogKind::Worktree { .. } => return Err(None),
         DialogKind::Flow {
             config, existing, ..
         } => match flow_step(kind, choice) {
@@ -623,6 +682,7 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
         | DialogKind::ApplyPatch { .. }
         | DialogKind::Submodule { .. }
         | DialogKind::FlowInit { .. }
+        | DialogKind::Worktree { .. }
         | DialogKind::Flow { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
@@ -657,6 +717,7 @@ impl DialogKind {
             DialogKind::LfsTrack { .. } => "Track with LFS".to_owned(),
             DialogKind::ApplyPatch { .. } => "Apply patch".to_owned(),
             DialogKind::FlowInit { .. } => "Set up git-flow".to_owned(),
+            DialogKind::Worktree { .. } => "Add worktree".to_owned(),
             DialogKind::Flow { .. } => "Git flow".to_owned(),
         }
     }
@@ -722,6 +783,10 @@ impl DialogKind {
                 "Clones a repository into a folder of this one, and stages it with its .gitmodules entry."
                     .to_owned()
             }
+            DialogKind::Worktree { .. } => {
+                "Checks a branch out in another folder, so you can work on two at once. A name that isn't a branch yet makes one from HEAD."
+                    .to_owned()
+            }
             DialogKind::FlowInit { .. } => {
                 "Features start from the development branch. Releases and hotfixes are merged into both branches and tagged on the release branch. The development branch is made if it doesn't exist."
                     .to_owned()
@@ -741,6 +806,7 @@ impl DialogKind {
             DialogKind::Ignore { .. } | DialogKind::LfsTrack { .. } => Some("Pattern"),
             DialogKind::Submodule { .. } => Some("Repository URL"),
             DialogKind::FlowInit { .. } => Some("Release branch"),
+            DialogKind::Worktree { .. } => Some("Branch"),
             DialogKind::Flow { .. } => Some("Name"),
             _ => None,
         }
@@ -751,6 +817,7 @@ impl DialogKind {
         match self {
             DialogKind::Submodule { .. } => Some("Folder (optional)"),
             DialogKind::FlowInit { .. } => Some("Development branch"),
+            DialogKind::Worktree { .. } => Some("Folder (optional)"),
             _ => None,
         }
     }
@@ -759,6 +826,7 @@ impl DialogKind {
     fn second_start(&self) -> (&'static str, Option<String>) {
         match self {
             DialogKind::FlowInit { .. } => ("develop", Some("develop".to_owned())),
+            DialogKind::Worktree { .. } => ("Beside this repository, named after the branch", None),
             _ => ("The repository's name", None),
         }
     }
@@ -776,6 +844,7 @@ impl DialogKind {
             DialogKind::LfsTrack { .. } => "Track",
             DialogKind::ApplyPatch { .. } => "Apply",
             DialogKind::FlowInit { .. } => "Set up",
+            DialogKind::Worktree { .. } => "Add worktree",
             DialogKind::Flow { .. } => "Continue",
         }
     }
@@ -910,6 +979,19 @@ impl OpDialog {
                 .map(|i| i.read(cx).value().to_string())
                 .unwrap_or_default();
             return submodule_op(workdir, &self.text(cx), &path);
+        }
+        if let DialogKind::Worktree {
+            workdir,
+            branches,
+            checked_out,
+        } = &self.kind
+        {
+            let folder = self
+                .second
+                .as_ref()
+                .map(|i| i.read(cx).value().to_string())
+                .unwrap_or_default();
+            return worktree_op(workdir, branches, checked_out, &self.text(cx), &folder);
         }
         if let DialogKind::FlowInit { branches, .. } = &self.kind {
             let development = self
@@ -1713,5 +1795,39 @@ mod tests {
             flow_init_op(&branches, "main", "develop").is_ok(),
             "made if missing"
         );
+    }
+
+    #[test]
+    fn worktrees_take_a_branch_and_default_beside_the_repo() {
+        use super::worktree_op;
+        use ferris_service::GitOp;
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let repo = dir.path().join("app");
+        std::fs::create_dir_all(dir.path().join("taken/x")).unwrap();
+        let branches = vec!["main".to_owned(), "topic".to_owned()];
+        let out = vec!["main".to_owned()];
+        assert_eq!(worktree_op(&repo, &branches, &out, " ", ""), Err(None));
+        assert!(
+            worktree_op(&repo, &branches, &out, "main", "").is_err(),
+            "checked out"
+        );
+        assert_eq!(
+            worktree_op(&repo, &branches, &out, "topic", ""),
+            Ok(GitOp::WorktreeAdd {
+                path: dir.path().join("app-topic"),
+                branch: "topic".into(),
+                new_branch: false,
+            })
+        );
+        assert_eq!(
+            worktree_op(&repo, &branches, &out, "feature/x", "elsewhere"),
+            Ok(GitOp::WorktreeAdd {
+                path: dir.path().join("elsewhere"),
+                branch: "feature/x".into(),
+                new_branch: true,
+            })
+        );
+        assert!(worktree_op(&repo, &branches, &out, "topic", "taken").is_err());
+        assert!(worktree_op(&repo, &branches, &out, "bad name", "").is_err());
     }
 }

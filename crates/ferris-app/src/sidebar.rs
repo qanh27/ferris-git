@@ -4,7 +4,7 @@
 
 use std::collections::HashSet;
 
-use ferris_core::{Oid, RefInfo, RefKind, StashInfo, SubmoduleInfo, SubmoduleState};
+use ferris_core::{Oid, RefInfo, RefKind, StashInfo, SubmoduleInfo, SubmoduleState, WorktreeInfo};
 
 /// What a ref row's swatch looks like.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +46,7 @@ pub enum Row {
         path: std::path::PathBuf,
         state: SubmoduleState,
     },
+    Worktree(WorktreeInfo),
 }
 
 /// What double-clicking a ref row does.
@@ -80,6 +81,8 @@ pub struct Refs<'a> {
     pub refs: &'a [RefInfo],
     pub stashes: &'a [StashInfo],
     pub submodules: &'a [SubmoduleInfo],
+    /// Every work tree; the section shows only with linked ones.
+    pub worktrees: &'a [WorktreeInfo],
     /// Short name of the checked-out branch.
     pub head_branch: Option<&'a str>,
     /// Line ink index for a commit in the list, if it is loaded.
@@ -238,7 +241,26 @@ pub fn rows(input: &Refs<'_>) -> Vec<Row> {
             state: s.state,
         }));
     }
+
+    if input.worktrees.len() > 1 {
+        out.push(Row::Section("WORKTREES"));
+        out.extend(input.worktrees.iter().cloned().map(Row::Worktree));
+    }
     out
+}
+
+/// A work tree row's note: why it can't be removed, or its branch.
+pub fn worktree_note(w: &WorktreeInfo) -> String {
+    let what = match (&w.branch, w.prunable) {
+        (_, true) => "folder missing".to_owned(),
+        (Some(b), _) => b.clone(),
+        (None, _) => "detached".to_owned(),
+    };
+    match (w.is_current, w.is_main) {
+        (true, _) => format!("{what}, this one"),
+        (false, true) => format!("{what}, main"),
+        _ => what,
+    }
 }
 
 #[cfg(test)]
@@ -288,6 +310,7 @@ mod tests {
                 ),
                 Row::Stash { index, message } => format!("stash@{{{index}}} {message}"),
                 Row::Submodule { path, state } => format!("{} [{state:?}]", path.display()),
+                Row::Worktree(w) => format!("{} ({})", w.path.display(), super::worktree_note(w)),
             })
             .collect()
     }
@@ -329,6 +352,7 @@ mod tests {
         let out = rows(&Refs {
             refs: &refs,
             stashes: &stashes,
+            worktrees: &[],
             submodules: &[SubmoduleInfo {
                 path: "vendor/lib".into(),
                 commit: oid(7),
@@ -371,6 +395,7 @@ mod tests {
             refs: &refs[..4],
             stashes: &[],
             submodules: &[],
+            worktrees: &[],
             head_branch: None,
             ink_of: &ink,
             toggled: &HashSet::new(),
@@ -385,6 +410,54 @@ mod tests {
             ]
         );
         assert!(matches!(&out[2], Row::Folder { key, .. } if key == "b/feature"));
+    }
+
+    #[test]
+    fn worktrees_show_only_with_a_linked_one() {
+        use ferris_core::WorktreeInfo;
+        let tree = |path: &str, branch: Option<&str>, main: bool| WorktreeInfo {
+            path: path.into(),
+            head: Some(oid(1)),
+            branch: branch.map(str::to_owned),
+            is_main: main,
+            is_current: main,
+            locked: false,
+            prunable: false,
+        };
+        let ink = |_: &Oid| Some(0);
+        let mut gone = tree("/src/app-old", Some("old"), false);
+        gone.prunable = true;
+        let trees = [
+            tree("/src/app", Some("main"), true),
+            tree("/src/app-topic", None, false),
+            gone,
+        ];
+        let with = |worktrees: &[WorktreeInfo]| {
+            render(&rows(&Refs {
+                refs: &[],
+                stashes: &[],
+                submodules: &[],
+                worktrees,
+                head_branch: None,
+                ink_of: &ink,
+                toggled: &HashSet::new(),
+            }))
+        };
+        assert!(
+            !with(&trees[..1]).iter().any(|r| r == "WORKTREES"),
+            "only the main one"
+        );
+        let shown = with(&trees);
+        let from = shown.iter().position(|r| r == "WORKTREES").unwrap();
+        assert_eq!(
+            shown[from..],
+            [
+                "WORKTREES",
+                "/src/app (main, this one)",
+                "/src/app-topic (detached)",
+                "/src/app-old (folder missing)",
+            ]
+        );
     }
 
     #[test]

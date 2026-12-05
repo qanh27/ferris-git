@@ -68,6 +68,7 @@ impl RepoView {
             refs: &self.refs,
             stashes: &self.stashes,
             submodules: &self.submodules,
+            worktrees: &self.worktrees,
             head_branch,
             ink_of: &ink_of,
             toggled: &self.toggled,
@@ -428,6 +429,47 @@ impl RepoView {
                     .child(message),
             )
             .into_any_element(),
+            sidebar::Row::Worktree(w) => {
+                let open = w.path.clone();
+                let can_open = !w.is_current && !w.prunable;
+                let note = sidebar::worktree_note(&w);
+                let name = w.path.file_name().map_or_else(
+                    || w.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let missing = w.prunable;
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-worktree".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::Worktree(w),
+                )
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 && can_open && !event.modifiers().control {
+                        window.dispatch_action(
+                            Box::new(crate::actions::OpenInNewTab { path: open.clone() }),
+                            cx,
+                        );
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if missing { t.faint } else { t.text })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(note),
+                )
+                .into_any_element()
+            }
             sidebar::Row::Submodule { path, state } => {
                 let open = path.clone();
                 let fresh = state == ferris_core::SubmoduleState::NotInitialized;
@@ -444,7 +486,7 @@ impl RepoView {
                 .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
                     if event.click_count() >= 2 && !fresh && !event.modifiers().control {
                         window.dispatch_action(
-                            Box::new(crate::actions::OpenSubmodule { path: open.clone() }),
+                            Box::new(crate::actions::OpenInNewTab { path: open.clone() }),
                             cx,
                         );
                     }

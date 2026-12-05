@@ -794,7 +794,7 @@ impl Render for Workspace {
                     }
                 }),
             )
-            .on_action(cx.listener(|this, a: &actions::OpenSubmodule, w, cx| {
+            .on_action(cx.listener(|this, a: &actions::OpenInNewTab, w, cx| {
                 if let Some(repo) = this.active_repo() {
                     let path = repo.read(cx).path().join(&a.path);
                     this.open_path(path, w, cx);
@@ -862,6 +862,21 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &actions::RunCustomAction, _, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.run_custom_action(a, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::AddWorktree, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.add_worktree(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RemoveWorktree, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.ask_remove_worktree(a.path.clone(), cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PruneWorktrees, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.prune_worktrees(cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::GitFlow, w, cx| {

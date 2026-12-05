@@ -33,6 +33,8 @@ actions!(
         ShowRepoSettings,
         OpenRepoConfig,
         AddSubmodule,
+        AddWorktree,
+        PruneWorktrees,
         GitFlow,
         PullLfs,
         PushLfs,
@@ -327,10 +329,18 @@ pub struct LockFile {
     pub lock: bool,
 }
 
-/// Open a submodule in its own tab.
+/// Ask, then remove a linked work tree.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
-pub struct OpenSubmodule {
+pub struct RemoveWorktree {
+    pub path: std::path::PathBuf,
+}
+
+/// Open a repository folder in its own tab: a submodule (relative to the
+/// repository) or a work tree (absolute).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct OpenInNewTab {
     pub path: std::path::PathBuf,
 }
 
@@ -502,6 +512,8 @@ pub fn menus(custom: &[crate::custom_actions::CustomAction]) -> Vec<Menu> {
                 .chain(custom_actions_menu(custom))
                 .chain([
                     MenuItem::action("Add Submodule…", AddSubmodule),
+                    MenuItem::action("Add Worktree…", AddWorktree),
+                    MenuItem::action("Forget Missing Worktrees", PruneWorktrees),
                     MenuItem::action("Download LFS Files", PullLfs),
                     MenuItem::action("Upload LFS Files", PushLfs),
                     MenuItem::action("Repository Settings…", ShowRepoSettings),

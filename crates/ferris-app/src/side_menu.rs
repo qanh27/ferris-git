@@ -6,8 +6,8 @@ use gpui_kit::{Action, App, Pixels, Point, Window};
 
 use crate::actions::{
     ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteTag, DropStash,
-    FetchRemote, MergeBranch, OpenSubmodule, PopStash, Push, PushTag, RebaseOnto, SyncSubmodule,
-    TrackBranch, UpdateSubmodule,
+    FetchRemote, MergeBranch, OpenInNewTab, PopStash, PruneWorktrees, Push, PushTag, RebaseOnto,
+    RemoveWorktree, SyncSubmodule, TrackBranch, UpdateSubmodule,
 };
 use crate::sidebar::Open;
 
@@ -39,6 +39,7 @@ pub enum Target {
         path: std::path::PathBuf,
         state: ferris_core::SubmoduleState,
     },
+    Worktree(ferris_core::WorktreeInfo),
 }
 
 pub enum Entry {
@@ -194,6 +195,37 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             Entry::Separator,
             item("Drop…", DropStash { index: *index }),
         ],
+        Target::Worktree(w) => vec![
+            disabled_if(
+                item(
+                    "Open in New Tab",
+                    OpenInNewTab {
+                        path: w.path.clone(),
+                    },
+                ),
+                w.is_current || w.prunable,
+            ),
+            disabled_if(
+                item(
+                    "Remove…",
+                    RemoveWorktree {
+                        path: w.path.clone(),
+                    },
+                ),
+                w.is_main || w.is_current || w.prunable,
+            ),
+            disabled_if(
+                item("Forget Missing Worktrees", PruneWorktrees),
+                !w.prunable,
+            ),
+            Entry::Separator,
+            item(
+                "Copy Path",
+                CopyText {
+                    text: w.path.display().to_string(),
+                },
+            ),
+        ],
         Target::Submodule { path, state } => {
             use ferris_core::SubmoduleState::*;
             let fresh = *state == NotInitialized;
@@ -219,7 +251,7 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             };
             vec![
                 disabled_if(
-                    item("Open in New Tab", OpenSubmodule { path: path.clone() }),
+                    item("Open in New Tab", OpenInNewTab { path: path.clone() }),
                     fresh,
                 ),
                 update,

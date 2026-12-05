@@ -11,3 +11,4 @@ pub mod search;
 pub mod state;
 pub mod status;
 pub mod submodules;
+pub mod worktrees;

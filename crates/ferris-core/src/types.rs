@@ -66,6 +66,23 @@ pub struct SubmoduleInfo {
     pub state: SubmoduleState,
 }
 
+/// A work tree of the repository, from `git worktree list`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeInfo {
+    pub path: std::path::PathBuf,
+    /// `None` for a bare repository's entry.
+    pub head: Option<Oid>,
+    /// The branch checked out; `None` when detached.
+    pub branch: Option<String>,
+    /// The first, original work tree: it can't be removed.
+    pub is_main: bool,
+    /// The one this window has open.
+    pub is_current: bool,
+    pub locked: bool,
+    /// Its folder is gone: `worktree prune` will forget it.
+    pub prunable: bool,
+}
+
 /// Conflict marker length for the built-in merge: long enough that no real
 /// line starts like a marker.
 pub const MERGE_MARKER_SIZE: usize = 31;

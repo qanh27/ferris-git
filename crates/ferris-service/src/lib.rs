@@ -119,6 +119,7 @@ struct Inner {
     submodules: RwLock<Arc<Vec<SubmoduleInfo>>>,
     commit_template: RwLock<Option<String>>,
     flow: RwLock<Option<ferris_core::FlowConfig>>,
+    worktrees: RwLock<Vec<ferris_core::WorktreeInfo>>,
     remotes: RwLock<Arc<Vec<String>>>,
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
@@ -161,6 +162,7 @@ impl RepoService {
             submodules: RwLock::default(),
             commit_template: RwLock::default(),
             flow: RwLock::default(),
+            worktrees: RwLock::default(),
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
@@ -211,6 +213,11 @@ impl RepoService {
     /// `commit.template`'s text as of the last refs reload.
     pub fn commit_template(&self) -> Option<String> {
         self.inner.commit_template.read().clone()
+    }
+
+    /// The work trees, the main one first; one alone means no linked ones.
+    pub fn worktrees(&self) -> Vec<ferris_core::WorktreeInfo> {
+        self.inner.worktrees.read().clone()
     }
 
     /// The git-flow set-up; `None` when git-flow isn't set up here.
@@ -697,6 +704,10 @@ fn reload_refs(inner: &Arc<Inner>) {
             tracing::warn!("commit template: {e}");
             None
         });
+        let worktrees = inner.repo.worktrees().unwrap_or_else(|e| {
+            tracing::warn!("couldn't list work trees: {e}");
+            Vec::new()
+        });
         let flow = inner.repo.flow_config().unwrap_or_else(|e| {
             tracing::warn!("git-flow config: {e}");
             None
@@ -705,6 +716,7 @@ fn reload_refs(inner: &Arc<Inner>) {
             *inner.submodules.write() = submodules;
             *inner.commit_template.write() = template;
             *inner.flow.write() = flow;
+            *inner.worktrees.write() = worktrees;
             *inner.head.write() = Some(head);
             *inner.remotes.write() = remotes;
             *inner.stashes.write() = stashes;

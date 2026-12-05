@@ -166,6 +166,7 @@ pub struct RepoView {
     refs: Arc<Vec<RefInfo>>,
     stashes: Arc<Vec<StashInfo>>,
     submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
+    worktrees: Arc<Vec<ferris_core::WorktreeInfo>>,
     /// This repository's issue-link rules, compiled; rebuilt when they change.
     linker: std::cell::RefCell<(
         Vec<crate::issue_links::IssueLink>,
@@ -383,6 +384,7 @@ impl RepoView {
                 refs: Arc::default(),
                 stashes: Arc::default(),
                 submodules: Arc::default(),
+                worktrees: Arc::default(),
                 linker: Default::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
@@ -1201,6 +1203,12 @@ impl RepoView {
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
         // `add-submodule:` opens the Add Submodule dialog.
+        // `add-worktree:` opens the Add Worktree dialog.
+        if command == "add-worktree:" {
+            self.dev_commanded = true;
+            self.add_worktree(window, cx);
+            return;
+        }
         // `custom:<name>` runs that custom action on HEAD.
         if let Some(name) = command.strip_prefix("custom:") {
             self.dev_commanded = true;
@@ -1973,6 +1981,35 @@ impl RepoView {
         self.open_op_dialog(kind, window, cx);
     }
 
+    pub fn add_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = DialogKind::Worktree {
+            workdir: self.path().to_path_buf(),
+            branches: self.names_of(RefKind::LocalBranch),
+            checked_out: self
+                .worktrees
+                .iter()
+                .filter_map(|w| w.branch.clone())
+                .collect(),
+        };
+        self.open_op_dialog(kind, window, cx);
+    }
+
+    pub fn ask_remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Remove the worktree at {}?", path.display()),
+                "Its folder is deleted. Git refuses if it has uncommitted changes or untracked files, so nothing unsaved is lost; its branch and commits stay.".to_owned(),
+                "Remove",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::WorktreeRemove { path }), cx);
+    }
+
+    pub fn prune_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.start(GitOp::WorktreePrune, cx);
+    }
+
     pub fn add_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workdir = self.path().to_path_buf();
         self.open_op_dialog(DialogKind::Submodule { workdir }, window, cx);
@@ -2151,6 +2188,7 @@ impl RepoView {
                 self.head_message = self.service.head_message().ok().flatten();
                 self.stashes = self.service.stashes();
                 self.submodules = self.service.submodules();
+                self.worktrees = Arc::new(self.service.worktrees());
                 self.head = self.service.head();
                 self.refresh_rows(cx);
                 self.dev_open();
