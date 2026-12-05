@@ -208,6 +208,7 @@ pub struct SettingsWindow {
     scroll: ScrollHandle,
     custom: Entity<crate::custom_actions::CustomActionsEditor>,
     accounts: Entity<crate::accounts::AccountsEditor>,
+    ssh_keys: Entity<crate::ssh_keys::SshKeysEditor>,
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
@@ -328,6 +329,7 @@ impl SettingsWindow {
             scroll: ScrollHandle::new(),
             custom: cx.new(|cx| crate::custom_actions::CustomActionsEditor::new(window, cx)),
             accounts: cx.new(|cx| crate::accounts::AccountsEditor::new(window, cx)),
+            ssh_keys: cx.new(|cx| crate::ssh_keys::SshKeysEditor::new(window, cx)),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -843,6 +845,14 @@ impl Render for SettingsWindow {
                     .gap(px(10.))
                     .child(section_head(&t, "ACCOUNTS"))
                     .child(self.accounts.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(section_head(&t, "SSH KEYS"))
+                    .child(self.ssh_keys.clone()),
             )
             .child(
                 div()

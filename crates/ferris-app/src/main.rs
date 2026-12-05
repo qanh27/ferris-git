@@ -43,6 +43,7 @@ mod sidebar;
 mod sign_in;
 #[cfg(feature = "snapshot")]
 mod snapshot;
+mod ssh_keys;
 mod state;
 #[allow(dead_code)] // State-tag and diff tokens are used from M1-18/19.
 mod theme;

@@ -25,6 +25,9 @@ pub enum HostingError {
     Refused(&'static str),
     #[error("The token can't do this. {0}")]
     Forbidden(String),
+    /// The service turned the request down (400 / 422), in its words.
+    #[error("{host} turned it down: {why}")]
+    Rejected { host: &'static str, why: String },
     #[error("Couldn't reach {host}: {why}")]
     Unreachable { host: &'static str, why: String },
     #[error("{0} answered in a way ferris-git doesn't understand.")]
@@ -38,7 +41,13 @@ pub enum HostingError {
 pub type Result<T> = std::result::Result<T, HostingError>;
 
 /// curl's config, read from stdin: one `key = "value"` per line.
-fn curl_config(url: &str, hosting: Hosting, username: &str, token: &str) -> Result<String> {
+fn curl_config(
+    url: &str,
+    hosting: Hosting,
+    username: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<String> {
     let quote = |v: &str| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\""));
     if [url, username, token]
         .iter()
@@ -65,6 +74,15 @@ fn curl_config(url: &str, hosting: Hosting, username: &str, token: &str) -> Resu
             lines.push(format!("user = {}", quote(&format!("{username}:{token}"))))
         }
     }
+    if let Some(body) = body {
+        lines.push("request = \"POST\"".to_owned());
+        lines.push(format!(
+            "header = {}",
+            quote("Content-Type: application/json")
+        ));
+        // `data-raw`: a body starting with @ is not a file name.
+        lines.push(format!("data-raw = {}", quote(&body.to_string())));
+    }
     Ok(lines.join("\n") + "\n")
 }
 
@@ -75,7 +93,18 @@ pub fn get_json(
     username: &str,
     token: &str,
 ) -> Result<serde_json::Value> {
-    let config = curl_config(url, hosting, username, token)?;
+    request(hosting, url, username, token, None)
+}
+
+/// GET `url`, or POST `body` to it, with the account's token.
+fn request(
+    hosting: Hosting,
+    url: &str,
+    username: &str,
+    token: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value> {
+    let config = curl_config(url, hosting, username, token, body)?;
     let unreachable = |why: String| HostingError::Unreachable {
         host: hosting.label(),
         why,
@@ -122,7 +151,9 @@ fn read_response(hosting: Hosting, text: &str) -> Result<serde_json::Value> {
     let message = || {
         json.as_ref()
             .and_then(|j| {
-                j.get("message")
+                // GitHub's detail is in errors[0]; its message is generic.
+                j.pointer("/errors/0/message")
+                    .or_else(|| j.get("message"))
                     .or_else(|| j.pointer("/error/message"))
                     .and_then(|m| m.as_str())
             })
@@ -133,6 +164,10 @@ fn read_response(hosting: Hosting, text: &str) -> Result<serde_json::Value> {
         200..=299 => json.ok_or(HostingError::Unexpected(hosting.label())),
         401 => Err(HostingError::Refused(hosting.label())),
         403 => Err(HostingError::Forbidden(message())),
+        400 | 422 => Err(HostingError::Rejected {
+            host: hosting.label(),
+            why: message(),
+        }),
         _ => Err(HostingError::Unreachable {
             host: hosting.label(),
             why: format!("it answered {code} {}", message())
@@ -195,6 +230,33 @@ pub fn forget_token(env: &GitEnv, home: &Path, account: &Account) -> Result<()> 
         &account.username,
     )
     .map_err(|e| HostingError::Keychain(e.to_string()))
+}
+
+/// Add `public_key` (one `ssh-ed25519 AAAA… comment` line) to the account,
+/// named `title`.
+pub fn upload_key(account: &Account, token: &str, title: &str, public_key: &str) -> Result<()> {
+    let hosting = account.hosting;
+    let user = &account.username;
+    match hosting {
+        Hosting::GitHub => {
+            let body = serde_json::json!({ "title": title, "key": public_key });
+            let url = format!("{}/user/keys", hosting.api());
+            request(hosting, &url, user, token, Some(&body))?;
+        }
+        Hosting::Bitbucket => {
+            let me = get_json(hosting, &format!("{}/user", hosting.api()), user, token)?;
+            let uuid = me
+                .get("uuid")
+                .and_then(|u| u.as_str())
+                .ok_or(HostingError::Unexpected(hosting.label()))?;
+            // `{…}` braces, percent-encoded for the path.
+            let uuid = uuid.replace('{', "%7B").replace('}', "%7D");
+            let body = serde_json::json!({ "label": title, "key": public_key });
+            let url = format!("{}/users/{uuid}/ssh-keys", hosting.api());
+            request(hosting, &url, user, token, Some(&body))?;
+        }
+    }
+    Ok(())
 }
 
 /// A repository an account can clone.
@@ -361,6 +423,7 @@ mod tests {
             Hosting::GitHub,
             "",
             "gh\"p\\x",
+            None,
         )
         .unwrap();
         assert!(
@@ -372,11 +435,20 @@ mod tests {
             Hosting::Bitbucket,
             "ada",
             "t",
+            None,
         )
         .unwrap();
         assert!(b.contains(r#"user = "ada:t""#), "{b}");
         assert!(!b.contains("Authorization"));
-        assert!(curl_config("u", Hosting::GitHub, "", "a\nurl = \"evil\"").is_err());
+        assert!(curl_config("u", Hosting::GitHub, "", "a\nurl = \"evil\"", None).is_err());
+        assert!(!c.contains("POST"));
+        let body = serde_json::json!({"key": "@/etc/passwd \"x\""});
+        let p = curl_config("u", Hosting::GitHub, "", "t", Some(&body)).unwrap();
+        assert!(p.contains(r#"request = "POST""#), "{p}");
+        assert!(
+            p.contains(r#"data-raw = "{\"key\":\"@/etc/passwd \\\"x\\\"\"}""#),
+            "{p}"
+        );
     }
 
     #[test]
@@ -395,6 +467,16 @@ mod tests {
                 "{\"error\":{\"message\":\"Scope missing\"}}\n403"
             ),
             Err(HostingError::Forbidden("Scope missing".into()))
+        );
+        assert_eq!(
+            read_response(
+                Hosting::GitHub,
+                "{\"message\":\"Validation Failed\",\"errors\":[{\"message\":\"key is already in use\"}]}\n422"
+            ),
+            Err(HostingError::Rejected {
+                host: "GitHub",
+                why: "key is already in use".into()
+            })
         );
         assert!(matches!(
             read_response(Hosting::GitHub, "<html>\n502"),

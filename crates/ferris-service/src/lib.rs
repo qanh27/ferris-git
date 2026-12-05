@@ -9,6 +9,7 @@ mod clone;
 mod history;
 pub mod hosting;
 mod pool;
+pub mod ssh_keys;
 mod watcher;
 
 use std::ops::ControlFlow;
