@@ -1,7 +1,6 @@
 use std::ops::ControlFlow;
 
 use ferris_core::{CommitSummary, Oid, Result, Signature, Time};
-use gix::revision::walk::Sorting;
 pub(crate) use smallvec_compat::to_parents;
 
 use crate::repository::{Repository, other};
@@ -40,23 +39,20 @@ impl Repository {
         if tips.is_empty() {
             return Ok(()); // unborn branch, nothing to show
         }
-        if opts.first_parent_only {
-            return first_parent_walk(&repo, tips, &mut visit);
-        }
-        let walk = repo
-            .rev_walk(tips)
-            .sorting(Sorting::ByCommitTime(Default::default()))
-            .all()
-            .map_err(|e| other("rev-walk", e))?;
-        for info in walk {
-            let info = info.map_err(|e| other("rev-walk", e))?;
-            let commit = info.object().map_err(|e| other("read commit", e))?;
-            let parents = to_parents(info.parent_ids.iter().copied());
-            if visit(summarize(info.id, parents, &commit)).is_break() {
-                break;
-            }
-        }
-        Ok(())
+        let mut failed = None;
+        date_order_walk(
+            &repo,
+            tips,
+            opts.first_parent_only,
+            &mut |id, parents| match repo.find_commit(id) {
+                Ok(commit) => visit(summarize(id, to_parents(parents.iter().copied()), &commit)),
+                Err(e) => {
+                    failed = Some(other("read commit", e));
+                    ControlFlow::Break(())
+                }
+            },
+        )?;
+        failed.map_or(Ok(()), Err)
     }
 
     /// Summaries of `ids`, in order, skipping any that can't be read (the
@@ -92,32 +88,18 @@ impl Repository {
         if tips.is_empty() {
             return Ok(());
         }
-        if opts.first_parent_only {
-            // Its own walk reads each commit anyway (gix can't sort it).
-            return first_parent_walk(&repo, tips, &mut |c| visit(c.id, &c.parents));
-        }
-        let walk = repo
-            .rev_walk(tips)
-            .sorting(Sorting::ByCommitTime(Default::default()))
-            .all()
-            .map_err(|e| other("rev-walk", e))?;
-        for info in walk {
-            let info = info.map_err(|e| other("rev-walk", e))?;
-            if visit(info.id, &info.parent_ids).is_break() {
-                break;
-            }
-        }
-        Ok(())
+        date_order_walk(&repo, tips, opts.first_parent_only, &mut visit)
     }
 
     fn tips(&self, repo: &gix::Repository, opts: &LogOptions) -> Result<Vec<Oid>> {
-        let mut tips = Vec::new();
-        if let Ok(id) = repo.head_id() {
-            tips.push(id.detach());
-        }
+        // In git's order for `--all`: refs by name, then HEAD. Commits with
+        // equal times come out in the order they were queued, so this order
+        // shows in the list.
+        let head = repo.head_id().ok().map(|id| id.detach());
         if opts.scope == LogScope::CurrentBranch {
-            return Ok(tips);
+            return Ok(head.into_iter().collect());
         }
+        let mut tips = Vec::new();
         let platform = repo.references().map_err(|e| other("list refs", e))?;
         // Ids in the commit-graph file are commits: no object read needed.
         let graph = repo.commit_graph().ok();
@@ -139,16 +121,16 @@ impl Repository {
         if let Ok(iter) = platform.local_branches() {
             add(iter);
         }
-        if let Ok(iter) = platform.tags() {
-            add(iter);
-        }
         if opts.include_remotes
             && let Ok(iter) = platform.remote_branches()
         {
             add(iter);
         }
-        tips.sort();
-        tips.dedup();
+        if let Ok(iter) = platform.tags() {
+            add(iter);
+        }
+        tips.extend(head);
+        // The walk skips a commit it has queued already.
         Ok(tips)
     }
 }
@@ -207,38 +189,106 @@ fn latin1_message(commit: &gix::Commit<'_>) -> Option<String> {
         .then(|| raw.iter().map(|&b| char::from(b)).collect())
 }
 
-/// `git log --first-parent` order: newest commit time first, following only
-/// first parents. gix ignores the sort order in first-parent mode and goes
-/// breadth-first, so this mode has its own small walk.
-fn first_parent_walk(
+/// `git log` order: newest commit time first. Equal times come out in the
+/// order they were queued, as in git's own queue (gix's breaks ties
+/// arbitrarily, so after a rebase, which gives many commits the same second,
+/// its order differed from git's). With `first_parent`, only first parents
+/// are followed. Parents and times come from the commit-graph file when it
+/// has the commit, else from the object; a shallow clone's boundary commits
+/// have none.
+fn date_order_walk(
     repo: &gix::Repository,
     tips: Vec<Oid>,
-    visit: &mut impl FnMut(CommitSummary) -> ControlFlow<()>,
+    first_parent: bool,
+    visit: &mut impl FnMut(Oid, &[Oid]) -> ControlFlow<()>,
 ) -> Result<()> {
     use std::collections::{BinaryHeap, HashSet};
 
+    struct Queued {
+        time: i64,
+        seq: u64,
+        id: Oid,
+        parents: smallvec::SmallVec<[Oid; 2]>,
+    }
+    impl Ord for Queued {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            // Max-heap: newest first, then the one queued first.
+            self.time
+                .cmp(&other.time)
+                .then_with(|| other.seq.cmp(&self.seq))
+        }
+    }
+    impl PartialOrd for Queued {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+    impl PartialEq for Queued {
+        fn eq(&self, other: &Self) -> bool {
+            self.cmp(other).is_eq()
+        }
+    }
+    impl Eq for Queued {}
+
+    let graph = repo.commit_graph().ok();
+    let boundary: HashSet<Oid> = repo
+        .shallow_commits()
+        .ok()
+        .flatten()
+        .map(|b| b.iter().copied().collect())
+        .unwrap_or_default();
+    let read = |id: Oid| -> Result<(i64, smallvec::SmallVec<[Oid; 2]>)> {
+        let (time, mut parents) = match graph.as_ref().and_then(|g| Some((g, g.commit_by_id(id)?)))
+        {
+            Some((g, c)) => {
+                let parents = c
+                    .iter_parents()
+                    .map(|p| p.map(|p| g.id_at(p).to_owned()))
+                    .collect::<std::result::Result<_, _>>()
+                    .map_err(|e| other("read commit-graph", e))?;
+                (
+                    i64::try_from(c.committer_timestamp()).unwrap_or(i64::MAX),
+                    parents,
+                )
+            }
+            None => {
+                let commit = repo.find_commit(id).map_err(|e| other("read commit", e))?;
+                let time = commit.time().map(|t| t.seconds).unwrap_or(0);
+                (time, to_parents(commit.parent_ids().map(|p| p.detach())))
+            }
+        };
+        if boundary.contains(&id) {
+            parents.clear();
+        } else if first_parent {
+            parents.truncate(1);
+        }
+        Ok((time, parents))
+    };
+
     let mut seen: HashSet<Oid> = HashSet::new();
     let mut queue = BinaryHeap::new();
-    let mut push = |id: Oid, queue: &mut BinaryHeap<(i64, Oid)>| -> Result<()> {
+    let mut seq = 0u64;
+    let mut push = |id: Oid, queue: &mut BinaryHeap<Queued>| -> Result<()> {
         if seen.insert(id) {
-            let commit = repo.find_commit(id).map_err(|e| other("read commit", e))?;
-            let time = commit.time().map(|t| t.seconds).unwrap_or(0);
-            queue.push((time, id));
+            let (time, parents) = read(id)?;
+            seq += 1;
+            queue.push(Queued {
+                time,
+                seq,
+                id,
+                parents,
+            });
         }
         Ok(())
     };
     for tip in tips {
         push(tip, &mut queue)?;
     }
-    while let Some((_, id)) = queue.pop() {
-        let commit = repo.find_commit(id).map_err(|e| other("read commit", e))?;
-        let first = crate::repository::parent_ids(repo, &commit)
-            .first()
-            .copied();
-        if visit(summarize(id, first.into_iter().collect(), &commit)).is_break() {
+    while let Some(next) = queue.pop() {
+        if visit(next.id, &next.parents).is_break() {
             break;
         }
-        if let Some(parent) = first {
+        for parent in next.parents {
             push(parent, &mut queue)?;
         }
     }
@@ -282,6 +332,89 @@ mod smallvec_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After a rebase many commits share one second; git lists those in the
+    /// order it queued them, and so must we. Checked against `git log` with
+    /// branches, merges, remotes and tags, with and without a commit-graph.
+    #[test]
+    fn equal_times_come_out_in_git_order() {
+        let fx = ferris_testutil::fixture("linear");
+        let date = "2026-01-01T00:00:00+00:00";
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(fx.path())
+                .envs([("GIT_COMMITTER_DATE", date), ("GIT_AUTHOR_DATE", date)])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        for (i, branch) in ["a", "b", "c"].iter().enumerate() {
+            run(&["checkout", "-q", "-b", branch, "main"]);
+            for n in 0..4 {
+                run(&[
+                    "commit",
+                    "-q",
+                    "--allow-empty",
+                    "-m",
+                    &format!("{branch}{n}"),
+                ]);
+            }
+            if i > 0 {
+                run(&[
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    &format!("merge into {branch}"),
+                    "a",
+                ]);
+            }
+            run(&["tag", &format!("t{branch}"), "HEAD~1"]);
+        }
+        run(&["update-ref", "refs/remotes/origin/x", "b~2"]);
+        run(&["checkout", "-q", "--detach", "c~1"]);
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        for graph_file in [false, true] {
+            if graph_file {
+                run(&["commit-graph", "write", "--reachable"]);
+            }
+            for first_parent_only in [false, true] {
+                let opts = LogOptions {
+                    first_parent_only,
+                    include_remotes: true,
+                    ..LogOptions::default()
+                };
+                let mut ours = Vec::new();
+                repo.walk_graph(&opts, |id, _| {
+                    ours.push(id.to_string());
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                let mut args = vec![
+                    "log",
+                    "--format=%H",
+                    "--branches",
+                    "--remotes",
+                    "--tags",
+                    "HEAD",
+                ];
+                if first_parent_only {
+                    args.push("--first-parent");
+                }
+                let want: Vec<String> = run(&args).lines().map(str::to_owned).collect();
+                assert_eq!(
+                    ours, want,
+                    "graph_file={graph_file} first_parent={first_parent_only}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn walk_graph_matches_walk_log() {

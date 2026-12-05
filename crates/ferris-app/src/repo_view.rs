@@ -94,6 +94,18 @@ pub enum Screen {
     Settings,
 }
 
+impl RepoView {
+    /// A dialog is open over this tab: closing the tab under it would
+    /// drop what it is asking (a discard to confirm, a sign-in).
+    pub fn has_dialog(&self) -> bool {
+        self.confirm.is_some()
+            || self.op_dialog.is_some()
+            || self.rebase_dialog.is_some()
+            || self.repo_settings.is_some()
+            || self.asker.is_open()
+    }
+}
+
 pub struct RepoView {
     path: PathBuf,
     screen: Screen,

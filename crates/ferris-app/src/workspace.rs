@@ -228,6 +228,17 @@ impl Workspace {
     }
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘W with a dialog open closes nothing: Esc or the dialog's own
+        // buttons answer it first.
+        let busy = self.clone.is_some()
+            || (!self.start_open
+                && self
+                    .repos
+                    .get(self.active)
+                    .is_some_and(|r| r.read(cx).has_dialog()));
+        if busy {
+            return;
+        }
         if self.start_open {
             self.start_open = false;
         } else if self.active < self.repos.len() {

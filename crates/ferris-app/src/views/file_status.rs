@@ -253,6 +253,10 @@ pub struct FileStatusView {
     /// `None` when git has no diff for it (a nested repository, or a file
     /// gone since the status): asked once, not again until the next status.
     untracked_diffs: HashMap<PathBuf, Option<Arc<FileDiff>>>,
+    /// Untracked files whose diff was asked for since the last status, so
+    /// each is read once per refresh. Until it arrives the old diff stays
+    /// on screen, rather than a blank pane on every refresh.
+    untracked_asked: HashSet<PathBuf>,
     staged_list: Entity<VirtualList>,
     unstaged_list: Entity<VirtualList>,
     diff: Entity<DiffView>,
@@ -344,6 +348,7 @@ impl FileStatusView {
             staged_diffs: Rc::default(),
             unstaged_diffs: Rc::default(),
             untracked_diffs: HashMap::new(),
+            untracked_asked: HashSet::new(),
             staged_list,
             unstaged_list,
             diff,
@@ -414,8 +419,16 @@ impl FileStatusView {
         self.loaded = true;
         self.staged = Rc::new(staged);
         self.unstaged = Rc::new(unstaged);
-        // Untracked contents may have changed with the status.
-        self.untracked_diffs.clear();
+        // Untracked contents may have changed with the status: read them
+        // again when shown. Files no longer untracked go.
+        let untracked: HashSet<&Path> = status
+            .iter()
+            .filter(|e| e.worktree == FileState::Untracked)
+            .map(|e| e.path.as_path())
+            .collect();
+        self.untracked_diffs
+            .retain(|p, _| untracked.contains(p.as_path()));
+        self.untracked_asked.clear();
         self.rebuild(keep, cx);
         self.push_target(cx);
         self.load_lfs(cx);
@@ -949,15 +962,12 @@ impl FileStatusView {
                 match side {
                     Side::Staged => self.staged_diffs.get(&item.path).cloned(),
                     Side::Unstaged if item.state == FileState::Untracked => {
-                        match self.untracked_diffs.get(&item.path) {
-                            Some(found) => found.clone(),
-                            None => {
-                                cx.emit(FileStatusEvent::LoadDiff(DiffSpec::Unstaged {
-                                    path: Some(item.path.clone()),
-                                }));
-                                None
-                            }
+                        if self.untracked_asked.insert(item.path.clone()) {
+                            cx.emit(FileStatusEvent::LoadDiff(DiffSpec::Unstaged {
+                                path: Some(item.path.clone()),
+                            }));
                         }
+                        self.untracked_diffs.get(&item.path).cloned().flatten()
                     }
                     Side::Unstaged => self.unstaged_diffs.get(&item.path).cloned(),
                 }
@@ -1970,6 +1980,55 @@ mod tests {
 
         std::fs::write(fx.path().join("both_modified.txt"), "fixed\n").unwrap();
         assert_eq!(show(cx).unwrap().1, Some(Vec::new()), "no markers left");
+    }
+
+    /// A status refresh keeps an untracked file's diff on screen while it
+    /// is read again (once), rather than blanking the pane each time.
+    #[gpui_kit::test]
+    fn an_untracked_diff_stays_shown_across_a_refresh(cx: &mut TestAppContext) {
+        let status = [entry("new.txt", FileState::Untracked, FileState::Untracked)];
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileStatusView::new(PathBuf::new(), Arc::new(|_| Ok(Vec::new())), cx)
+        });
+        let loads = Rc::new(RefCell::new(0));
+        let count = loads.clone();
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&view, move |_, e: &FileStatusEvent, _| {
+                if let FileStatusEvent::LoadDiff(ferris_core::DiffSpec::Unstaged {
+                    path: Some(_),
+                }) = e
+                {
+                    *count.borrow_mut() += 1;
+                }
+            })
+        });
+        let shown =
+            |cx: &mut VisualTestContext| view.read_with(cx, |v, cx| v.diff.read(cx).file.is_some());
+        view.update(cx, |v, cx| {
+            v.set_status(&status, cx);
+            v.unstaged_list.update(cx, |l, cx| l.select(0, cx));
+            v.take_selection(super::Side::Unstaged, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(*loads.borrow(), 1);
+        let spec = ferris_core::DiffSpec::Unstaged {
+            path: Some("new.txt".into()),
+        };
+        let diff = crate::views::diff_view::tests::two_hunks();
+        view.update(cx, |v, cx| {
+            v.set_diffs(&spec, std::slice::from_ref(&diff), cx)
+        });
+        assert!(shown(cx));
+
+        view.update(cx, |v, cx| v.set_status(&status, cx));
+        cx.run_until_parked();
+        assert!(shown(cx), "the old diff stays while the new one loads");
+        assert_eq!(*loads.borrow(), 2, "read again once");
+        view.update(cx, |v, cx| {
+            v.set_diffs(&spec, std::slice::from_ref(&diff), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(*loads.borrow(), 2, "and not again");
     }
 
     /// Stage all leaves conflicted files to Mark Resolved, and Unstage all

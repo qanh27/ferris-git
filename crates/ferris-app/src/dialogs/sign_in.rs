@@ -377,6 +377,11 @@ struct OpenPrompt {
 }
 
 impl Asker {
+    /// A sign-in prompt is on screen.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
+    }
+
     /// Start listening. The returned config goes into the `GitEnv` that runs
     /// this tab's git; `None` when the server can't start (git then fails
     /// with the auth banner instead of asking).
