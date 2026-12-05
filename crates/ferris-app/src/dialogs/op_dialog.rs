@@ -436,13 +436,13 @@ fn name_problem(name: &str, existing: &[String], noun: &str) -> Option<String> {
     if name.starts_with('-') || name.chars().any(char::is_whitespace) {
         return Some("Names can't start with '-' or contain spaces".to_owned());
     }
+    // As `git check-ref-format`: each /-separated part too.
     let bad = name.contains("..")
         || name.contains("@{")
-        || name.ends_with('/')
-        || name.ends_with(".lock")
         || name.ends_with('.')
-        || name.starts_with('/')
-        || name.contains("//")
+        || name
+            .split('/')
+            .any(|part| part.is_empty() || part.starts_with('.') || part.ends_with(".lock"))
         || name
             .chars()
             .any(|c| c.is_control() || "~^:?*[\\".contains(c));
@@ -1520,8 +1520,34 @@ mod tests {
             build(&kind, "-x", &opts, 0),
             Err(Some("Names can't start with '-' or contain spaces".into()))
         );
-        for bad in ["a..b", "a~1", "x.lock", "a:b", "end/"] {
-            assert!(name_problem(bad, &[], "branch").is_some(), "{bad}");
+        // Agree with git itself on the edge cases.
+        for name in [
+            "a..b",
+            "a~1",
+            "x.lock",
+            "a:b",
+            "end/",
+            "feature/.wip",
+            ".hidden",
+            "foo.lock/bar",
+            "@",
+            "a//b",
+            "/a",
+            "a.",
+            "feature/login",
+            "v1.2",
+            "a@b",
+            "fix/a.b",
+            "x/y.lock2",
+            "é/ü",
+            "a/b/c",
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["check-ref-format", &format!("refs/heads/{name}")])
+                .status()
+                .unwrap()
+                .success();
+            assert_eq!(name_problem(name, &[], "branch").is_none(), ok, "{name}");
         }
         assert_eq!(
             build(&kind, " feature/login ", &opts, 0),

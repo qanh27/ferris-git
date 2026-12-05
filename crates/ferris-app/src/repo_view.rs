@@ -1595,7 +1595,13 @@ impl RepoView {
                 self.confirm_then(dialog, Pending::Discard(what), cx);
             }
             FileAction::Stage(path) => self.service.run_op(GitOp::Stage { paths: vec![path] }),
-            FileAction::Unstage(path) => self.service.run_op(GitOp::Unstage { paths: vec![path] }),
+            FileAction::Unstage(path) => {
+                // A staged rename unstages both of its paths; the new one
+                // alone would leave the old path's deletion staged.
+                let from = self.file_status.read(cx).staged_rename_source(&path);
+                let paths = std::iter::once(path).chain(from).collect();
+                self.service.run_op(GitOp::Unstage { paths });
+            }
             FileAction::Discard(path, untracked) => {
                 let (tracked, untracked) = if untracked {
                     (vec![], vec![path])
@@ -2464,8 +2470,9 @@ impl RepoView {
                 match job {
                     "history" => self.history_error = Some(error),
                     // Background fetches fail quietly (offline, say); a
-                    // fetch the user asks for reports in the banner.
-                    "auto-fetch" => {}
+                    // fetch the user asks for reports in the banner. A
+                    // login it asked for failed: never save it.
+                    "auto-fetch" => self.asker.forget_login(),
                     // A commit's details; a working-tree diff ("working
                     // diff") goes in the banner below.
                     "commit" | "diff" => self.detail_error = Some(error),
