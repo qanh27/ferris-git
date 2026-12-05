@@ -1789,6 +1789,27 @@ impl RepoView {
         .detach();
     }
 
+    /// Ask where to save `commit`'s files; the name's extension picks the
+    /// format (.zip, .tar.gz or .tar).
+    pub fn archive(&mut self, commit: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = self.path().file_name().map_or_else(
+            || "archive".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let suggested = format!("{repo}-{}.zip", commit.to_hex_with_len(7));
+        let chosen = cx.prompt_for_new_path(self.path(), Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = chosen.await else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                this.service.run_op(GitOp::Archive { commit, dest })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// Pick a patch file, then ask how to apply it.
     pub fn apply_patch_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let chosen = cx.prompt_for_paths(PathPromptOptions {

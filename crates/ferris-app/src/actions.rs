@@ -298,6 +298,13 @@ pub struct RunCustomAction {
     pub file: Option<std::path::PathBuf>,
 }
 
+/// Save a commit's files as a .zip or .tar.gz.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ArchiveCommit {
+    pub id: String,
+}
+
 /// Save a commit as a patch file.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]

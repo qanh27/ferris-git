@@ -820,6 +820,12 @@ impl Render for Workspace {
                 let name = format!("{}.patch", tip.to_hex_with_len(7));
                 repo.update(cx, |repo, cx| repo.create_patch(source, name, w, cx));
             }))
+            .on_action(cx.listener(|this, a: &actions::ArchiveCommit, w, cx| {
+                let (Some(commit), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) else {
+                    return;
+                };
+                repo.update(cx, |repo, cx| repo.archive(commit, w, cx));
+            }))
             .on_action(cx.listener(|this, _: &actions::CreateChangesPatch, w, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     let source = ferris_service::PatchSource::WorkingCopy;

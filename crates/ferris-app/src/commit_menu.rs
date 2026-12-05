@@ -5,8 +5,8 @@ use ferris_core::Oid;
 use ferris_service::ResetMode;
 
 use crate::actions::{
-    BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, CreateCommitPatch,
-    RebaseInteractively, RebaseOnto, ResetHere, RevertCommit, TagHere,
+    ArchiveCommit, BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText,
+    CreateCommitPatch, RebaseInteractively, RebaseOnto, ResetHere, RevertCommit, TagHere,
 };
 use crate::side_menu::{Entry, item};
 
@@ -92,6 +92,7 @@ pub fn entries(t: &Target) -> Vec<Entry> {
             item("Create Patch…", CreateCommitPatch { id: id.clone() }),
             t.is_merge,
         ),
+        item("Archive…", ArchiveCommit { id: id.clone() }),
         item("Copy SHA", CopyText { text: id.clone() }),
         item("Copy Message", CopyMessage { id }),
     ]
@@ -147,6 +148,7 @@ mod tests {
                 "Reset main to Here, Discard Changes…",
                 "—",
                 "Create Patch…",
+                "Archive…",
                 "Copy SHA",
                 "Copy Message",
             ]

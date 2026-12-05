@@ -138,6 +138,12 @@ pub enum GitOp {
         source: PatchSource,
         dest: PathBuf,
     },
+    /// Save `commit`'s files as an archive (`dest`, absolute); the format
+    /// comes from its extension: .zip, .tar.gz (.tgz) or .tar.
+    Archive {
+        commit: Oid,
+        dest: PathBuf,
+    },
     /// Apply a patch file (`file`, absolute).
     ApplyPatchFile {
         file: PathBuf,
@@ -759,6 +765,14 @@ impl GitOp {
                     "Finish {branch}: merge it into {production} and {development}, and delete it"
                 ),
             },
+            GitOp::Archive { commit, dest } => format!(
+                "Save {}'s files as {}",
+                commit.to_hex_with_len(7),
+                dest.file_name().map_or_else(
+                    || dest.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            ),
             GitOp::LfsTrack { pattern } => format!("Track {pattern} with LFS"),
             GitOp::LfsUntrack { pattern } => format!("Stop tracking {pattern} with LFS"),
             GitOp::LfsPull => "Download LFS files".to_owned(),
@@ -1256,6 +1270,21 @@ impl GitOp {
                 args.push(file.as_os_str().to_owned());
                 (args, None)
             }
+            GitOp::Archive { commit, dest } => {
+                let (format, folder) = archive_format(dest).unwrap_or(("zip", String::new()));
+                let mut args: Vec<OsString> = vec![
+                    "archive".into(),
+                    format!("--format={format}").into(),
+                    format!("--prefix={folder}/").into(),
+                    "-o".into(),
+                    dest.as_os_str().to_owned(),
+                    commit.to_string().into(),
+                ];
+                if folder.is_empty() {
+                    args.remove(2);
+                }
+                (args, None)
+            }
             GitOp::FlowStart { branch, base, .. } => {
                 (plain(&["checkout", "-b", branch, base]), None)
             }
@@ -1619,6 +1648,21 @@ impl Repository {
         if let GitOp::CreatePatch { dest, .. } = op {
             return self.create_patch(op, dest, ctx);
         }
+        if let GitOp::Archive { dest, .. } = op {
+            let problem = if !dest.is_absolute() {
+                Some("the archive's path must be absolute".to_owned())
+            } else if archive_format(dest).is_none() {
+                Some("save it as .zip, .tar.gz or .tar".to_owned())
+            } else {
+                None
+            };
+            if let Some(stderr) = problem {
+                return Err(GitError::Other {
+                    command: op.command_line(),
+                    stderr,
+                });
+            }
+        }
         if let GitOp::ApplyPatchFile { file, .. } = op
             && !file.is_absolute()
         {
@@ -1942,6 +1986,23 @@ impl Repository {
     }
 }
 
+/// `git archive`'s format for `dest`'s extension, and the folder the files
+/// go in (the file's name without it); `None` for another extension.
+fn archive_format(dest: &Path) -> Option<(&'static str, String)> {
+    let name = dest.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let (format, ext) = [
+        ("tar.gz", ".tar.gz"),
+        ("tgz", ".tgz"),
+        ("zip", ".zip"),
+        ("tar", ".tar"),
+    ]
+    .into_iter()
+    .find(|(_, ext)| lower.ends_with(ext))?;
+    let folder = name[..name.len() - ext.len()].to_owned();
+    Some((format, folder))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2190,6 +2251,10 @@ mod tests {
             GitOp::ApplyPatchFile {
                 file: "/tmp/wip.patch".into(),
                 to: PatchDestination::Staged,
+            },
+            GitOp::Archive {
+                commit: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+                dest: "/tmp/proj-1.0.tar.gz".into(),
             },
             GitOp::FlowInit {
                 production: "main".into(),
@@ -4253,6 +4318,52 @@ done
             fx.git(&["rev-parse", &main])
         );
         assert_eq!(fx.git(&["branch", "--list", "release/1.0"]), "");
+    }
+
+    #[test]
+    fn archives_hold_a_commits_files_in_a_folder() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let head = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let tgz = dir.path().join("proj-1.0.tar.gz");
+        run(
+            &repo,
+            GitOp::Archive {
+                commit: head,
+                dest: tgz.clone(),
+            },
+        );
+        let listed = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&tgz)
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            listed.lines().any(|l| l == "proj-1.0/file1.txt"),
+            "{listed}"
+        );
+        let zip = dir.path().join("Proj.ZIP");
+        run(
+            &repo,
+            GitOp::Archive {
+                commit: head,
+                dest: zip.clone(),
+            },
+        );
+        assert_eq!(&std::fs::read(&zip).unwrap()[..2], b"PK");
+        let err = repo
+            .run_op(
+                &GitOp::Archive {
+                    commit: head,
+                    dest: dir.path().join("proj.rar"),
+                },
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(".zip, .tar.gz or .tar"), "{err}");
+        assert!(!dir.path().join("proj.rar").exists());
     }
 
     #[test]
