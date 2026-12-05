@@ -113,7 +113,6 @@ impl RepoView {
         self.confirm.is_some()
             || self.op_dialog.is_some()
             || self.rebase_dialog.is_some()
-            || self.repo_settings.is_some()
             || self.asker.is_open()
     }
 }
@@ -129,6 +128,9 @@ pub struct RepoView {
     /// The open confirm dialog, the discard it guards, and whether it still
     /// needs focus (it opens outside a render).
     confirm: Option<(Entity<ConfirmDialog>, Pending, bool, Subscription)>,
+    /// Confirms asked while one was open (a checkout blocked behind a
+    /// queued discard, say): shown in turn, never in its place.
+    confirm_queue: std::collections::VecDeque<(Entity<ConfirmDialog>, Pending)>,
     /// The open toolbar dialog (Pull, Push, New branch, Stash), and whether
     /// it still needs focus.
     op_dialog: Option<(Entity<OpDialog>, bool, Subscription)>,
@@ -394,6 +396,7 @@ impl RepoView {
                 show_pending: screen == Screen::FileStatus,
                 status_loaded: false,
                 confirm: None,
+                confirm_queue: Default::default(),
                 banner: None,
                 dev_restored: false,
                 dev_opened: false,
@@ -538,6 +541,10 @@ impl RepoView {
         pending: Pending,
         cx: &mut Context<Self>,
     ) {
+        if self.confirm.is_some() {
+            self.confirm_queue.push_back((dialog, pending));
+            return;
+        }
         let sub = cx.subscribe(&dialog, |this, _, event: &ConfirmEvent, cx| {
             let Some((_, pending, _, _)) = this.confirm.take() else {
                 return;
@@ -546,6 +553,13 @@ impl RepoView {
                 // Back to the file lists.
                 this.show_pending = this.screen == Screen::FileStatus;
             }
+            if *event != ConfirmEvent::Confirmed
+                && matches!(pending, Pending::Discard(Discard::Lines(_)))
+            {
+                // Nothing changed: the diff's lines can be used again.
+                this.file_status
+                    .update(cx, |v, cx| v.diff_still_current(cx));
+            }
             if *event == ConfirmEvent::Confirmed {
                 match pending {
                     Pending::Discard(what) => this.service.discard(what),
@@ -553,6 +567,9 @@ impl RepoView {
                     Pending::ForcePush(op) => this.start(op, cx),
                     Pending::Run(op) => this.service.run_op(op),
                 }
+            }
+            if let Some((next, pending)) = this.confirm_queue.pop_front() {
+                this.confirm_then(next, pending, cx);
             }
             cx.notify();
         });
@@ -2321,7 +2338,14 @@ impl RepoView {
 
     /// The context menu of the selected commit's file `ix`.
     fn file_menu(&self, ix: usize, cx: &App) -> Vec<crate::menus::side_menu::Entry> {
-        let (Some(detail), Some(diff)) = (self.detail.as_ref(), self.diffs.get(ix)) else {
+        // The details of the commit whose files are listed: until a newly
+        // selected commit's details arrive, the old ones would pair its
+        // files with the wrong commit.
+        let detail = self
+            .detail
+            .as_ref()
+            .filter(|d| Some(d.summary.id) == self.selected);
+        let (Some(detail), Some(diff)) = (detail, self.diffs.get(ix)) else {
             return Vec::new();
         };
         let Some(path) = diff.path() else {
@@ -2572,6 +2596,11 @@ impl RepoView {
                 tracing::error!("{job} failed: {error}");
                 if job == "op" {
                     self.op_failed(op.as_ref(), cx);
+                }
+                // A line stage or discard that failed changed nothing.
+                if matches!(job, "op" | "discard") {
+                    self.file_status
+                        .update(cx, |v, cx| v.diff_still_current(cx));
                 }
                 match job {
                     "history" => self.history_error = Some(error),
@@ -2998,7 +3027,7 @@ impl Render for RepoView {
         let service = &self.service;
         let sign_in = self.asker.overlay(
             |v: &mut Self| &mut v.asker,
-            || service.credential_helper(),
+            |url| service.credential_helper(url),
             window,
             cx,
         );

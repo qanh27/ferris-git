@@ -2,8 +2,6 @@ use ferris_core::{
     CommitDetail, CommitSummary, DiffSpec, FileChange, GitError, Oid, RepoSettings, Result,
 };
 
-use crate::read::diff::describe;
-
 use crate::read::log::{signature, to_parents};
 use crate::repository::Repository;
 
@@ -162,9 +160,8 @@ impl Repository {
         };
 
         let mut files: Vec<FileChange> = self
-            .changes(&repo, &DiffSpec::Commit(id))?
+            .described_changes(&repo, &DiffSpec::Commit(id))?
             .into_iter()
-            .filter_map(describe)
             .map(|d| FileChange {
                 path: d.path(),
                 status: d.status,

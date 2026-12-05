@@ -152,6 +152,7 @@ impl Workspace {
                 }
                 Err(err) => {
                     tracing::warn!("could not reopen {}: {err:#}", path.display());
+                    this.state.keep_recent(path);
                     this.error.get_or_insert_with(|| open_problem(path, &err));
                 }
             }
@@ -277,6 +278,12 @@ impl Workspace {
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        // A tab asking something isn't closed: show it, so its dialog is
+        // seen, instead.
+        if self.repos.get(ix).is_some_and(|r| r.read(cx).has_dialog()) {
+            self.switch_to(ix, window, cx);
+            return;
+        }
         self.start_open = false;
         self.active = ix;
         self.close_active(window, cx);
@@ -295,11 +302,17 @@ impl Workspace {
                 return;
             };
             this.update_in(cx, |this, window, cx| {
-                if let (Some(from), Some(to)) = (&relocate, paths.first()) {
-                    this.state.relocate(from, to);
-                }
+                let relocated = relocate.zip(paths.first().cloned());
                 for path in paths {
                     this.open_path(path, window, cx);
+                }
+                // Only once the chosen folder opened: a wrong pick
+                // leaves the entry as it was.
+                if let Some((from, to)) = relocated
+                    && this.repos.iter().any(|r| same_path(r.read(cx).path(), &to))
+                {
+                    this.state.relocate(&from, &to);
+                    this.persist(cx);
                 }
             })
             .ok();

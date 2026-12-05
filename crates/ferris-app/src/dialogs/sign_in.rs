@@ -461,7 +461,7 @@ impl Asker {
     pub fn overlay<V: 'static>(
         &mut self,
         get: fn(&mut V) -> &mut Asker,
-        helper: impl FnOnce() -> Option<String>,
+        helper: impl FnOnce(Option<&str>) -> Option<String>,
         window: &mut Window,
         cx: &mut Context<V>,
     ) -> Option<Entity<SignIn>> {
@@ -481,7 +481,10 @@ impl Asker {
         if self.open.is_none()
             && let Some((prompt, reply)) = self.queue.pop_front()
         {
-            let helper = (prompt.kind == PromptKind::Password).then(helper).flatten();
+            // The helper git uses for the URL asked about.
+            let helper = (prompt.kind == PromptKind::Password)
+                .then(|| helper(prompt_url(&prompt.text)))
+                .flatten();
             let dialog = cx.new(|cx| SignIn::new(prompt.clone(), helper, window, cx));
             let sub = cx.subscribe(&dialog, move |v, _, event: &SignInEvent, cx| {
                 let SignInEvent::Answer { reply, save } = event;

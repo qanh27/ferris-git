@@ -69,6 +69,9 @@ fn options(
             "A folder with files is already at that path".to_owned(),
         ));
     }
+    if std::fs::metadata(&into).is_ok_and(|m| !m.is_dir()) {
+        return Err(Some("A file is already at that path".to_owned()));
+    }
     Ok(CloneOptions {
         url: url.to_owned(),
         into,
@@ -374,10 +377,10 @@ impl Render for CloneDialog {
         let git = crate::settings::get(cx).git_path.clone();
         let sign_in = self.asker.overlay(
             |v: &mut Self| &mut v.asker,
-            move || {
+            move |url| {
                 GitEnv::detect_with(git.as_deref())
                     .ok()
-                    .and_then(|env| helper_in(&env, &base).ok().flatten())
+                    .and_then(|env| helper_in(&env, &base, url).ok().flatten())
             },
             window,
             cx,
@@ -589,6 +592,11 @@ mod tests {
         assert_eq!(
             options("https://h/r.git", &busy.display().to_string(), "", false),
             Err(Some("A folder with files is already at that path".into()))
+        );
+        let file = busy.join("f");
+        assert_eq!(
+            options("https://h/r.git", &file.display().to_string(), "", false),
+            Err(Some("A file is already at that path".into()))
         );
         let _ = std::fs::remove_dir_all(&busy);
         let ok = options(" https://h/r.git ", "/tmp/new-place", " dev ", true).unwrap();

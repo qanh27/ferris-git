@@ -736,11 +736,21 @@ fn with_hidden_credentials(edited: &str, original: &str) -> String {
         let at = url[start..end].rfind('@')?;
         Some((start, start + at))
     };
-    match (userinfo(edited), userinfo(original)) {
+    let out = match (userinfo(edited), userinfo(original)) {
         (Some((s, e)), Some((os, oe))) if &edited[s..e] == "***" => {
             format!("{}{}{}", &edited[..s], &original[os..oe], &edited[e..])
         }
         _ => edited.to_owned(),
+    };
+    // Secret query values (`?token=***`) are masked too: a query left
+    // exactly as shown keeps the real values.
+    let query = |url: &str| url.split_once('?').map(|(_, q)| q.to_owned());
+    let shown = ferris_core::redact(original);
+    match (out.split_once('?'), query(original), query(&shown)) {
+        (Some((base, typed)), Some(real), Some(masked)) if typed == masked && typed != real => {
+            format!("{base}?{real}")
+        }
+        _ => out,
     }
 }
 
@@ -757,6 +767,16 @@ mod tests {
             super::with_hidden_credentials("https://me@other/b.git", original),
             "https://me@other/b.git",
             "new credentials typed in are kept"
+        );
+        let original = "https://host/a.git?token=SECRET&x=1";
+        assert_eq!(
+            super::with_hidden_credentials("https://host/b.git?token=***&x=1", original),
+            "https://host/b.git?token=SECRET&x=1",
+            "a masked query keeps its secret"
+        );
+        assert_eq!(
+            super::with_hidden_credentials("https://host/b.git?token=new", original),
+            "https://host/b.git?token=new"
         );
         assert_eq!(
             super::with_hidden_credentials("git@host:b.git", original),

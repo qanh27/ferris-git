@@ -158,18 +158,25 @@ struct Inner {
     /// from.
     staged_diff_latest: Latest,
     unstaged_diff_latest: Latest,
+    /// The same, per spec, for every other diff (a commit's, a compare, one
+    /// file's): asked again with new options, the older answer can finish
+    /// last.
+    other_diffs: SpecLatest,
     refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
     /// The user's last network op, from when it is asked for: Cancel stops
     /// it even while it waits behind another write.
-    queued_cancel: Mutex<Option<CancelToken>>,
+    queued_cancel: Mutex<Vec<CancelToken>>,
     /// Taken as Clean until read.
     state: Mutex<RepoState>,
     /// Writes queued or running; auto-fetch waits until there are none.
     writes_pending: AtomicUsize,
-    /// Shut down: no more auto-fetches.
+    /// Shut down: no more auto-fetches or reloads.
     closed: std::sync::atomic::AtomicBool,
+    /// The watcher runs, and reloads refs and history when writes change
+    /// them; without it, each write reloads them itself.
+    watching: std::sync::atomic::AtomicBool,
     auto_fetch: Mutex<autofetch::AutoFetch>,
 }
 
@@ -204,11 +211,13 @@ impl RepoService {
             status_latest: Latest::default(),
             staged_diff_latest: Latest::default(),
             unstaged_diff_latest: Latest::default(),
+            other_diffs: SpecLatest::default(),
             refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
             closed: std::sync::atomic::AtomicBool::new(false),
+            watching: std::sync::atomic::AtomicBool::new(false),
             job_cancel: Mutex::new(None),
-            queued_cancel: Mutex::new(None),
+            queued_cancel: Mutex::new(Vec::new()),
             state: Mutex::new(RepoState::Clean),
             auto_fetch: Mutex::new(autofetch::AutoFetch::new(
                 Some(AUTO_FETCH_EVERY),
@@ -333,7 +342,10 @@ impl RepoService {
             }
         }
         // Numbered when asked for, not when the pool gets to it.
-        let generation = latest(&self.inner, &spec).map(Latest::begin);
+        let generation = match latest(&self.inner, &spec) {
+            Some(latest) => latest.begin(),
+            None => self.inner.other_diffs.begin(),
+        };
         run(&self.inner, job, move |inner| {
             let files = inner.repo.diff(&spec, &opts)?;
             let send = || {
@@ -342,9 +354,9 @@ impl RepoService {
                     files: Arc::new(files),
                 })
             };
-            match (latest(inner, &spec), generation) {
-                (Some(latest), Some(g)) => latest.publish(g, send),
-                _ => send(),
+            match latest(inner, &spec) {
+                Some(latest) => latest.publish(generation, send),
+                None => inner.other_diffs.publish(&spec, generation, send),
             }
             Ok(())
         });
@@ -355,11 +367,7 @@ impl RepoService {
     pub fn run_op(&self, op: GitOp) {
         tracing::info!("op: {}", op.command_line());
         let named = op.clone();
-        let queued = op.is_network().then(|| {
-            let token = CancelToken::new();
-            *self.inner.queued_cancel.lock() = Some(token.clone());
-            token
-        });
+        let queued = op.is_network().then(|| queue_cancellable(&self.inner));
         run_write_for(&self.inner, "op", Some(named), move |inner| {
             // A reset backs up what it would lose and reports where it was.
             if let GitOp::Reset { target, mode } = op {
@@ -399,10 +407,7 @@ impl RepoService {
                     let _ = events.send(Event::Progress(reported.clone(), p));
                 })),
                 cancel: match queued {
-                    Some(token) => {
-                        *inner.job_cancel.lock() = Some(token.clone());
-                        token
-                    }
+                    Some(token) => start_cancellable(inner, token),
                     None => cancellable(inner),
                 },
             };
@@ -448,8 +453,8 @@ impl RepoService {
     }
 
     /// The credential helper git uses for this repository, if any.
-    pub fn credential_helper(&self) -> Option<String> {
-        self.inner.repo.credential_helper().ok().flatten()
+    pub fn credential_helper(&self, url: Option<&str>) -> Option<String> {
+        self.inner.repo.credential_helper(url).ok().flatten()
     }
 
     /// Save a login to the Keychain, after the op that asked for it worked.
@@ -480,10 +485,11 @@ impl RepoService {
     /// Cancel the user's network op, queued or running, and whatever
     /// network job runs now (an auto-fetch it waits behind, say).
     pub fn cancel_job(&self) {
-        for slot in [&self.inner.queued_cancel, &self.inner.job_cancel] {
-            if let Some(cancel) = slot.lock().as_ref() {
-                cancel.cancel();
-            }
+        for cancel in self.inner.queued_cancel.lock().iter() {
+            cancel.cancel();
+        }
+        if let Some(cancel) = self.inner.job_cancel.lock().as_ref() {
+            cancel.cancel();
         }
     }
 
@@ -531,10 +537,13 @@ impl RepoService {
             // Cancellable like any fetch: a stalled one would otherwise hold
             // up every write queued behind it. Quiet: no progress, and its
             // own event, so the app doesn't take it for the user's write.
+            // Reachable from the moment it is queued, so a cancel or a shut
+            // down before it starts stops it too.
+            let queued = queue_cancellable(&self.inner);
             run_write(&self.inner, "auto-fetch", move |inner| {
                 let ctx = OpContext {
                     progress: None,
-                    cancel: cancellable(inner),
+                    cancel: start_cancellable(inner, queued),
                 };
                 let result = inner.repo.run_op(&op, &ctx);
                 *inner.job_cancel.lock() = None;
@@ -665,7 +674,11 @@ impl RepoService {
     + Sync
     + 'static {
         let inner = self.inner.clone();
-        move |mode, text| inner.repo.search(mode, text)
+        // Searched where History looks, remotes only when it shows them.
+        move |mode, text| {
+            let remotes = inner.history_opts.lock().include_remotes;
+            inner.repo.search(mode, text, remotes)
+        }
     }
 
     /// Which of the given paths git sends through LFS, from any thread.
@@ -770,6 +783,7 @@ impl RepoService {
                 }
             },
         )?);
+        self.inner.watching.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -777,6 +791,21 @@ impl RepoService {
     fn run(&self, job: &'static str, f: impl FnOnce(&Inner) -> Result<()> + Send + 'static) {
         run(&self.inner, job, f);
     }
+}
+
+/// A token for a network op being queued, which `cancel_job` reaches
+/// while it waits.
+fn queue_cancellable(inner: &Inner) -> CancelToken {
+    let token = CancelToken::new();
+    inner.queued_cancel.lock().push(token.clone());
+    token
+}
+
+/// The queued op starts: its token moves to the running job's slot.
+fn start_cancellable(inner: &Inner, token: CancelToken) -> CancelToken {
+    inner.queued_cancel.lock().retain(|t| !t.same(&token));
+    *inner.job_cancel.lock() = Some(token.clone());
+    token
 }
 
 /// A new cancel token that `cancel_job` reaches.
@@ -819,6 +848,9 @@ fn check_state(inner: &Inner) -> Result<()> {
 }
 
 fn reload_refs(inner: &Arc<Inner>) {
+    if inner.closed.load(Ordering::SeqCst) {
+        return;
+    }
     run(inner, "refs", |inner| {
         // Refs reload after every write and on every watcher change, so two
         // can overlap: without this an older read could land last.
@@ -861,6 +893,11 @@ fn reload_refs(inner: &Arc<Inner>) {
 
 /// Walk the history again with `opts`, or with the saved filter (`None`).
 fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
+    // A closed tab kept while its writes finish: a new walk would undo
+    // the cancel `shut_down` made, for rows no one sees.
+    if inner.closed.load(Ordering::SeqCst) {
+        return;
+    }
     // Numbered and saved together, so the saved filter is the newest walk's.
     let (opts, generation) = {
         let mut saved = inner.history_opts.lock();
@@ -884,7 +921,7 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
             let read = inner.repo.summaries(ids);
             inner.row_texts.lock().prefill(&read);
         };
-        inner.repo.walk_graph(&opts, |id, parents| {
+        let walked = inner.repo.walk_graph(&opts, |id, parents| {
             if !current() {
                 return ControlFlow::Break(());
             }
@@ -899,7 +936,14 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
                 inner.publish_history(generation, page);
             }
             ControlFlow::Continue(())
-        })?;
+        });
+        match walked {
+            Ok(()) => {}
+            // Refs moved under a walk a newer one replaces (a gc, a prune):
+            // its error is about a list no one will see.
+            Err(_) if !current() => return Ok(()),
+            Err(err) => return Err(err),
+        }
         if first.len() < PREFILL_ROWS {
             prefill(&first);
         }
@@ -954,6 +998,7 @@ fn run_write_for(
     f: impl FnOnce(&Inner) -> Result<()> + Send + 'static,
 ) {
     inner.writes_pending.fetch_add(1, Ordering::SeqCst);
+    let shared = inner.clone();
     spawn(&inner.writes, inner, job, move |inner| {
         // Counted down however the job ends, panics included.
         let pending = Pending(&inner.writes_pending);
@@ -1000,6 +1045,13 @@ fn run_write_for(
                 command: None,
             });
         }
+        // Not watching (it failed to start): nothing else would show what
+        // the write did to branches, history or the repository's state.
+        if !inner.watching.load(Ordering::SeqCst) {
+            reload_refs(&shared);
+            reload_history(&shared, None);
+            run(&shared, "state", check_state);
+        }
         result
     });
 }
@@ -1040,6 +1092,38 @@ impl Latest {
     }
 }
 
+/// [`Latest`] for many specs: numbers from one counter, the newest
+/// published kept per spec (for the few most recent ones).
+#[derive(Default)]
+struct SpecLatest {
+    next: AtomicU64,
+    published: Mutex<std::collections::VecDeque<(DiffSpec, u64)>>,
+}
+
+impl SpecLatest {
+    /// Specs remembered; an older one asked again simply publishes.
+    const KEPT: usize = 32;
+
+    fn begin(&self) -> u64 {
+        self.next.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    fn publish(&self, spec: &DiffSpec, generation: u64, publish: impl FnOnce()) {
+        let mut published = self.published.lock();
+        match published.iter_mut().find(|(s, _)| s == spec) {
+            Some((_, newest)) if generation < *newest => return,
+            Some((_, newest)) => *newest = generation,
+            None => {
+                if published.len() == Self::KEPT {
+                    published.pop_front();
+                }
+                published.push_back((spec.clone(), generation));
+            }
+        }
+        publish();
+    }
+}
+
 fn load_status(inner: &Inner) -> Result<()> {
     let generation = inner.status_latest.begin();
     let status = inner.repo.status()?;
@@ -1060,13 +1144,16 @@ fn publish_status(inner: &Inner, generation: u64, status: Vec<StatusEntry>) {
     });
 }
 
-/// The last git run since `started` that did not succeed.
+/// The last git run since `started` on this thread (the write's own, not a
+/// read running beside it) that did not succeed.
 fn failed_run_since(inner: &Inner, started: std::time::SystemTime) -> Option<CommandLogEntry> {
+    let here = std::thread::current().id();
     inner
         .repo
         .command_log()
         .into_iter()
         .rev()
+        .filter(|e| e.thread == Some(here))
         .take_while(|e| e.started >= started)
         .find(|e| e.exit_code != Some(0))
 }

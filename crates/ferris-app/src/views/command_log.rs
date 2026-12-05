@@ -303,6 +303,7 @@ mod tests {
             exit_code: exit,
             cancelled: false,
             output: output.into(),
+            thread: None,
         }
     }
 

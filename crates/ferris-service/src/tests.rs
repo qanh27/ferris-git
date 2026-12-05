@@ -22,7 +22,32 @@ fn service(fixture: &str) -> (ferris_testutil::Fixture, RepoService, Receiver<Ev
     let fx = ferris_testutil::fixture(fixture);
     let env = GitEnv::detect().unwrap();
     let (svc, rx) = RepoService::open(fx.path(), &env).unwrap();
+    // As if watching, without a watcher's events: writes then send only
+    // their own. (`unwatched_writes_reload_refs_and_history` covers the
+    // other case.)
+    svc.inner
+        .watching
+        .store(true, std::sync::atomic::Ordering::SeqCst);
     (fx, svc, rx)
+}
+
+/// With no watcher (it failed to start), a write reloads refs and
+/// history itself, or a commit would never show in the graph.
+#[test]
+fn unwatched_writes_reload_refs_and_history() {
+    let fx = ferris_testutil::fixture("linear");
+    let (svc, rx) = RepoService::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+    std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
+    svc.run_op(GitOp::Stage { paths: vec![] });
+    let (mut refs, mut history) = (false, false);
+    while !(refs && history) {
+        match next_event(&rx) {
+            Event::RefsChanged(_) => refs = true,
+            Event::HistoryChanged(s) if s.complete => history = true,
+            Event::JobFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
 }
 
 /// Wait for the history walk to finish; returns every snapshot received.
@@ -872,20 +897,25 @@ fn a_queued_fetch_can_be_cancelled() {
         remote: Some("origin".into()),
         prune: false,
     };
+    // A second one queued after it: the first's token isn't lost.
+    let second = GitOp::Fetch {
+        remote: Some("origin".into()),
+        prune: true,
+    };
     svc.run_op(fetch.clone());
+    svc.run_op(second.clone());
     svc.cancel_job();
     release.send(()).unwrap();
-    loop {
+    let mut cancelled = Vec::new();
+    while cancelled.len() < 2 {
         match rx.recv_timeout(WAIT).unwrap() {
-            Event::OpCancelled(op) => {
-                assert_eq!(op, fetch);
-                break;
-            }
-            Event::OpFinished(_) => panic!("the cancelled fetch ran"),
+            Event::OpCancelled(op) => cancelled.push(op),
+            Event::OpFinished(_) => panic!("a cancelled fetch ran"),
             Event::JobFailed { error, .. } => panic!("{error}"),
             _ => {}
         }
     }
+    assert_eq!(cancelled, [fetch, second]);
     assert!(fx.git(&["branch", "-r"]).is_empty(), "nothing fetched");
 }
 
@@ -1333,4 +1363,19 @@ fn row_text_is_read_on_demand_once() {
             .all(|e| !matches!(e, Event::RowTextLoaded)),
         "each id is read once"
     );
+}
+
+/// Two loads of one commit's diff (new options asked meanwhile): the older
+/// finishing last is dropped; another spec's load is not held back by it.
+#[test]
+fn an_older_diff_of_the_same_spec_is_dropped() {
+    let latest = SpecLatest::default();
+    let commit = DiffSpec::Commit(Oid::from_bytes_or_panic(&[1; 20]));
+    let other = DiffSpec::Commit(Oid::from_bytes_or_panic(&[2; 20]));
+    let (old, new, elsewhere) = (latest.begin(), latest.begin(), latest.begin());
+    let mut sent = Vec::new();
+    latest.publish(&commit, new, || sent.push("new"));
+    latest.publish(&commit, old, || sent.push("old"));
+    latest.publish(&other, elsewhere, || sent.push("other"));
+    assert_eq!(sent, ["new", "other"]);
 }

@@ -64,9 +64,12 @@ fn main() {
             ..Default::default()
         };
         // Repository paths on the command line open after the saved tabs.
+        // Made absolute against the shell's folder: saved relative (`.`),
+        // the tab would reopen against wherever the app next starts.
         let paths: Vec<std::path::PathBuf> = std::env::args_os()
             .skip(1)
             .map(std::path::PathBuf::from)
+            .map(|p| std::path::absolute(&p).unwrap_or(p))
             .collect();
         let (window, workspace) = match open_window(options, cx, |_window, cx| {
             #[cfg(feature = "snapshot")]

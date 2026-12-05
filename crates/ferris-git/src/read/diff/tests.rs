@@ -756,3 +756,97 @@ fn a_path_with_glob_characters_is_taken_literally() {
         .unwrap();
     assert!(staged.is_empty(), "a1.txt is not a[1].txt");
 }
+
+/// The `git diff --cached --raw` fallback describes the same changes as
+/// the gix index diff it stands in for.
+#[test]
+fn the_staged_fallback_matches_gix() {
+    let fx = ferris_testutil::fixture("linear");
+    let file = |p: &str| fx.path().join(p);
+    std::fs::write(file("file1.txt"), "changed\n").unwrap();
+    std::fs::write(file("new.txt"), "new\n").unwrap();
+    fx.git(&["mv", "file2.txt", "moved.txt"]);
+    fx.git(&["add", "-A"]);
+    let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+    let key = |d: Vec<Described>| {
+        let mut v: Vec<_> = d
+            .into_iter()
+            .map(|d| format!("{:?} {:?} {:?}", d.old_path, d.new_path, d.status))
+            .collect();
+        v.sort();
+        v
+    };
+    let gix = key(working::staged(&repo.local(), None).unwrap());
+    let cli = key(repo.staged_cli(None).unwrap());
+    assert_eq!(cli, gix);
+    assert_eq!(cli.len(), 3, "{cli:?}");
+    assert_eq!(
+        key(repo.staged_cli(Some(Path::new("new.txt"))).unwrap()).len(),
+        1
+    );
+}
+
+/// A sparse index (Scalar clones turn it on): gix can't diff it, git can.
+#[test]
+fn the_staged_diff_works_with_a_sparse_index() {
+    let fx = ferris_testutil::fixture("linear");
+    std::fs::create_dir_all(fx.path().join("d")).unwrap();
+    std::fs::create_dir_all(fx.path().join("out")).unwrap();
+    std::fs::write(fx.path().join("d/a.txt"), "a\n").unwrap();
+    std::fs::write(fx.path().join("out/b.txt"), "b\n").unwrap();
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-qm", "dirs"]);
+    fx.git(&["sparse-checkout", "set", "--sparse-index", "d"]);
+    std::fs::write(fx.path().join("d/a.txt"), "a changed\n").unwrap();
+    fx.git(&["add", "d/a.txt"]);
+    let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+    let files = repo
+        .diff(&DiffSpec::Staged { path: None }, &DiffOptions::default())
+        .unwrap();
+    assert_eq!(render(&files), {
+        let mut want = BTreeMap::new();
+        want.insert(
+            "d/a.txt".to_owned(),
+            vec![
+                "@@ -1 +1 @@".to_owned(),
+                "-a".to_owned(),
+                "+a changed".to_owned(),
+            ],
+        );
+        want
+    });
+}
+
+/// `binary` and `-diff` in .gitattributes: git prints "Binary files
+/// differ" for text files too, so no hunks (and no line staging).
+#[test]
+fn the_diff_attribute_makes_text_binary() {
+    let fx = ferris_testutil::fixture("linear");
+    let file = |p: &str| fx.path().join(p);
+    std::fs::write(file(".gitattributes"), "*.dat binary\n*.lock -diff\n").unwrap();
+    for name in ["x.dat", "y.lock", "z.txt"] {
+        std::fs::write(file(name), "one\n").unwrap();
+    }
+    fx.git(&["add", "-A"]);
+    fx.git(&["commit", "-qm", "attrs"]);
+    for name in ["x.dat", "y.lock", "z.txt"] {
+        std::fs::write(file(name), "two\n").unwrap();
+    }
+    let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+    let files = repo
+        .diff(&DiffSpec::Unstaged { path: None }, &DiffOptions::default())
+        .unwrap();
+    let binary: Vec<(String, bool)> = files
+        .iter()
+        .map(|f| (f.path().unwrap().display().to_string(), f.binary))
+        .collect();
+    assert_eq!(
+        binary,
+        [
+            ("x.dat".to_owned(), true),
+            ("y.lock".to_owned(), true),
+            ("z.txt".to_owned(), false)
+        ]
+    );
+    assert!(fx.git(&["diff", "x.dat"]).contains("Binary files"));
+}

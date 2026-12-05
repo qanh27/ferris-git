@@ -11,7 +11,7 @@ Stage all changes
 Unstage src/main.rs
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs reset -q -- src/main.rs
 Unstage all changes
-    git -c color.ui=false -c core.quotePath=false reset -q
+    git -c color.ui=false -c core.quotePath=false reset -q -- .
 Stop tracking 3 files
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs rm --cached -r -q -- a.txt b.txt 'dir with space/c.txt'
 Stop tracking every file
@@ -121,7 +121,7 @@ Save the merged src/a.rs and stage it
 Save commit 0123456 as a patch in /tmp/fix.patch
     git -c color.ui=false -c core.quotePath=false format-patch --stdout --binary -1 0123456789abcdef0123456789abcdef01234567 > /tmp/fix.patch
 Save the uncommitted changes as a patch in /tmp/wip.patch
-    git -c color.ui=false -c core.quotePath=false diff --binary --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ HEAD > /tmp/wip.patch
+    git -c color.ui=false -c core.quotePath=false diff --binary --no-ext-diff --no-textconv --src-prefix=a/ --dst-prefix=b/ HEAD -- > /tmp/wip.patch
 Apply fix.patch as commits
     git -c color.ui=false -c core.quotePath=false am --3way -- /tmp/fix.patch
 Apply wip.patch and stage it

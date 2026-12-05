@@ -94,7 +94,9 @@ impl Settings {
         if !CODE_SIZES.contains(&self.code_size) {
             self.code_size = Self::default().code_size;
         }
-        self.diff.context_lines = self.diff.context_lines.min(100);
+        // At least one: a hunk with no context lines is a patch `git apply`
+        // refuses, so no line could be staged.
+        self.diff.context_lines = self.diff.context_lines.clamp(1, 100);
         self
     }
 
@@ -294,6 +296,9 @@ mod tests {
             load(&dir.path().join("none.toml")),
             (Settings::default(), None)
         );
+        // No context would make every line-staging patch fail.
+        std::fs::write(&path, "[diff]\ncontext_lines = 0\n").unwrap();
+        assert_eq!(load(&path).0.diff.context_lines, 1);
     }
 
     #[test]

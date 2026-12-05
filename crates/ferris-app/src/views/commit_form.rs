@@ -165,6 +165,15 @@ impl CommitForm {
     pub fn set_target(&mut self, target: CommitTarget, cx: &mut Context<Self>) {
         if self.target != target {
             let old = std::mem::replace(&mut self.target, target);
+            // Amend can't be done now (a merge or cherry-pick started):
+            // untick it and put back what was typed before, or Commit would
+            // make a new commit with the last one's message.
+            if self.amend && self.target.amend_unavailable.is_some() && !self.committing {
+                self.amend = false;
+                if let Some(saved) = self.saved.take() {
+                    self.pending = Some(saved);
+                }
+            }
             if old.template != self.target.template && !self.amend && !self.committing {
                 // Fill only a form nobody has typed in: empty, or still
                 // holding the template it was filled with.
@@ -718,6 +727,33 @@ mod tests {
             form.read_with(cx, |f, cx| f.values(cx)),
             (String::new(), String::new()),
             "cleared after"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn amend_is_unticked_when_it_becomes_unavailable(cx: &mut TestAppContext) {
+        let (form, _, cx) = form(cx);
+        cx.update(|window, cx| {
+            form.update(cx, |f, cx| {
+                f.set_values(("Draft".into(), String::new()), window, cx);
+                f.toggle_amend(window, cx);
+            })
+        });
+        assert!(form.read_with(cx, |f, _| f.amend));
+        // A merge starts.
+        form.update(cx, |f, cx| {
+            let target = CommitTarget {
+                amend_unavailable: Some("Can't amend during a merge"),
+                ..f.target.clone()
+            };
+            f.set_target(target, cx)
+        });
+        cx.run_until_parked();
+        assert!(!form.read_with(cx, |f, _| f.amend));
+        assert_eq!(
+            form.read_with(cx, |f, cx| f.values(cx)),
+            ("Draft".into(), String::new()),
+            "the typed message is back"
         );
     }
 

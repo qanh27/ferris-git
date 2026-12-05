@@ -198,15 +198,17 @@ impl Workspace {
             prompt: Some("Scan".into()),
         });
         self.browser.scanning = Some(cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = chosen.await else {
+            // Cancelled, or nothing picked: the button is Scan again.
+            let root = match chosen.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                _ => None,
+            };
+            let Some(root) = root else {
                 this.update(cx, |this, cx| {
                     this.browser.scanning = None;
                     cx.notify();
                 })
                 .ok();
-                return;
-            };
-            let Some(root) = paths.into_iter().next() else {
                 return;
             };
             this.update(cx, |_, cx| cx.notify()).ok();

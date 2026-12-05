@@ -70,6 +70,11 @@ impl CancelToken {
     pub fn is_cancelled(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }
+
+    /// The same token (a clone of it), not just one in the same state.
+    pub fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 /// One git invocation.
@@ -159,6 +164,9 @@ pub struct LogEntry {
     pub cancelled: bool,
     /// stdout then stderr, cut to 16 KiB.
     pub output: String,
+    /// The thread it ran on (set when recorded), so a job can pick its own
+    /// runs out from those of jobs running beside it.
+    pub thread: Option<std::thread::ThreadId>,
 }
 
 /// Every git run, newest last, bounded to [`LOG_CAPACITY`] entries.
@@ -171,7 +179,8 @@ pub struct CommandLog {
 }
 
 impl CommandLog {
-    fn push(&self, entry: LogEntry) {
+    fn push(&self, mut entry: LogEntry) {
+        entry.thread = Some(std::thread::current().id());
         let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
         if entries.len() == LOG_CAPACITY {
             entries.pop_front();
@@ -204,6 +213,7 @@ impl CommandLog {
             exit_code,
             cancelled: false,
             output: log_output(stdout, stderr),
+            thread: None,
         });
     }
 
@@ -285,6 +295,7 @@ impl GitCommand {
                 exit_code,
                 cancelled,
                 output,
+                thread: None,
             });
         };
         let spawn_failed = |e: std::io::Error| {

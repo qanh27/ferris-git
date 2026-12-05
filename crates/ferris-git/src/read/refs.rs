@@ -162,22 +162,19 @@ fn upstream(repo: &gix::Repository, name: &gix::refs::FullNameRef, local: Oid) -
             merge.to_string()
         }
     };
-    let remote_id = repo
+    // No tracking ref: the upstream is gone (deleted on the remote, then
+    // pruned), as `git status` says. Treated as no upstream, so Push
+    // recreates it and sets it again; 0 ahead / 0 behind would read as
+    // "nothing to push".
+    let remote = repo
         .find_reference(tracking_name.as_str())
         .ok()
         .and_then(|mut r| r.peel_to_id().ok())
-        .map(|id| id.detach());
-    let (ahead, behind) = match remote_id {
-        Some(remote) => (
-            count_only_in(repo, local, remote),
-            count_only_in(repo, remote, local),
-        ),
-        None => (0, 0), // upstream configured but not fetched yet
-    };
+        .map(|id| id.detach())?;
     Some(Upstream {
         name: tracking_name,
-        ahead,
-        behind,
+        ahead: count_only_in(repo, local, remote),
+        behind: count_only_in(repo, remote, local),
     })
 }
 
@@ -239,6 +236,26 @@ mod tests {
         let up = loc.upstream.expect("an upstream");
         assert_eq!(up.name, "refs/heads/main");
         assert_eq!(format!("{}\t{}", up.ahead, up.behind), counts);
+    }
+
+    /// The remote branch was deleted and pruned: git calls the upstream
+    /// gone. No counts, so Push isn't "nothing to push".
+    #[test]
+    fn a_gone_upstream_is_no_upstream() {
+        let fx = ferris_testutil::fixture("linear");
+        fx.git(&["remote", "add", "origin", "https://example.invalid/r.git"]);
+        fx.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        fx.git(&["branch", "--set-upstream-to=origin/main", "main"]);
+        fx.git(&["update-ref", "-d", "refs/remotes/origin/main"]);
+        assert!(fx.git(&["status", "-sb"]).contains("[gone]"));
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let main = repo
+            .refs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.short_name == "main")
+            .unwrap();
+        assert_eq!(main.upstream, None);
     }
 
     /// A remote named `team/x`: its branches belong to it, not to `team`.
