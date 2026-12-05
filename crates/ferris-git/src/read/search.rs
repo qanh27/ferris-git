@@ -63,7 +63,14 @@ impl Repository {
                 args.extend(["-1".into(), "--no-walk".into(), id.to_string().into()]);
             }
             _ => {
-                args.extend(["--all".into(), format!("-n{}", SEARCH_LIMIT + 1).into()]);
+                // What History shows: not the stash's or notes' commits,
+                // which have no row to jump to.
+                args.extend([
+                    "--exclude=refs/stash".into(),
+                    "--exclude=refs/notes/*".into(),
+                    "--all".into(),
+                    format!("-n{}", SEARCH_LIMIT + 1).into(),
+                ]);
                 match mode {
                     SearchMode::Message => {
                         args.extend(["-i".into(), "-F".into(), format!("--grep={text}").into()])
@@ -161,6 +168,10 @@ mod tests {
         let git_order = fx.git(&["log", "--all", "-Sneedle", "--format=%H"]);
         assert_eq!(ids(SearchMode::Content, "needle").join("\n"), git_order);
         assert_eq!(git_order.lines().count(), 2);
+        // A stash's commits ("WIP on main") have no row in History.
+        std::fs::write(fx.path().join("src.rs"), "changed\n").unwrap();
+        fx.git(&["stash", "-q"]);
+        assert!(ids(SearchMode::Message, "WIP on").is_empty(), "no stash");
         // Nothing, rather than an error, for text git can't match.
         assert!(ids(SearchMode::Commit, "HEAD~1").is_empty());
         assert!(ids(SearchMode::Commit, "ffffffff").is_empty());

@@ -63,10 +63,16 @@ impl Repository {
     /// history list reads row text on demand). Parents are as git stores them.
     pub fn summaries(&self, ids: &[Oid]) -> Vec<CommitSummary> {
         let repo = self.local();
+        // Read once: a shallow clone's boundary commits show no parents.
+        let boundary = repo.shallow_commits().ok().flatten();
         ids.iter()
             .filter_map(|&id| {
                 let commit = repo.find_commit(id).ok()?;
-                let parents = to_parents(commit.parent_ids().map(|p| p.detach()));
+                let parents = if boundary.as_ref().is_some_and(|b| b.contains(&id)) {
+                    smallvec::SmallVec::new()
+                } else {
+                    to_parents(commit.parent_ids().map(|p| p.detach()))
+                };
                 Some(summarize(id, parents, &commit))
             })
             .collect()
@@ -157,11 +163,48 @@ fn summarize(
         parents,
         author: signature(commit.author()),
         committer: signature(commit.committer()),
-        summary: commit
+        summary: summary_of(commit),
+    }
+}
+
+/// The subject line, as `git log --format=%s` gives it.
+pub(crate) fn summary_of(commit: &gix::Commit<'_>) -> String {
+    match latin1_message(commit) {
+        Some(text) => text
+            .trim_start()
+            .split("\n\n")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .map(str::trim)
+            .collect::<Vec<_>>()
+            .join(" "),
+        None => commit
             .message()
             .map(|m| m.summary().to_string())
             .unwrap_or_default(),
     }
+}
+
+/// The whole message as text. Like git, a message in Latin-1 (the
+/// `encoding` header git writes for `i18n.commitEncoding`) is converted;
+/// anything else is read as UTF-8, invalid bytes replaced.
+pub(crate) fn message_of(commit: &gix::Commit<'_>) -> String {
+    latin1_message(commit).unwrap_or_else(|| commit.message_raw_sloppy().to_string())
+}
+
+/// The message decoded from Latin-1, when the commit says it is in Latin-1
+/// and isn't valid UTF-8 anyway. Latin-1 bytes are the first 256 code
+/// points, so no table is needed. Other encodings aren't converted.
+fn latin1_message(commit: &gix::Commit<'_>) -> Option<String> {
+    let decoded = commit.decode().ok()?;
+    let encoding = decoded.encoding?;
+    let latin1 = ["iso-8859-1", "iso8859-1", "latin1", "latin-1"]
+        .iter()
+        .any(|e| encoding.eq_ignore_ascii_case(e.as_bytes()));
+    let raw: &[u8] = decoded.message;
+    (latin1 && std::str::from_utf8(raw).is_err())
+        .then(|| raw.iter().map(|&b| char::from(b)).collect())
 }
 
 /// `git log --first-parent` order: newest commit time first, following only

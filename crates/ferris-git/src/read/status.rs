@@ -39,7 +39,12 @@ impl Repository {
     }
 
     pub(crate) fn status_cli(&self) -> Result<Vec<StatusEntry>> {
-        let out = self.cli.run(["status", "--porcelain=v2", "-z", "-uall"])?;
+        // git status refreshes the index's stat data when it can; that write
+        // would wake the watcher, which reads status again, and so on.
+        let out = self.cli.run_with(
+            crate::cli::Request::new(["status", "--porcelain=v2", "-z", "-uall"])
+                .env("GIT_OPTIONAL_LOCKS", "0"),
+        )?;
         if !out.success() {
             return Err(crate::errors::classify(&out));
         }

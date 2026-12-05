@@ -103,7 +103,7 @@ impl Repository {
     pub fn head_message(&self) -> Result<Option<String>> {
         let repo = self.local();
         match repo.head_commit() {
-            Ok(commit) => Ok(Some(commit.message_raw_sloppy().to_string())),
+            Ok(commit) => Ok(Some(crate::read::log::message_of(&commit))),
             Err(_) if repo.head().is_ok_and(|h| h.is_unborn()) => Ok(None),
             Err(e) => Err(crate::repository::other("read HEAD", e)),
         }
@@ -150,17 +150,15 @@ impl Repository {
     pub fn commit(&self, id: Oid) -> Result<CommitDetail> {
         let repo = self.local();
         let commit = crate::repository::find_commit(&repo, id)?;
-        let parents: Vec<Oid> = commit.parent_ids().map(|p| p.detach()).collect();
-        let message = commit.message_raw_sloppy().to_string();
+        // None at a shallow clone's boundary, as git shows it.
+        let parents = crate::repository::parent_ids(&repo, &commit);
+        let message = crate::read::log::message_of(&commit);
         let summary = CommitSummary {
             id,
             parents: to_parents(parents.iter().copied()),
             author: signature(commit.author()),
             committer: signature(commit.committer()),
-            summary: commit
-                .message()
-                .map(|m| m.summary().to_string())
-                .unwrap_or_default(),
+            summary: crate::read::log::summary_of(&commit),
         };
 
         let mut files: Vec<FileChange> = self
@@ -185,6 +183,33 @@ impl Repository {
 mod tests {
     use super::*;
     use ferris_core::{ChangeKind, GitError};
+
+    /// git converts a Latin-1 message (the `encoding` header) for display,
+    /// and amending must not turn its accents into U+FFFD.
+    #[test]
+    fn latin1_messages_read_as_git_shows_them() {
+        let fx = ferris_testutil::fixture("linear");
+        let msg = fx.path().join("msg.txt");
+        std::fs::write(&msg, b"Caf\xe9 au lait\n\nCr\xe8me.\n").unwrap();
+        fx.git(&[
+            "-c",
+            "i18n.commitEncoding=ISO-8859-1",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-F",
+            msg.to_str().unwrap(),
+        ]);
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let id = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let detail = repo.commit(id).unwrap();
+        assert_eq!(detail.summary.summary, "Café au lait");
+        assert_eq!(fx.git(&["log", "-1", "--format=%s"]), "Café au lait");
+        assert_eq!(
+            repo.head_message().unwrap().as_deref(),
+            Some("Café au lait\n\nCrème.\n")
+        );
+    }
 
     /// Our change list in `git show --name-status` form.
     fn name_status(d: &CommitDetail) -> Vec<String> {
