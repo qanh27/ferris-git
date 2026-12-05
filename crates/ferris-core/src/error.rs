@@ -30,11 +30,19 @@ pub enum GitError {
     )]
     NonFastForward,
     /// A force push refused by `--force-with-lease` / `--force-if-includes`:
-    /// someone pushed since the last fetch, and forcing would drop their work.
+    /// the remote has commits the branch doesn't include (pushed since the
+    /// last fetch, or fetched but never merged or rebased on), and forcing
+    /// would drop them.
     #[error(
-        "someone pushed since your last fetch, so the force push was refused. Fetch and look at their commits first"
+        "the remote has commits your branch doesn't include, so the force push was refused. Fetch, look at their commits and pull them in first"
     )]
     LeaseRefused,
+    /// A tag push the remote refused: it has a tag of that name on another
+    /// commit, and tags aren't moved without force.
+    #[error(
+        "the remote already has a tag named '{tag}' on another commit. Delete it there first, or use another name"
+    )]
+    TagOnRemote { tag: String },
     /// The message names the host, what went wrong and how to fix it, on
     /// one line (the error banner shows the first line).
     #[error("{}", auth_message(remote, *problem))]

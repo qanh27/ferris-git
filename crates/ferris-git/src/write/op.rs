@@ -5397,6 +5397,39 @@ done
     }
 
     #[test]
+    fn a_tag_already_on_the_remote_is_named_in_the_error() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let bare = with_origin(&fx, "tag-exists.git");
+        fx.git(&["tag", "v1", "HEAD~1"]);
+        run(
+            &repo,
+            GitOp::PushTag {
+                remote: "origin".into(),
+                name: "v1".into(),
+            },
+        );
+        let pushed = git_in(&bare, &["rev-parse", "v1"]);
+        // Moved here, the remote keeps its own and says why.
+        fx.git(&["tag", "-f", "v1", "HEAD"]);
+        let err = repo
+            .run_op(
+                &GitOp::PushTag {
+                    remote: "origin".into(),
+                    name: "v1".into(),
+                },
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(
+            matches!(&err, GitError::TagOnRemote { tag } if tag == "v1"),
+            "{err:?}"
+        );
+        assert_eq!(git_in(&bare, &["rev-parse", "v1"]), pushed, "untouched");
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
     fn a_rejected_push_says_pull_first_and_force_needs_a_current_lease() {
         let (fx, repo, bare) = diverged(false);
         let main = current(&fx);
