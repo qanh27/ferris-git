@@ -126,6 +126,14 @@ Apply fix.patch as commits
     git -c color.ui=false -c core.quotePath=false am --3way -- /tmp/fix.patch
 Apply wip.patch and stage it
     git -c color.ui=false -c core.quotePath=false apply --index -- /tmp/wip.patch
+Set up git-flow: releases on main, development on develop
+    git config gitflow.branch.master main; git config gitflow.branch.develop develop; git branch develop main (if missing); git checkout develop
+Start feature/login from develop
+    git -c color.ui=false -c core.quotePath=false checkout -b feature/login develop
+Finish feature/login: merge it into develop and delete it
+    git -c color.ui=false -c core.quotePath=false checkout develop; git -c color.ui=false -c core.quotePath=false merge --no-ff --no-edit feature/login; git -c color.ui=false -c core.quotePath=false branch -d -- feature/login
+Finish hotfix/1.0.1: merge it into main and develop, tag it v1.0.1, and delete it
+    git -c color.ui=false -c core.quotePath=false checkout main; git -c color.ui=false -c core.quotePath=false merge --no-ff --no-edit hotfix/1.0.1; git -c color.ui=false -c core.quotePath=false tag -a -m 'Tag v1.0.1' -- v1.0.1; git -c color.ui=false -c core.quotePath=false checkout develop; git -c color.ui=false -c core.quotePath=false merge --no-ff --no-edit hotfix/1.0.1; git -c color.ui=false -c core.quotePath=false branch -d -- hotfix/1.0.1
 Track *.psd with LFS
     append *.psd to .gitattributes for LFS
 Stop tracking *.psd with LFS

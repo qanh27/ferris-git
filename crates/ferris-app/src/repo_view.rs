@@ -1195,6 +1195,12 @@ impl RepoView {
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
         // `add-submodule:` opens the Add Submodule dialog.
+        // `git-flow:` opens Git Flow (set up, or its next step).
+        if command == "git-flow:" {
+            self.dev_commanded = true;
+            self.git_flow(window, cx);
+            return;
+        }
         if command == "add-submodule:" {
             self.dev_commanded = true;
             self.add_submodule(window, cx);
@@ -1815,6 +1821,32 @@ impl RepoView {
                 cx,
             ),
         }
+    }
+
+    /// Git Flow: set it up, or take the next step (start a branch, or
+    /// finish the one checked out).
+    pub fn git_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.names_of(RefKind::LocalBranch);
+        let kind = match self.service.flow_config() {
+            Some(config) => DialogKind::Flow {
+                config,
+                current: self.current_branch(),
+                existing,
+            },
+            None => {
+                let production = ["main", "master"]
+                    .into_iter()
+                    .find(|b| existing.iter().any(|e| e == b))
+                    .map(str::to_owned)
+                    .or_else(|| self.current_branch())
+                    .unwrap_or_default();
+                DialogKind::FlowInit {
+                    branches: existing,
+                    production,
+                }
+            }
+        };
+        self.open_op_dialog(kind, window, cx);
     }
 
     pub fn add_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) {

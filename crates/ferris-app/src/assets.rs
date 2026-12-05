@@ -14,6 +14,7 @@ icon_assets!(pub(crate) AppIcons, [
     GitBranch,
     GitMerge,
     Archive,
+    GitFork,
     SquareTerminal,
     SquareCode,
     FolderOpen,

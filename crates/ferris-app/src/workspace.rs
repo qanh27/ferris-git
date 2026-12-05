@@ -542,6 +542,12 @@ impl Workspace {
             ))
             .child(tool(t, live("merge", IconName::GitMerge, Command::Merge)))
             .child(tool(t, live("stash", IconName::Archive, Command::Stash)))
+            .child(sep())
+            .child(tool(
+                t,
+                Tool::new("git-flow", "Git Flow", IconName::GitFork, actions::GitFlow)
+                    .enabled(has_repo, toolbar::NO_REPO),
+            ))
             .child(div().flex_1())
             .child(tool(
                 t,
@@ -845,6 +851,11 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &actions::PushLfs, _, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.push_lfs(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::GitFlow, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.git_flow(w, cx));
                 }
             }))
             .on_action(cx.listener(|this, _: &actions::AddSubmodule, w, cx| {

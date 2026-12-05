@@ -1,6 +1,7 @@
 //! The toolbar's action dialogs: Pull, Push, New branch, Stash. Each turns
 //! its fields and options into one `GitOp`; what they do is in `build`.
 
+use ferris_core::{FlowConfig, FlowKind};
 use ferris_service::{GitOp, MergeMode, PatchDestination, PullMode};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -78,6 +79,21 @@ pub enum DialogKind {
     Submodule {
         workdir: std::path::PathBuf,
     },
+    /// Set up git-flow: which branch holds releases, which development.
+    FlowInit {
+        /// Local branches.
+        branches: Vec<String>,
+        /// The production branch to suggest (`main` or `master`).
+        production: String,
+    },
+    /// The next git-flow step: start a branch, or finish the current one.
+    Flow {
+        config: FlowConfig,
+        /// The branch checked out.
+        current: Option<String>,
+        /// Local branches, so a new one can't clash.
+        existing: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,8 +156,95 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<String>)> {
             "What to track",
             lfs_choices(path).into_iter().map(|c| c.0).collect(),
         )),
+        DialogKind::Flow {
+            config, current, ..
+        } => Some((
+            "What to do",
+            flow_choices(config, current.as_deref())
+                .into_iter()
+                .map(|c| c.0)
+                .collect(),
+        )),
         _ => None,
     }
+}
+
+/// A git-flow dialog's choice: start a branch of a kind, or finish one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum FlowStep {
+    Start(FlowKind),
+    Finish {
+        kind: FlowKind,
+        branch: String,
+        name: String,
+    },
+}
+
+/// Start each kind, then finish the current branch when it is a flow one.
+fn flow_choices(config: &FlowConfig, current: Option<&str>) -> Vec<(String, FlowStep)> {
+    let mut out: Vec<(String, FlowStep)> = FlowKind::ALL
+        .into_iter()
+        .map(|kind| {
+            (
+                format!("Start a new {} from {}", kind.noun(), config.base(kind)),
+                FlowStep::Start(kind),
+            )
+        })
+        .collect();
+    if let Some(branch) = current
+        && let Some((kind, name)) = config.kind_of(branch)
+    {
+        out.push((
+            format!("Finish {branch}"),
+            FlowStep::Finish {
+                kind,
+                branch: branch.to_owned(),
+                name: name.to_owned(),
+            },
+        ));
+    }
+    out
+}
+
+fn flow_step(kind: &DialogKind, choice: usize) -> Option<FlowStep> {
+    match kind {
+        DialogKind::Flow {
+            config, current, ..
+        } => flow_choices(config, current.as_deref())
+            .into_iter()
+            .nth(choice)
+            .map(|c| c.1),
+        _ => None,
+    }
+}
+
+/// Set Up Git Flow's op from its two fields.
+fn flow_init_op(
+    branches: &[String],
+    production: &str,
+    development: &str,
+) -> Result<GitOp, Option<String>> {
+    let (production, development) = (production.trim(), development.trim());
+    if production.is_empty() || development.is_empty() {
+        return Err(None);
+    }
+    if !branches.iter().any(|b| b == production) {
+        return Err(Some(format!("No branch named {production}")));
+    }
+    if production == development {
+        return Err(Some(
+            "Releases and development need different branches".to_owned(),
+        ));
+    }
+    if !branches.iter().any(|b| b == development)
+        && let Some(why) = name_problem(development, &[], "branch")
+    {
+        return Err(Some(why));
+    }
+    Ok(GitOp::FlowInit {
+        production: production.to_owned(),
+        development: development.to_owned(),
+    })
 }
 
 const PATCH_DESTINATIONS: [(PatchDestination, &str); 3] = [
@@ -229,6 +332,16 @@ fn initial_choice(kind: &DialogKind) -> usize {
             .iter()
             .position(|d| d.0 == PatchDestination::Commits)
             .unwrap_or(0),
+        // On a flow branch, finishing it is the likely next step.
+        DialogKind::Flow {
+            config, current, ..
+        } => {
+            let choices = flow_choices(config, current.as_deref());
+            choices
+                .iter()
+                .position(|c| matches!(c.1, FlowStep::Finish { .. }))
+                .unwrap_or(0)
+        }
         _ => 0,
     }
 }
@@ -382,8 +495,41 @@ fn build(
                 pattern: pattern.to_owned(),
             }
         }
-        // Two fields: built by `submodule_op`.
-        DialogKind::Submodule { .. } => return Err(None),
+        // Two fields: built by `submodule_op` and `flow_init_op`.
+        DialogKind::Submodule { .. } | DialogKind::FlowInit { .. } => return Err(None),
+        DialogKind::Flow {
+            config, existing, ..
+        } => match flow_step(kind, choice) {
+            Some(FlowStep::Start(flow)) => {
+                let name = text.trim();
+                if name.is_empty() {
+                    return Err(None);
+                }
+                let branch = format!("{}{name}", config.prefix(flow));
+                if let Some(why) = name_problem(&branch, existing, "branch") {
+                    return Err(Some(why));
+                }
+                GitOp::FlowStart {
+                    kind: flow,
+                    branch,
+                    base: config.base(flow).to_owned(),
+                }
+            }
+            Some(FlowStep::Finish {
+                kind: flow,
+                branch,
+                name,
+            }) => GitOp::FlowFinish {
+                kind: flow,
+                branch,
+                production: config.production.clone(),
+                development: config.development.clone(),
+                tag: flow
+                    .releases()
+                    .then(|| format!("{}{name}", config.version_tag)),
+            },
+            None => return Err(None),
+        },
         DialogKind::Ignore { path, tracked } => {
             let pattern = text.trim();
             if pattern.is_empty() {
@@ -475,7 +621,9 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
         | DialogKind::Ignore { .. }
         | DialogKind::LfsTrack { .. }
         | DialogKind::ApplyPatch { .. }
-        | DialogKind::Submodule { .. } => vec![],
+        | DialogKind::Submodule { .. }
+        | DialogKind::FlowInit { .. }
+        | DialogKind::Flow { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
             (
@@ -508,6 +656,8 @@ impl DialogKind {
             DialogKind::Submodule { .. } => "Add submodule".to_owned(),
             DialogKind::LfsTrack { .. } => "Track with LFS".to_owned(),
             DialogKind::ApplyPatch { .. } => "Apply patch".to_owned(),
+            DialogKind::FlowInit { .. } => "Set up git-flow".to_owned(),
+            DialogKind::Flow { .. } => "Git flow".to_owned(),
         }
     }
 
@@ -572,6 +722,14 @@ impl DialogKind {
                 "Clones a repository into a folder of this one, and stages it with its .gitmodules entry."
                     .to_owned()
             }
+            DialogKind::FlowInit { .. } => {
+                "Features start from the development branch. Releases and hotfixes are merged into both branches and tagged on the release branch. The development branch is made if it doesn't exist."
+                    .to_owned()
+            }
+            DialogKind::Flow { config, .. } => format!(
+                "Releases go to {}, development happens on {}.",
+                config.production, config.development
+            ),
         }
     }
 
@@ -582,6 +740,8 @@ impl DialogKind {
             DialogKind::Stash { .. } => Some("Message (optional)"),
             DialogKind::Ignore { .. } | DialogKind::LfsTrack { .. } => Some("Pattern"),
             DialogKind::Submodule { .. } => Some("Repository URL"),
+            DialogKind::FlowInit { .. } => Some("Release branch"),
+            DialogKind::Flow { .. } => Some("Name"),
             _ => None,
         }
     }
@@ -590,7 +750,16 @@ impl DialogKind {
     fn second_field(&self) -> Option<&'static str> {
         match self {
             DialogKind::Submodule { .. } => Some("Folder (optional)"),
+            DialogKind::FlowInit { .. } => Some("Development branch"),
             _ => None,
+        }
+    }
+
+    /// The second field's placeholder and starting text.
+    fn second_start(&self) -> (&'static str, Option<String>) {
+        match self {
+            DialogKind::FlowInit { .. } => ("develop", Some("develop".to_owned())),
+            _ => ("The repository's name", None),
         }
     }
 
@@ -606,6 +775,19 @@ impl DialogKind {
             DialogKind::Submodule { .. } => "Add submodule",
             DialogKind::LfsTrack { .. } => "Track",
             DialogKind::ApplyPatch { .. } => "Apply",
+            DialogKind::FlowInit { .. } => "Set up",
+            DialogKind::Flow { .. } => "Continue",
+        }
+    }
+
+    /// The button's label for the picked choice.
+    fn action_for(&self, choice: usize) -> &'static str {
+        match flow_step(self, choice) {
+            Some(FlowStep::Start(FlowKind::Feature)) => "Start feature",
+            Some(FlowStep::Start(FlowKind::Release)) => "Start release",
+            Some(FlowStep::Start(FlowKind::Hotfix)) => "Start hotfix",
+            Some(FlowStep::Finish { .. }) => "Finish",
+            None => self.action(),
         }
     }
 }
@@ -633,6 +815,7 @@ impl OpDialog {
     pub fn new(kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let preset = match &kind {
             DialogKind::Merge { preset, .. } => preset.clone(),
+            DialogKind::FlowInit { production, .. } => Some(production.clone()),
             // The first choice's pattern; picking another replaces it.
             DialogKind::Ignore { .. } | DialogKind::LfsTrack { .. } => choice_pattern(&kind, 0),
             _ => None,
@@ -646,9 +829,16 @@ impl OpDialog {
                 state
             })
         });
-        let second = kind
-            .second_field()
-            .map(|_| cx.new(|cx| InputState::new(window, cx).placeholder("The repository's name")));
+        let (placeholder, second_value) = kind.second_start();
+        let second = kind.second_field().map(|_| {
+            cx.new(|cx| {
+                let mut state = InputState::new(window, cx).placeholder(placeholder);
+                if let Some(value) = second_value {
+                    state.set_value(value, window, cx);
+                }
+                state
+            })
+        });
         let second_sub = second.as_ref().map(|input| {
             cx.subscribe(input, |this: &mut Self, _, e: &InputEvent, cx| match e {
                 InputEvent::PressEnter { .. } => this.submit(cx),
@@ -721,6 +911,14 @@ impl OpDialog {
                 .unwrap_or_default();
             return submodule_op(workdir, &self.text(cx), &path);
         }
+        if let DialogKind::FlowInit { branches, .. } = &self.kind {
+            let development = self
+                .second
+                .as_ref()
+                .map(|i| i.read(cx).value().to_string())
+                .unwrap_or_default();
+            return flow_init_op(branches, &self.text(cx), &development);
+        }
         build(&self.kind, &self.text(cx), &self.opts, self.choice)
     }
 
@@ -778,8 +976,13 @@ impl Render for OpDialog {
         let action = if force {
             "Force push…"
         } else {
-            self.kind.action()
+            self.kind.action_for(self.choice)
         };
+        // Finishing needs no name.
+        let hide_field = matches!(
+            flow_step(&self.kind, self.choice),
+            Some(FlowStep::Finish { .. })
+        );
         let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("op-scrim")
@@ -837,7 +1040,10 @@ impl Render for OpDialog {
                             .child(div().text_color(t.muted).child(self.kind.context())),
                     )
                     .when_some(
-                        self.kind.field().zip(self.input.clone()),
+                        self.kind
+                            .field()
+                            .zip(self.input.clone())
+                            .filter(|_| !hide_field),
                         |d, (name, input)| {
                             d.child(
                                 div()
@@ -1434,5 +1640,78 @@ mod tests {
         );
         assert!(matches!(build(&kind(false), "", &[], 2), Err(Some(_))));
         assert!(build(&kind(true), "", &[], 2).is_ok());
+    }
+
+    #[test]
+    fn git_flow_starts_and_finishes_with_the_configured_names() {
+        use ferris_core::{FlowConfig, FlowKind};
+        use ferris_service::GitOp;
+
+        let mut config = FlowConfig::new("main", "develop");
+        config.version_tag = "v".into();
+        let existing = vec![
+            "main".to_owned(),
+            "develop".to_owned(),
+            "feature/a".to_owned(),
+        ];
+        let kind = |current: &str| DialogKind::Flow {
+            config: config.clone(),
+            current: Some(current.to_owned()),
+            existing: existing.clone(),
+        };
+        // On develop: three ways to start, none to finish.
+        let on_develop = kind("develop");
+        assert_eq!(choices(&on_develop).unwrap().1.len(), 3);
+        assert_eq!(initial_choice(&on_develop), 0);
+        assert_eq!(
+            build(&on_develop, "login", &[], 0),
+            Ok(GitOp::FlowStart {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                base: "develop".into(),
+            })
+        );
+        assert_eq!(
+            build(&on_develop, "1.0.1", &[], 2),
+            Ok(GitOp::FlowStart {
+                kind: FlowKind::Hotfix,
+                branch: "hotfix/1.0.1".into(),
+                base: "main".into(),
+            })
+        );
+        assert_eq!(build(&on_develop, " ", &[], 0), Err(None));
+        assert!(build(&on_develop, "a", &[], 0).is_err(), "feature/a exists");
+        // On a release branch, Finish is offered and picked; it tags.
+        let on_release = kind("release/2.0");
+        assert_eq!(choices(&on_release).unwrap().1[3], "Finish release/2.0");
+        assert_eq!(initial_choice(&on_release), 3);
+        assert_eq!(on_release.action_for(3), "Finish");
+        assert_eq!(
+            build(&on_release, "", &[], 3),
+            Ok(GitOp::FlowFinish {
+                kind: FlowKind::Release,
+                branch: "release/2.0".into(),
+                production: "main".into(),
+                development: "develop".into(),
+                tag: Some("v2.0".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn git_flow_set_up_needs_two_different_branches() {
+        use super::flow_init_op;
+        let branches = vec!["main".to_owned()];
+        assert_eq!(flow_init_op(&branches, "main", ""), Err(None));
+        assert!(
+            flow_init_op(&branches, "trunk", "develop").is_err(),
+            "no trunk"
+        );
+        assert!(flow_init_op(&branches, "main", "main").is_err());
+        assert!(flow_init_op(&branches, "main", "dev elop").is_err());
+        assert!(
+            flow_init_op(&branches, "main", "develop").is_ok(),
+            "made if missing"
+        );
     }
 }

@@ -118,6 +118,7 @@ struct Inner {
     stashes: RwLock<Arc<Vec<StashInfo>>>,
     submodules: RwLock<Arc<Vec<SubmoduleInfo>>>,
     commit_template: RwLock<Option<String>>,
+    flow: RwLock<Option<ferris_core::FlowConfig>>,
     remotes: RwLock<Arc<Vec<String>>>,
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
@@ -159,6 +160,7 @@ impl RepoService {
             stashes: RwLock::default(),
             submodules: RwLock::default(),
             commit_template: RwLock::default(),
+            flow: RwLock::default(),
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
@@ -209,6 +211,11 @@ impl RepoService {
     /// `commit.template`'s text as of the last refs reload.
     pub fn commit_template(&self) -> Option<String> {
         self.inner.commit_template.read().clone()
+    }
+
+    /// The git-flow set-up; `None` when git-flow isn't set up here.
+    pub fn flow_config(&self) -> Option<ferris_core::FlowConfig> {
+        self.inner.flow.read().clone()
     }
 
     /// The submodules as of the last refs reload.
@@ -673,9 +680,14 @@ fn reload_refs(inner: &Arc<Inner>) {
             tracing::warn!("commit template: {e}");
             None
         });
+        let flow = inner.repo.flow_config().unwrap_or_else(|e| {
+            tracing::warn!("git-flow config: {e}");
+            None
+        });
         inner.refs_latest.publish(generation, || {
             *inner.submodules.write() = submodules;
             *inner.commit_template.write() = template;
+            *inner.flow.write() = flow;
             *inner.head.write() = Some(head);
             *inner.remotes.write() = remotes;
             *inner.stashes.write() = stashes;

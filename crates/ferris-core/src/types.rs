@@ -513,3 +513,83 @@ impl Progress {
         Some((self.done as f64 / total as f64).min(1.0) as f32)
     }
 }
+
+/// A git-flow branch kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FlowKind {
+    Feature,
+    Release,
+    Hotfix,
+}
+
+impl FlowKind {
+    pub const ALL: [FlowKind; 3] = [FlowKind::Feature, FlowKind::Release, FlowKind::Hotfix];
+
+    pub fn noun(self) -> &'static str {
+        match self {
+            FlowKind::Feature => "feature",
+            FlowKind::Release => "release",
+            FlowKind::Hotfix => "hotfix",
+        }
+    }
+
+    /// Finishing it also merges into the production branch and tags it.
+    pub fn releases(self) -> bool {
+        self != FlowKind::Feature
+    }
+}
+
+/// A repository's git-flow set-up, from `gitflow.*` config as the git-flow
+/// tool writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowConfig {
+    pub production: String,
+    pub development: String,
+    pub feature: String,
+    pub release: String,
+    pub hotfix: String,
+    /// Put before a release's name to make its tag (often empty or `v`).
+    pub version_tag: String,
+}
+
+impl FlowConfig {
+    /// git-flow's defaults on `production` and `development`.
+    pub fn new(production: &str, development: &str) -> Self {
+        Self {
+            production: production.to_owned(),
+            development: development.to_owned(),
+            feature: "feature/".to_owned(),
+            release: "release/".to_owned(),
+            hotfix: "hotfix/".to_owned(),
+            version_tag: String::new(),
+        }
+    }
+
+    pub fn prefix(&self, kind: FlowKind) -> &str {
+        match kind {
+            FlowKind::Feature => &self.feature,
+            FlowKind::Release => &self.release,
+            FlowKind::Hotfix => &self.hotfix,
+        }
+    }
+
+    /// Where a branch of `kind` starts.
+    pub fn base(&self, kind: FlowKind) -> &str {
+        match kind {
+            FlowKind::Hotfix => &self.production,
+            FlowKind::Feature | FlowKind::Release => &self.development,
+        }
+    }
+
+    /// The kind and name of a flow branch, e.g. `feature/login` →
+    /// (Feature, `login`).
+    pub fn kind_of<'a>(&self, branch: &'a str) -> Option<(FlowKind, &'a str)> {
+        FlowKind::ALL.into_iter().find_map(|kind| {
+            let prefix = self.prefix(kind);
+            branch
+                .strip_prefix(prefix)
+                .filter(|name| !prefix.is_empty() && !name.is_empty())
+                .map(|name| (kind, name))
+        })
+    }
+}

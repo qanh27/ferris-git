@@ -4,7 +4,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferris_core::{
-    ApplyTarget, ExternalTool, GitError, IdentityKey, Oid, Patch, RepoState, Result, ToolCommand,
+    ApplyTarget, ExternalTool, FlowKind, GitError, IdentityKey, Oid, Patch, RepoState, Result,
+    ToolCommand,
 };
 
 use crate::cli::{CancelToken, Request};
@@ -141,6 +142,27 @@ pub enum GitOp {
     ApplyPatchFile {
         file: PathBuf,
         to: PatchDestination,
+    },
+    /// Set up git-flow on these branches; the development branch is made
+    /// from production when missing, then checked out.
+    FlowInit {
+        production: String,
+        development: String,
+    },
+    /// Start a flow branch (`feature/login`) from `base`, and check it out.
+    FlowStart {
+        kind: FlowKind,
+        branch: String,
+        base: String,
+    },
+    /// Finish a flow branch as git-flow does: merge it into production and
+    /// tag it (releases and hotfixes), merge it into development, delete it.
+    FlowFinish {
+        kind: FlowKind,
+        branch: String,
+        production: String,
+        development: String,
+        tag: Option<String>,
     },
     /// Send files matching `pattern` through LFS (a line in the top-level
     /// .gitattributes), or stop.
@@ -717,6 +739,26 @@ impl GitOp {
                     PatchDestination::Commits => format!("Apply {name} as commits"),
                 }
             }
+            GitOp::FlowInit {
+                production,
+                development,
+            } => format!("Set up git-flow: releases on {production}, development on {development}"),
+            GitOp::FlowStart { branch, base, .. } => format!("Start {branch} from {base}"),
+            GitOp::FlowFinish {
+                kind,
+                branch,
+                production,
+                development,
+                tag,
+            } => match (kind.releases(), tag) {
+                (false, _) => format!("Finish {branch}: merge it into {development} and delete it"),
+                (true, Some(tag)) => format!(
+                    "Finish {branch}: merge it into {production} and {development}, tag it {tag}, and delete it"
+                ),
+                (true, None) => format!(
+                    "Finish {branch}: merge it into {production} and {development}, and delete it"
+                ),
+            },
             GitOp::LfsTrack { pattern } => format!("Track {pattern} with LFS"),
             GitOp::LfsUntrack { pattern } => format!("Stop tracking {pattern} with LFS"),
             GitOp::LfsPull => "Download LFS files".to_owned(),
@@ -933,6 +975,22 @@ impl GitOp {
             GitOp::Push { remote, branch, .. } => vec![remote, branch],
             GitOp::Merge { branch, .. } => vec![branch],
             GitOp::Rebase { onto } => vec![onto],
+            GitOp::FlowInit {
+                production,
+                development,
+            } => vec![production, development],
+            GitOp::FlowStart { branch, base, .. } => vec![branch, base],
+            GitOp::FlowFinish {
+                branch,
+                production,
+                development,
+                tag,
+                ..
+            } => [branch, production, development]
+                .into_iter()
+                .map(String::as_str)
+                .chain(tag.as_deref())
+                .collect(),
             _ => Vec::new(),
         };
         names
@@ -1198,6 +1256,28 @@ impl GitOp {
                 args.push(file.as_os_str().to_owned());
                 (args, None)
             }
+            GitOp::FlowStart { branch, base, .. } => {
+                (plain(&["checkout", "-b", branch, base]), None)
+            }
+            // Several commands, which `run_op` runs in turn (and
+            // `command_line` lists); this is the first.
+            GitOp::FlowInit { production, .. } => (
+                plain(&["config", "--local", "gitflow.branch.master", production]),
+                None,
+            ),
+            GitOp::FlowFinish {
+                kind,
+                production,
+                development,
+                ..
+            } => {
+                let into = if kind.releases() {
+                    production
+                } else {
+                    development
+                };
+                (plain(&["checkout", into]), None)
+            }
             // Written by `run_op` itself, as `git lfs track` would.
             GitOp::LfsTrack { pattern } => (plain(&["lfs", "track", "--", pattern]), None),
             GitOp::LfsUntrack { pattern } => (plain(&["lfs", "untrack", "--", pattern]), None),
@@ -1337,6 +1417,25 @@ impl GitOp {
             GitOp::LfsTrack { pattern } => {
                 format!("append {pattern} to .gitattributes for LFS")
             }
+            GitOp::FlowInit {
+                production,
+                development,
+            } => format!(
+                "git config gitflow.branch.master {production}; git config gitflow.branch.develop {development}; git branch {development} {production} (if missing); git checkout {development}"
+            ),
+            GitOp::FlowFinish {
+                kind,
+                branch,
+                production,
+                development,
+                tag,
+            } => crate::write::flow::steps_line(&crate::write::flow::finish_steps(
+                *kind,
+                branch,
+                production,
+                development,
+                tag.as_deref(),
+            )),
             GitOp::CreatePatch { dest, .. } => format!(
                 "{} > {}",
                 crate::cli::command_line(&self.invocation().0),
@@ -1527,6 +1626,30 @@ impl Repository {
                 command: op.command_line(),
                 stderr: "the patch file's path must be absolute".to_owned(),
             });
+        }
+        if let GitOp::FlowInit {
+            production,
+            development,
+        } = op
+        {
+            return self.flow_init(op, production, development, ctx);
+        }
+        if let GitOp::FlowFinish {
+            kind,
+            branch,
+            production,
+            development,
+            tag,
+        } = op
+        {
+            let steps = crate::write::flow::finish_steps(
+                *kind,
+                branch,
+                production,
+                development,
+                tag.as_deref(),
+            );
+            return self.flow_finish(op, &steps, ctx);
         }
         if let GitOp::LfsTrack { pattern } | GitOp::LfsUntrack { pattern } = op {
             return self.lfs_track(op, pattern, matches!(op, GitOp::LfsTrack { .. }));
@@ -1824,7 +1947,10 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use ferris_core::{ApplyTarget, ExternalTool, GitError, IdentityKey, Oid, Patch, RepoState};
+    use ferris_core::{
+        ApplyTarget, ExternalTool, FlowConfig, FlowKind, GitError, IdentityKey, Oid, Patch,
+        RepoState,
+    };
 
     use super::{
         BEFORE_REBASE_REF, CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode,
@@ -2064,6 +2190,29 @@ mod tests {
             GitOp::ApplyPatchFile {
                 file: "/tmp/wip.patch".into(),
                 to: PatchDestination::Staged,
+            },
+            GitOp::FlowInit {
+                production: "main".into(),
+                development: "develop".into(),
+            },
+            GitOp::FlowStart {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                base: "develop".into(),
+            },
+            GitOp::FlowFinish {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                production: "main".into(),
+                development: "develop".into(),
+                tag: None,
+            },
+            GitOp::FlowFinish {
+                kind: FlowKind::Hotfix,
+                branch: "hotfix/1.0.1".into(),
+                production: "main".into(),
+                development: "develop".into(),
+                tag: Some("v1.0.1".into()),
             },
             GitOp::LfsTrack {
                 pattern: "*.psd".into(),
@@ -4020,6 +4169,90 @@ done
         );
         assert_eq!(fx.git(&["tag", "-l"]), "v1.0");
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn git_flow_starts_and_finishes_branches_as_git_flow_does() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let main = fx.git(&["branch", "--show-current"]);
+        assert_eq!(repo.flow_config().unwrap(), None, "not set up");
+        run(
+            &repo,
+            GitOp::FlowInit {
+                production: main.clone(),
+                development: "develop".into(),
+            },
+        );
+        let config = repo.flow_config().unwrap().unwrap();
+        assert_eq!(config, FlowConfig::new(&main, "develop"));
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+
+        // A feature: started from develop, merged back with a merge commit.
+        run(
+            &repo,
+            GitOp::FlowStart {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                base: "develop".into(),
+            },
+        );
+        std::fs::write(fx.path().join("login.txt"), "login\n").unwrap();
+        fx.git(&["add", "login.txt"]);
+        fx.git(&["commit", "-q", "-m", "Add login"]);
+        let finish = |kind: FlowKind, branch: &str, tag: Option<&str>| GitOp::FlowFinish {
+            kind,
+            branch: branch.into(),
+            production: main.clone(),
+            development: "develop".into(),
+            tag: tag.map(str::to_owned),
+        };
+        // Refused over uncommitted changes, before anything moves.
+        std::fs::write(fx.path().join("login.txt"), "edited\n").unwrap();
+        let err = repo
+            .run_op(
+                &finish(FlowKind::Feature, "feature/login", None),
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GitError::DirtyWorktree { .. }), "{err:?}");
+        assert_eq!(fx.git(&["branch", "--show-current"]), "feature/login");
+        fx.git(&["checkout", "-q", "--", "login.txt"]);
+        run(&repo, finish(FlowKind::Feature, "feature/login", None));
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+        assert_eq!(
+            fx.git(&["log", "-1", "--format=%p"]).split(' ').count(),
+            2,
+            "merge commit"
+        );
+        assert_eq!(fx.git(&["branch", "--list", "feature/login"]), "");
+
+        // A release: into production and develop, tagged, then deleted.
+        run(
+            &repo,
+            GitOp::FlowStart {
+                kind: FlowKind::Release,
+                branch: "release/1.0".into(),
+                base: "develop".into(),
+            },
+        );
+        std::fs::write(fx.path().join("VERSION"), "1.0\n").unwrap();
+        fx.git(&["add", "VERSION"]);
+        fx.git(&["commit", "-q", "-m", "Bump to 1.0"]);
+        run(
+            &repo,
+            finish(FlowKind::Release, "release/1.0", Some("v1.0")),
+        );
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+        assert_eq!(fx.git(&["show", &format!("{main}:VERSION")]), "1.0");
+        assert_eq!(fx.git(&["show", "develop:VERSION"]), "1.0");
+        assert_eq!(fx.git(&["show", "develop:login.txt"]), "login");
+        assert_eq!(fx.git(&["cat-file", "-t", "v1.0"]), "tag", "annotated");
+        assert_eq!(
+            fx.git(&["rev-parse", "v1.0^{commit}"]),
+            fx.git(&["rev-parse", &main])
+        );
+        assert_eq!(fx.git(&["branch", "--list", "release/1.0"]), "");
     }
 
     #[test]
