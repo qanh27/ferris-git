@@ -509,6 +509,17 @@ impl RepoService {
         move |mode, text| inner.repo.search(mode, text)
     }
 
+    /// Which of the given paths git sends through LFS, from any thread.
+    pub fn lfs_paths_reader(
+        &self,
+    ) -> impl Fn(&[std::path::PathBuf]) -> Result<std::collections::HashSet<std::path::PathBuf>>
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |paths| inner.repo.lfs_paths(paths)
+    }
+
     /// Re-merges a conflicted file from its three stages, for the built-in
     /// merge, from any thread.
     pub fn conflict_merge_reader(

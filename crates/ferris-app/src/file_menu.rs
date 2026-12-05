@@ -8,8 +8,9 @@ use ferris_core::{FileState, Oid};
 use ferris_service::ToolChange;
 
 use crate::actions::{
-    BlameFile, CopyText, DiffToolFile, DiscardFile, IgnoreFile, LogFile, MergeToolFile, OpenFile,
-    ResetFile, ResolveFile, RevealFile, StageFile, StopTrackingFile, UnstageFile,
+    BlameFile, CopyText, DiffToolFile, DiscardFile, IgnoreFile, LockFile, LogFile, MergeToolFile,
+    OpenFile, ResetFile, ResolveFile, RevealFile, StageFile, StopTrackingFile, TrackLfsFile,
+    UnstageFile,
 };
 use crate::side_menu::{Entry, disabled_if, item};
 
@@ -41,6 +42,8 @@ pub struct StatusFile {
     /// A rebase is in progress, which swaps git's sides (see `resolve`).
     pub rebasing: bool,
     pub on_disk: bool,
+    /// Git sends this file through LFS.
+    pub lfs: bool,
 }
 
 /// Open in Editor · Reveal in Finder · Copy Path.
@@ -200,6 +203,29 @@ pub fn status_entries(f: &StatusFile) -> Vec<Entry> {
         item("Stop Tracking…", StopTrackingFile { path: path.clone() }),
         untracked,
     ));
+    out.push(Entry::Separator);
+    if f.lfs {
+        // A lock names a file the server knows: one that was committed.
+        let lock = |label: &str, lock| {
+            disabled_if(
+                item(
+                    label,
+                    LockFile {
+                        path: path.clone(),
+                        lock,
+                    },
+                ),
+                untracked,
+            )
+        };
+        out.push(lock("Lock", true));
+        out.push(lock("Unlock", false));
+    } else {
+        out.push(disabled_if(
+            item("Track with LFS…", TrackLfsFile { path: path.clone() }),
+            conflicted,
+        ));
+    }
     out
 }
 
@@ -306,6 +332,7 @@ mod tests {
             state,
             rebasing: false,
             on_disk: true,
+            lfs: false,
         }
     }
 
@@ -328,7 +355,17 @@ mod tests {
                 "—",
                 "Ignore…",
                 "Stop Tracking…",
+                "—",
+                "Track with LFS…",
             ]
+        );
+        let lfs = labels(status_entries(&StatusFile {
+            lfs: true,
+            ..status_file(false, FileState::Modified)
+        }));
+        assert_eq!(
+            lfs[lfs.len() - 2..],
+            ["Lock".to_string(), "Unlock".to_string()]
         );
         let staged = labels(status_entries(&status_file(true, FileState::Added)));
         assert_eq!(staged[..2], ["Unstage".to_string(), "—".to_string()]);

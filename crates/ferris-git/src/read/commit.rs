@@ -59,6 +59,7 @@ impl Repository {
             email: one("--local", "user.email")?,
             inherited_name: inherited("user.name")?,
             inherited_email: inherited("user.email")?,
+            lfs_patterns: self.lfs_patterns()?,
         })
     }
 

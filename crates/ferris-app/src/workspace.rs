@@ -794,6 +794,26 @@ impl Render for Workspace {
                     repo.update(cx, |repo, _| repo.sync_submodule(a.path.clone()));
                 }
             }))
+            .on_action(cx.listener(|this, a: &actions::TrackLfsFile, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.track_lfs(a.path.clone(), w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::LockFile, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.lock_file(a.path.clone(), a.lock));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PullLfs, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.pull_lfs());
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PushLfs, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.push_lfs(cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &actions::AddSubmodule, w, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.add_submodule(w, cx));

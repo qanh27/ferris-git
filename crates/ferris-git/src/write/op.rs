@@ -132,6 +132,28 @@ pub enum GitOp {
     RemoveRemote {
         name: String,
     },
+    /// Send files matching `pattern` through LFS (a line in the top-level
+    /// .gitattributes), or stop.
+    LfsTrack {
+        pattern: String,
+    },
+    LfsUntrack {
+        pattern: String,
+    },
+    /// Download the LFS files the checkout needs.
+    LfsPull,
+    /// Upload every local LFS file `remote` lacks.
+    LfsPush {
+        remote: String,
+    },
+    LfsLock {
+        path: PathBuf,
+    },
+    /// `force` breaks someone else's lock.
+    LfsUnlock {
+        path: PathBuf,
+        force: bool,
+    },
     /// Clone `url` into `path` as a new submodule, staged.
     SubmoduleAdd {
         url: String,
@@ -662,6 +684,15 @@ impl GitOp {
             GitOp::SubmoduleAdd { url, path } => {
                 format!("Add submodule {} from {url}", path.display())
             }
+            GitOp::LfsTrack { pattern } => format!("Track {pattern} with LFS"),
+            GitOp::LfsUntrack { pattern } => format!("Stop tracking {pattern} with LFS"),
+            GitOp::LfsPull => "Download LFS files".to_owned(),
+            GitOp::LfsPush { remote } => format!("Upload LFS files to {remote}"),
+            GitOp::LfsLock { path } => format!("Lock {}", path.display()),
+            GitOp::LfsUnlock { path, force: false } => format!("Unlock {}", path.display()),
+            GitOp::LfsUnlock { path, force: true } => {
+                format!("Break the lock on {}", path.display())
+            }
             GitOp::SubmoduleUpdate { paths, init } => {
                 let which = submodule_names(paths);
                 if *init {
@@ -805,6 +836,10 @@ impl GitOp {
                 | GitOp::DeleteRemoteTag { .. }
                 | GitOp::SubmoduleAdd { .. }
                 | GitOp::SubmoduleUpdate { .. }
+                | GitOp::LfsPull
+                | GitOp::LfsPush { .. }
+                | GitOp::LfsLock { .. }
+                | GitOp::LfsUnlock { .. }
         )
     }
 
@@ -860,7 +895,8 @@ impl GitOp {
             GitOp::Fetch {
                 remote: Some(remote),
                 ..
-            } => vec![remote],
+            }
+            | GitOp::LfsPush { remote } => vec![remote],
             GitOp::Push { remote, branch, .. } => vec![remote, branch],
             GitOp::Merge { branch, .. } => vec![branch],
             GitOp::Rebase { onto } => vec![onto],
@@ -1106,6 +1142,25 @@ impl GitOp {
                 plain(&["config", "--local", "--unset-all", key.config_key()]),
                 None,
             ),
+            // Written by `run_op` itself, as `git lfs track` would.
+            GitOp::LfsTrack { pattern } => (plain(&["lfs", "track", "--", pattern]), None),
+            GitOp::LfsUntrack { pattern } => (plain(&["lfs", "untrack", "--", pattern]), None),
+            GitOp::LfsPull => (plain(&["lfs", "pull"]), None),
+            GitOp::LfsPush { remote } => (plain(&["lfs", "push", "--all", remote]), None),
+            GitOp::LfsLock { path } => {
+                let mut args: Vec<OsString> = ["lfs", "lock", "--"].map(OsString::from).into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::LfsUnlock { path, force } => {
+                let mut args: Vec<OsString> = vec!["lfs".into(), "unlock".into()];
+                if *force {
+                    args.push("--force".into());
+                }
+                args.push("--".into());
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
             GitOp::SubmoduleAdd { url, path } => {
                 let mut args: Vec<OsString> =
                     ["submodule", "add", "--progress", "--", url.as_str()]
@@ -1223,6 +1278,12 @@ impl GitOp {
                 path.display(),
                 crate::cli::command_line(&self.invocation().0)
             ),
+            GitOp::LfsTrack { pattern } => {
+                format!("append {pattern} to .gitattributes for LFS")
+            }
+            GitOp::LfsUntrack { pattern } => {
+                format!("remove {pattern} from .gitattributes")
+            }
             GitOp::Ignore { pattern, untrack } => {
                 let append = format!("append {pattern} to .gitignore");
                 if untrack.is_empty() {
@@ -1375,6 +1436,9 @@ impl Repository {
         }
         if let GitOp::Ignore { pattern, untrack } = op {
             return self.ignore(pattern, untrack, ctx);
+        }
+        if let GitOp::LfsTrack { pattern } | GitOp::LfsUntrack { pattern } = op {
+            return self.lfs_track(op, pattern, matches!(op, GitOp::LfsTrack { .. }));
         }
         if let GitOp::WriteResolved { path, content } = op {
             let workdir = self.require_workdir()?;
@@ -1862,6 +1926,23 @@ mod tests {
             GitOp::WriteResolved {
                 path: "src/a.rs".into(),
                 content: "x\n".into(),
+            },
+            GitOp::LfsTrack {
+                pattern: "*.psd".into(),
+            },
+            GitOp::LfsUntrack {
+                pattern: "*.psd".into(),
+            },
+            GitOp::LfsPull,
+            GitOp::LfsPush {
+                remote: "origin".into(),
+            },
+            GitOp::LfsLock {
+                path: "art/hero.psd".into(),
+            },
+            GitOp::LfsUnlock {
+                path: "art/hero.psd".into(),
+                force: true,
             },
             GitOp::SubmoduleAdd {
                 url: "https://github.com/org/lib.git".into(),

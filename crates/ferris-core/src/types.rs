@@ -112,6 +112,8 @@ pub struct RepoSettings {
     /// What applies without them (global or system config).
     pub inherited_name: Option<String>,
     pub inherited_email: Option<String>,
+    /// Patterns the top-level .gitattributes sends through LFS.
+    pub lfs_patterns: Vec<String>,
 }
 
 /// A commit an interactive rebase would replay, with its whole message

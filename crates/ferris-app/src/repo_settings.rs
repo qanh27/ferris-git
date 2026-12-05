@@ -401,6 +401,50 @@ impl RepoSettingsView {
             })
     }
 
+    /// The LFS patterns, each with Stop Tracking.
+    fn lfs(t: &Theme, s: &RepoSettings, cx: &mut Context<Self>) -> Div {
+        if s.lfs_patterns.is_empty() {
+            return div().text_color(t.faint).child(
+                "No files go through LFS. Track one from its right-click menu in File Status.",
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .children(s.lfs_patterns.iter().enumerate().map(|(ix, pattern)| {
+                let untrack = pattern.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font(fonts::mono())
+                            .text_size(px(type_scale::SMALL_SIZE))
+                            .text_color(t.text)
+                            .child(pattern.clone()),
+                    )
+                    .child(
+                        crate::controls::button(t, ("lfs-untrack", ix), "Stop Tracking", None)
+                            .bg(t.raised)
+                            .border_color(t.rule)
+                            .text_color(t.text)
+                            .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(RepoSettingsEvent::Run(GitOp::LfsUntrack {
+                                    pattern: untrack.clone(),
+                                }))
+                            })),
+                    )
+            }))
+            .child(div().text_size(px(12.)).text_color(t.faint).child(
+                "Stop Tracking edits .gitattributes only; files already stored with LFS stay so until they are committed again.",
+            ))
+    }
+
     fn identity(&mut self, t: &Theme, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let Some(s) = self.settings.clone() else {
             return div();
@@ -483,6 +527,8 @@ impl Render for RepoSettingsView {
                 .child(self.remotes(&t, &s, window, cx))
                 .child(Self::section(&t, "WHO COMMITS HERE"))
                 .child(self.identity(&t, window, cx))
+                .child(Self::section(&t, "LARGE FILES (LFS)"))
+                .child(Self::lfs(&t, &s, cx))
                 .child(Self::section(&t, "ADVANCED"))
                 .child(
                     div()

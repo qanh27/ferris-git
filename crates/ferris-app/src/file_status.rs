@@ -228,6 +228,8 @@ impl EventEmitter<FileStatusEvent> for FileStatusView {}
 
 type Diffs = Rc<HashMap<PathBuf, Arc<FileDiff>>>;
 
+pub type LfsReader = Arc<dyn Fn(&[PathBuf]) -> ferris_core::Result<HashSet<PathBuf>> + Send + Sync>;
+
 pub struct FileStatusView {
     /// The resolve panel's scroll position, which its scrollbar follows.
     resolve_scroll: ScrollHandle,
@@ -267,6 +269,11 @@ pub struct FileStatusView {
     read_merge: Option<MergeReader>,
     /// The built-in merge, while open, for its file.
     merge: Option<(Entity<MergeView>, Subscription)>,
+    /// Which changed files git sends through LFS; `None` hides the tag.
+    read_lfs: Option<LfsReader>,
+    lfs: Rc<HashSet<PathBuf>>,
+    /// The LFS check in flight; replacing it cancels an older one.
+    lfs_read: Task<()>,
     /// Dev aid (snapshot builds): select this file and merge it once loaded.
     dev_merge: Option<PathBuf>,
     _subs: [Subscription; 3],
@@ -329,6 +336,9 @@ impl FileStatusView {
             read_merge: None,
             merge: None,
             dev_merge: None,
+            read_lfs: None,
+            lfs: Rc::default(),
+            lfs_read: Task::ready(()),
             staged_diffs: Rc::default(),
             unstaged_diffs: Rc::default(),
             untracked_diffs: HashMap::new(),
@@ -395,6 +405,7 @@ impl FileStatusView {
         self.untracked_diffs.clear();
         self.rebuild(keep, cx);
         self.push_target(cx);
+        self.load_lfs(cx);
     }
 
     /// Whole-list diffs, for the counts and the diff pane.
@@ -490,6 +501,43 @@ impl FileStatusView {
             self.unstaged_list.update(cx, |l, cx| l.select(ix, cx));
             self.open_merge(path, cx);
         }
+    }
+
+    /// Tag LFS files, finding them with `read`.
+    pub fn with_lfs(mut self, read: LfsReader) -> Self {
+        self.read_lfs = Some(read);
+        self
+    }
+
+    /// Find which changed files are LFS files, off the UI thread.
+    fn load_lfs(&mut self, cx: &mut Context<Self>) {
+        let Some(read) = self.read_lfs.clone() else {
+            return;
+        };
+        let paths: Vec<PathBuf> = self
+            .staged
+            .iter()
+            .chain(self.unstaged.iter())
+            .map(|i| i.path.clone())
+            .collect();
+        let job = cx.background_executor().spawn(async move { read(&paths) });
+        self.lfs_read = cx.spawn(async move |this, cx| {
+            let found = match job.await {
+                Ok(found) => found,
+                Err(err) => {
+                    tracing::warn!("couldn't check for LFS files: {err}");
+                    HashSet::new()
+                }
+            };
+            this.update(cx, |this, cx| {
+                if *this.lfs != found {
+                    this.lfs = Rc::new(found);
+                    let keep = this.selected_path(cx);
+                    this.rebuild(keep, cx);
+                }
+            })
+            .ok();
+        });
     }
 
     /// Offer the built-in merge, reading with `read`.
@@ -751,6 +799,7 @@ impl FileStatusView {
             state: item.state,
             rebasing: self.rebasing,
             on_disk: self.workdir.join(&item.path).exists(),
+            lfs: self.lfs.contains(&item.path),
         })
     }
 
@@ -952,6 +1001,7 @@ impl FileStatusView {
             Side::Unstaged => self.unstaged_diffs.clone(),
         };
         let tree = self.tree;
+        let lfs = self.lfs.clone();
         let view = cx.entity().downgrade();
         Rc::new(move |ix, _selected, _window, cx| {
             let t = theme::current(cx);
@@ -1043,6 +1093,19 @@ impl FileStatusView {
                     let diff = diffs.get(&item.path);
                     base.child(tag(&t, item.state))
                         .child(path_label(&t, item, tree))
+                        .when(lfs.contains(&item.path), |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(4.))
+                                    .border_1()
+                                    .border_color(t.rule)
+                                    .rounded(metrics::RADIUS)
+                                    .text_size(px(type_scale::SMALL_SIZE))
+                                    .text_color(t.muted)
+                                    .child("LFS"),
+                            )
+                        })
                         .children(item.conflict.map(|kind| {
                             div()
                                 .flex_none()

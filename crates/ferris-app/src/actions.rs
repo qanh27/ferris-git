@@ -33,6 +33,8 @@ actions!(
         ShowRepoSettings,
         OpenRepoConfig,
         AddSubmodule,
+        PullLfs,
+        PushLfs,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -284,6 +286,21 @@ pub struct StopTrackingFile {
     pub path: std::path::PathBuf,
 }
 
+/// Open the Track with LFS dialog for a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct TrackLfsFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Take or give back an LFS lock on a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct LockFile {
+    pub path: std::path::PathBuf,
+    pub lock: bool,
+}
+
 /// Open a submodule in its own tab.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
@@ -448,6 +465,8 @@ pub fn menus() -> Vec<Menu> {
         Menu::new("Repository").items(repo_menu_items().into_iter().chain([
             MenuItem::separator(),
             MenuItem::action("Add Submodule…", AddSubmodule),
+            MenuItem::action("Download LFS Files", PullLfs),
+            MenuItem::action("Upload LFS Files", PushLfs),
             MenuItem::action("Repository Settings…", ShowRepoSettings),
             MenuItem::separator(),
             MenuItem::action("Open in Terminal", OpenTerminal),

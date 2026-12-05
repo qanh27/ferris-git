@@ -266,8 +266,11 @@ impl RepoView {
                 });
             let read_blob = Arc::new(service.blob_reader());
             let read_merge = Arc::new(service.conflict_merge_reader());
+            let read_lfs = Arc::new(service.lfs_paths_reader());
             let file_status = cx.new(|cx| {
-                FileStatusView::new(path.clone(), read_blob.clone(), cx).with_merge(read_merge)
+                FileStatusView::new(path.clone(), read_blob.clone(), cx)
+                    .with_merge(read_merge)
+                    .with_lfs(read_lfs)
             });
             let file_status_events = cx.subscribe(
                 &file_status,
@@ -1227,6 +1230,18 @@ impl RepoView {
             return;
         }
         // `ignore:<path>` opens the Ignore dialog for a tracked file.
+        // `status:` shows File Status; `lfs-track:<path>` opens Track with LFS.
+        if command == "status:" {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            return;
+        }
+        if let Some(path) = command.strip_prefix("lfs-track:") {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            self.track_lfs(path.into(), window, cx);
+            return;
+        }
         if let Some(path) = command.strip_prefix("ignore:") {
             self.dev_commanded = true;
             self.file_action(FileAction::Ignore(path.into(), true), window, cx);
@@ -1690,6 +1705,34 @@ impl RepoView {
             .run_op(GitOp::SubmoduleSync { paths: vec![path] });
     }
 
+    pub fn track_lfs(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = path.to_string_lossy().replace('\\', "/");
+        self.open_op_dialog(DialogKind::LfsTrack { path }, window, cx);
+    }
+
+    pub fn lock_file(&mut self, path: PathBuf, lock: bool) {
+        self.service.run_op(if lock {
+            GitOp::LfsLock { path }
+        } else {
+            GitOp::LfsUnlock { path, force: false }
+        });
+    }
+
+    pub fn pull_lfs(&mut self) {
+        self.service.run_op(GitOp::LfsPull);
+    }
+
+    pub fn push_lfs(&mut self, cx: &mut Context<Self>) {
+        match self.facts().push_remote().map(str::to_owned) {
+            Some(remote) => self.service.run_op(GitOp::LfsPush { remote }),
+            None => self.fail(
+                "There's no remote to upload LFS files to. Add one in Repository Settings."
+                    .to_owned(),
+                cx,
+            ),
+        }
+    }
+
     pub fn add_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let workdir = self.path().to_path_buf();
         self.open_op_dialog(DialogKind::Submodule { workdir }, window, cx);
@@ -1975,6 +2018,8 @@ impl RepoView {
                         | GitOp::SetRemoteUrl { .. }
                         | GitOp::RemoveRemote { .. }
                         | GitOp::SetIdentity { .. }
+                        | GitOp::LfsTrack { .. }
+                        | GitOp::LfsUntrack { .. }
                 ) && let Some((view, _)) = &self.repo_settings
                 {
                     let added = matches!(op, GitOp::AddRemote { .. });

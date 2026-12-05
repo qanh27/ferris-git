@@ -63,6 +63,11 @@ pub enum DialogKind {
         /// In the index: ignoring it also stops tracking it.
         tracked: bool,
     },
+    /// Send a file, or every file like it, through LFS.
+    LfsTrack {
+        /// The file, relative to the repository, with `/` separators.
+        path: String,
+    },
     /// Add a submodule: a URL, and a path that defaults to the URL's name.
     Submodule {
         workdir: std::path::PathBuf,
@@ -122,8 +127,37 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<String>)> {
             "What to ignore",
             ignore_choices(path).into_iter().map(|c| c.0).collect(),
         )),
+        DialogKind::LfsTrack { path } => Some((
+            "What to track",
+            lfs_choices(path).into_iter().map(|c| c.0).collect(),
+        )),
         _ => None,
     }
+}
+
+/// Track with LFS's choices for `path`: every file with its extension
+/// (what people usually want), then the file alone.
+fn lfs_choices(path: &str) -> Vec<(String, String)> {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let mut out = Vec::new();
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        out.push((format!("All .{ext} files"), format!("*.{ext}")));
+    }
+    out.push(("This file only".to_owned(), path.to_owned()));
+    out
+}
+
+/// The pattern a dialog's radio choice puts in its field.
+fn choice_pattern(kind: &DialogKind, i: usize) -> Option<String> {
+    let choices = match kind {
+        DialogKind::Ignore { path, .. } => ignore_choices(path),
+        DialogKind::LfsTrack { path } => lfs_choices(path),
+        _ => return None,
+    };
+    choices.into_iter().nth(i).map(|c| c.1)
 }
 
 /// The Ignore dialog's choices for `path`: a label and the pattern it puts
@@ -302,6 +336,15 @@ fn build(
             include_untracked: on(Opt::Untracked),
             keep_index: on(Opt::KeepIndex),
         },
+        DialogKind::LfsTrack { .. } => {
+            let pattern = text.trim();
+            if pattern.is_empty() {
+                return Err(None);
+            }
+            GitOp::LfsTrack {
+                pattern: pattern.to_owned(),
+            }
+        }
         // Two fields: built by `submodule_op`.
         DialogKind::Submodule { .. } => return Err(None),
         DialogKind::Ignore { path, tracked } => {
@@ -393,6 +436,7 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
         DialogKind::Tag { .. }
         | DialogKind::Merge { .. }
         | DialogKind::Ignore { .. }
+        | DialogKind::LfsTrack { .. }
         | DialogKind::Submodule { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
@@ -424,6 +468,7 @@ impl DialogKind {
             DialogKind::Merge { .. } => "Merge".to_owned(),
             DialogKind::Ignore { .. } => "Ignore".to_owned(),
             DialogKind::Submodule { .. } => "Add submodule".to_owned(),
+            DialogKind::LfsTrack { .. } => "Track with LFS".to_owned(),
         }
     }
 
@@ -477,6 +522,10 @@ impl DialogKind {
             } => format!(
                 "Adds a line to the .gitignore at the top of the repository. {path} is tracked, so it also stops being tracked: it stays on disk, and the next commit records it as deleted."
             ),
+            DialogKind::LfsTrack { .. } => {
+                "Adds a line to the .gitattributes at the top of the repository. Matching files are stored with LFS from their next commit; commit .gitattributes with them."
+                    .to_owned()
+            }
             DialogKind::Submodule { .. } => {
                 "Clones a repository into a folder of this one, and stages it with its .gitmodules entry."
                     .to_owned()
@@ -489,7 +538,7 @@ impl DialogKind {
             DialogKind::Branch { .. } | DialogKind::Tag { .. } => Some("Name"),
             DialogKind::Merge { .. } => Some("Branch"),
             DialogKind::Stash { .. } => Some("Message (optional)"),
-            DialogKind::Ignore { .. } => Some("Pattern"),
+            DialogKind::Ignore { .. } | DialogKind::LfsTrack { .. } => Some("Pattern"),
             DialogKind::Submodule { .. } => Some("Repository URL"),
             _ => None,
         }
@@ -513,6 +562,7 @@ impl DialogKind {
             DialogKind::Merge { .. } => "Merge",
             DialogKind::Ignore { .. } => "Ignore",
             DialogKind::Submodule { .. } => "Add submodule",
+            DialogKind::LfsTrack { .. } => "Track",
         }
     }
 }
@@ -541,7 +591,7 @@ impl OpDialog {
         let preset = match &kind {
             DialogKind::Merge { preset, .. } => preset.clone(),
             // The first choice's pattern; picking another replaces it.
-            DialogKind::Ignore { path, .. } => ignore_choices(path).into_iter().next().map(|c| c.1),
+            DialogKind::Ignore { .. } | DialogKind::LfsTrack { .. } => choice_pattern(&kind, 0),
             _ => None,
         };
         let input = kind.field().map(|_| {
@@ -838,11 +888,8 @@ impl Render for OpDialog {
                                     .on_click(cx.listener(
                                         move |this, _: &ClickEvent, window, cx| {
                                             this.choice = i;
-                                            // Ignore's choices fill the pattern.
-                                            if let DialogKind::Ignore { path, .. } = &this.kind
-                                                && let Some((_, pattern)) =
-                                                    ignore_choices(path).into_iter().nth(i)
-                                            {
+                                            // Pattern choices fill the field.
+                                            if let Some(pattern) = choice_pattern(&this.kind, i) {
                                                 this.fill(&pattern, window, cx);
                                             }
                                             cx.notify();
@@ -1302,5 +1349,28 @@ mod tests {
         for bad in ["taken", "../out", "/abs", ".git/x", "a/../b"] {
             assert!(submodule_op(root, "u/x.git", bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn track_with_lfs_offers_the_extension_then_the_file() {
+        use super::lfs_choices;
+        assert_eq!(
+            lfs_choices("art/hero.psd"),
+            [
+                ("All .psd files".to_owned(), "*.psd".to_owned()),
+                ("This file only".to_owned(), "art/hero.psd".to_owned())
+            ]
+        );
+        assert_eq!(lfs_choices(".env").len(), 1, "no extension");
+        let kind = DialogKind::LfsTrack {
+            path: "art/hero.psd".into(),
+        };
+        assert_eq!(
+            build(&kind, " *.psd ", &[], 0),
+            Ok(GitOp::LfsTrack {
+                pattern: "*.psd".into()
+            })
+        );
+        assert_eq!(build(&kind, " ", &[], 0), Err(None));
     }
 }

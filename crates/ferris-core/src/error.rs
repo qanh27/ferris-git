@@ -14,6 +14,10 @@ pub enum GitError {
         "git was not found; install it (for example with `xcode-select --install`) and try again"
     )]
     GitNotFound,
+    #[error(
+        "Git LFS isn't installed; install it (for example with `brew install git-lfs`) and try again"
+    )]
+    LfsNotInstalled,
     #[error("{what} not found")]
     NotFound { what: String },
     #[error("{}", conflict_message(paths.len()))]

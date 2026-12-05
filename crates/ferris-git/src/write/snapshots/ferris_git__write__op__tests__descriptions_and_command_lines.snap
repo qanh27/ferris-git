@@ -118,6 +118,18 @@ Set user.email for this repository to ada@example.com
     git -c color.ui=false -c core.quotePath=false config --local -- user.email ada@example.com
 Save the merged src/a.rs and stage it
     write src/a.rs; git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- src/a.rs
+Track *.psd with LFS
+    append *.psd to .gitattributes for LFS
+Stop tracking *.psd with LFS
+    remove *.psd from .gitattributes
+Download LFS files
+    git -c color.ui=false -c core.quotePath=false lfs pull
+Upload LFS files to origin
+    git -c color.ui=false -c core.quotePath=false lfs push --all origin
+Lock art/hero.psd
+    git -c color.ui=false -c core.quotePath=false lfs lock -- art/hero.psd
+Break the lock on art/hero.psd
+    git -c color.ui=false -c core.quotePath=false lfs unlock --force -- art/hero.psd
 Add submodule vendor/lib from https://github.com/org/lib.git
     git -c color.ui=false -c core.quotePath=false submodule add --progress -- https://github.com/org/lib.git vendor/lib
 Initialize and update every submodule
