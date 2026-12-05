@@ -12,13 +12,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
-use crate::commit_form::CommitForm;
-use crate::controls::check_mark;
+use crate::dialogs::repo_browser::{RepoBrowser, RepoBrowserEvent};
+use crate::dialogs::sign_in::Asker;
 use crate::fonts;
-use crate::job_progress::job_progress;
-use crate::repo_browser::{RepoBrowser, RepoBrowserEvent};
-use crate::sign_in::Asker;
 use crate::theme::{self, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::check_mark;
+use crate::widgets::job_progress::job_progress;
 
 pub enum CloneDialogEvent {
     /// The clone is done: open it.
@@ -370,7 +370,7 @@ impl Render for CloneDialog {
         );
         div()
             .id("clone-scrim")
-            .map(|d| crate::controls::trap_tab(d, &self.root))
+            .map(|d| crate::widgets::controls::trap_tab(d, &self.root))
             .role(Role::Dialog)
             .aria_label("Clone a repository")
             .key_context(CONFIRM_CONTEXT)
@@ -387,10 +387,16 @@ impl Render for CloneDialog {
                     .into_iter()
                     .map(|i| i.read(cx).focus_handle(cx))
                     .collect();
-                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
-                    crate::controls::Enter::Run => this.start(cx),
-                    crate::controls::Enter::Cancel => this.cancel(cx),
-                    crate::controls::Enter::Pass => cx.propagate(),
+                match crate::widgets::controls::enter(
+                    window,
+                    &fields,
+                    &this.root,
+                    &this.ok,
+                    &this.cancel,
+                ) {
+                    crate::widgets::controls::Enter::Run => this.start(cx),
+                    crate::widgets::controls::Enter::Cancel => this.cancel(cx),
+                    crate::widgets::controls::Enter::Pass => cx.propagate(),
                 }
             }))
             .child(
@@ -438,16 +444,21 @@ impl Render for CloneDialog {
                             .gap(px(6.))
                             .child(
                                 div().flex().justify_between().child(label("Where")).child(
-                                    crate::controls::focus_ring(div().id("clone-choose"), &t)
-                                        .px(px(2.))
-                                        .rounded(metrics::RADIUS)
-                                        .text_size(px(12.))
-                                        .text_color(t.link)
-                                        .cursor_pointer()
-                                        .child("Choose…")
-                                        .on_click(cx.listener(|this, _: &ClickEvent, w, cx| {
+                                    crate::widgets::controls::focus_ring(
+                                        div().id("clone-choose"),
+                                        &t,
+                                    )
+                                    .px(px(2.))
+                                    .rounded(metrics::RADIUS)
+                                    .text_size(px(12.))
+                                    .text_color(t.link)
+                                    .cursor_pointer()
+                                    .child("Choose…")
+                                    .on_click(
+                                        cx.listener(|this, _: &ClickEvent, w, cx| {
                                             this.choose(w, cx)
-                                        })),
+                                        }),
+                                    ),
                                 ),
                             )
                             .child(into_field),
@@ -461,7 +472,7 @@ impl Render for CloneDialog {
                             .child(branch_field),
                     )
                     .child(
-                        crate::controls::option_row(
+                        crate::widgets::controls::option_row(
                             &t,
                             "clone-shallow",
                             (Role::CheckBox, self.shallow),
@@ -491,7 +502,7 @@ impl Render for CloneDialog {
                                 .justify_end()
                                 .gap(px(8.))
                                 .child(
-                                    crate::controls::button(
+                                    crate::widgets::controls::button(
                                         &t,
                                         "clone-cancel",
                                         "Cancel",
@@ -507,7 +518,7 @@ impl Render for CloneDialog {
                                     )),
                                 )
                                 .child(
-                                    crate::controls::button(
+                                    crate::widgets::controls::button(
                                         &t,
                                         "clone-ok",
                                         "Clone",

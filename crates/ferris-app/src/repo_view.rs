@@ -27,32 +27,32 @@ use crate::actions::{
     JumpToCommit, ShowFileStatus, ShowHistory, ShowRepoSettings, ToggleCommandLog,
 };
 use crate::assets::icon;
-use crate::blame_view::{BlameEvent, BlameView};
-use crate::command_log::{CommandLogEvent, CommandLogView, details, details_text};
-use crate::commit_form::CommitTarget;
-use crate::commit_menu;
-use crate::confirm::{ConfirmDialog, ConfirmEvent};
-use crate::controls::{checkbox, segment};
-use crate::details;
-use crate::diff_view::DiffView;
-use crate::discarded;
-use crate::file_history::{FileHistoryEvent, FileHistoryView};
-use crate::file_status::{FileStatusEvent, FileStatusView};
+use crate::dialogs::confirm::{ConfirmDialog, ConfirmEvent};
+use crate::dialogs::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
+use crate::dialogs::rebase_dialog::{RebaseDialog, RebaseDialogEvent};
+use crate::dialogs::sign_in::Asker;
 use crate::fonts;
 use crate::format::{now_secs, relative_date, thousands};
-use crate::graph::{self, Station};
-use crate::job_progress::{self, job_progress};
-use crate::op_banner;
-use crate::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
-use crate::rebase_dialog::{RebaseDialog, RebaseDialogEvent};
-use crate::repo_settings::{RepoSettingsEvent, RepoSettingsView};
-use crate::search_view::{SearchEvent, SearchView};
-use crate::side_menu;
-use crate::sidebar::{self, Swatch};
-use crate::sign_in::Asker;
+use crate::menus::commit_menu;
+use crate::menus::side_menu;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::toolbar::{self, Command, RepoFacts};
-use crate::virtual_list::{ListEvent, RowRenderer, VirtualList};
+use crate::views::blame_view::{BlameEvent, BlameView};
+use crate::views::command_log::{CommandLogEvent, CommandLogView, details, details_text};
+use crate::views::commit_form::CommitTarget;
+use crate::views::details;
+use crate::views::diff_view::DiffView;
+use crate::views::discarded;
+use crate::views::file_history::{FileHistoryEvent, FileHistoryView};
+use crate::views::file_status::{FileStatusEvent, FileStatusView};
+use crate::views::graph::{self, Station};
+use crate::views::repo_settings::{RepoSettingsEvent, RepoSettingsView};
+use crate::views::search_view::{SearchEvent, SearchView};
+use crate::views::sidebar::{self, Swatch};
+use crate::views::toolbar::{self, Command, RepoFacts};
+use crate::widgets::controls::{checkbox, segment};
+use crate::widgets::job_progress::{self, job_progress};
+use crate::widgets::op_banner;
+use crate::widgets::virtual_list::{ListEvent, RowRenderer, VirtualList};
 
 mod history_rows;
 mod panes;
@@ -257,7 +257,7 @@ impl RepoView {
                     },
                 );
             let this = cx.weak_entity();
-            let file_menu: crate::virtual_list::RowMenu = Rc::new(move |ix, cx: &App| {
+            let file_menu: crate::widgets::virtual_list::RowMenu = Rc::new(move |ix, cx: &App| {
                 this.upgrade()
                     .map(|v| v.read(cx).file_menu(ix, cx))
                     .unwrap_or_default()
@@ -634,12 +634,12 @@ impl RepoView {
             branch,
         };
         let mut entries = commit_menu::entries(&target);
-        entries.extend(crate::custom_actions::entries(
+        entries.extend(crate::windows::custom_actions::entries(
             &crate::settings::get(cx).custom_actions,
             Some(target.id.to_string()),
             None,
         ));
-        crate::side_menu::show_entries(entries, position, window, cx);
+        crate::menus::side_menu::show_entries(entries, position, window, cx);
     }
 
     /// The Merge dialog into `into`, offering every other branch.
@@ -905,7 +905,7 @@ impl RepoView {
                             .max_h(px(180.))
                             .overflow_y_scroll()
                             .track_scroll(&self.banner_scroll)
-                            .child(crate::controls::scrollbar(t, &self.banner_scroll))
+                            .child(crate::widgets::controls::scrollbar(t, &self.banner_scroll))
                             .p(px(14.))
                             .bg(t.panel)
                             .flex()
@@ -1905,7 +1905,7 @@ impl RepoView {
         let job = cx.background_executor().spawn(async move {
             let started = std::time::SystemTime::now();
             let clock = std::time::Instant::now();
-            let out = crate::custom_actions::process(
+            let out = crate::windows::custom_actions::process(
                 &action.command,
                 &repo,
                 sha.as_deref(),
@@ -2137,22 +2137,23 @@ impl RepoView {
     }
 
     /// The context menu of the selected commit's file `ix`.
-    fn file_menu(&self, ix: usize, cx: &App) -> Vec<crate::side_menu::Entry> {
+    fn file_menu(&self, ix: usize, cx: &App) -> Vec<crate::menus::side_menu::Entry> {
         let (Some(detail), Some(diff)) = (self.detail.as_ref(), self.diffs.get(ix)) else {
             return Vec::new();
         };
         let Some(path) = diff.path() else {
             return Vec::new();
         };
-        let mut entries = crate::file_menu::commit_entries(&crate::file_menu::CommitFile {
-            path: path.clone(),
-            commit: detail.summary.id,
-            parent: detail.summary.parents.first().copied(),
-            comparing: self.compare.is_some(),
-            busy: self.repo_state != RepoState::Clean,
-            on_disk: self.path.join(path).exists(),
-        });
-        entries.extend(crate::custom_actions::entries(
+        let mut entries =
+            crate::menus::file_menu::commit_entries(&crate::menus::file_menu::CommitFile {
+                path: path.clone(),
+                commit: detail.summary.id,
+                parent: detail.summary.parents.first().copied(),
+                comparing: self.compare.is_some(),
+                busy: self.repo_state != RepoState::Clean,
+                on_disk: self.path.join(path).exists(),
+            });
+        entries.extend(crate::windows::custom_actions::entries(
             &crate::settings::get(cx).custom_actions,
             Some(detail.summary.id.to_string()),
             Some(path.clone()),
@@ -2462,7 +2463,7 @@ impl RepoView {
                     })
                     .unwrap_or_default()
                     .into()
-            }) as crate::virtual_list::RowLabel
+            }) as crate::widgets::virtual_list::RowLabel
         };
         self.list.update(cx, |list, cx| {
             list.set_renderer(history_rows(data), cx);

@@ -10,9 +10,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{COMMIT_CONTEXT, Cancel};
-use crate::controls::checkbox;
 use crate::fonts;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::widgets::controls::checkbox;
 
 /// Past this many characters the summary count turns amber, past `HARD` red.
 const SOFT: usize = 50;
@@ -419,7 +419,7 @@ impl CommitForm {
             })
             .children(messages.into_iter().enumerate().map(|(i, message)| {
                 let first = message.lines().next().unwrap_or_default().to_owned();
-                crate::controls::focus_ring(div().id(("recent", i)), t)
+                crate::widgets::controls::focus_ring(div().id(("recent", i)), t)
                     .h(px(28.))
                     .px(px(8.))
                     .flex()

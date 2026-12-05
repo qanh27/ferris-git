@@ -12,9 +12,9 @@ use gpui_kit::*;
 use crate::actions::{BlameFile, CopyText, ShowCommit};
 use crate::fonts;
 use crate::format::{now_secs, relative_date};
-use crate::side_menu::{Entry, disabled_if, item};
+use crate::menus::side_menu::{Entry, disabled_if, item};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
+use crate::widgets::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
 
 pub type BlameReader = Arc<dyn Fn(&Path, Option<Oid>) -> Result<Blame> + Send + Sync>;
 

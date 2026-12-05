@@ -14,10 +14,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
-use crate::commit_form::CommitForm;
-use crate::controls::check_mark;
 use crate::fonts;
 use crate::theme::{self, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::check_mark;
 
 /// A prompt and where its answer goes (`None` cancels).
 type Ask = (Prompt, Sender<Option<String>>);
@@ -207,7 +207,7 @@ impl Render for SignIn {
         let small = |s: String| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("signin-scrim")
-            .map(|d| crate::controls::trap_tab(d, &self.root))
+            .map(|d| crate::widgets::controls::trap_tab(d, &self.root))
             .role(Role::Dialog)
             .aria_label(w.title.clone())
             .key_context(CONFIRM_CONTEXT)
@@ -225,10 +225,16 @@ impl Render for SignIn {
                     .iter()
                     .map(|i| i.read(cx).focus_handle(cx))
                     .collect();
-                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
-                    crate::controls::Enter::Run => this.submit(cx),
-                    crate::controls::Enter::Cancel => this.cancelled(cx),
-                    crate::controls::Enter::Pass => cx.propagate(),
+                match crate::widgets::controls::enter(
+                    window,
+                    &fields,
+                    &this.root,
+                    &this.ok,
+                    &this.cancel,
+                ) {
+                    crate::widgets::controls::Enter::Run => this.submit(cx),
+                    crate::widgets::controls::Enter::Cancel => this.cancelled(cx),
+                    crate::widgets::controls::Enter::Pass => cx.propagate(),
                 }
             }))
             .child(
@@ -292,7 +298,7 @@ impl Render for SignIn {
                     })
                     .when(save_offered, |d| {
                         d.child(
-                            crate::controls::option_row(
+                            crate::widgets::controls::option_row(
                                 &t,
                                 "signin-save",
                                 (Role::CheckBox, self.save),
@@ -313,7 +319,7 @@ impl Render for SignIn {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                crate::controls::button(
+                                crate::widgets::controls::button(
                                     &t,
                                     "signin-cancel",
                                     "Cancel",
@@ -327,13 +333,18 @@ impl Render for SignIn {
                                 ),
                             )
                             .child(
-                                crate::controls::button(&t, "signin-ok", w.action, Some(&self.ok))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .bg(t.primary_bg)
-                                    .text_color(t.primary_fg)
-                                    .on_click(
-                                        cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
-                                    ),
+                                crate::widgets::controls::button(
+                                    &t,
+                                    "signin-ok",
+                                    w.action,
+                                    Some(&self.ok),
+                                )
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .bg(t.primary_bg)
+                                .text_color(t.primary_fg)
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
+                                ),
                             ),
                     ),
             )

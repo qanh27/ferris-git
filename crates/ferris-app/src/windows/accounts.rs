@@ -12,10 +12,10 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::commit_form::CommitForm;
-use crate::controls::segment;
 use crate::settings;
 use crate::theme::{self, Theme};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::segment;
 
 /// Where a sign-in is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,7 +164,7 @@ impl AccountsEditor {
     }
 
     fn button(t: &Theme, id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
-        crate::controls::button(t, id, label, None).map(|b| {
+        crate::widgets::controls::button(t, id, label, None).map(|b| {
             if on {
                 b.bg(t.raised).border_color(t.rule).text_color(t.text)
             } else {

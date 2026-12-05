@@ -8,7 +8,7 @@ use crate::actions::{
     ArchiveCommit, BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText,
     CreateCommitPatch, RebaseInteractively, RebaseOnto, ResetHere, RevertCommit, TagHere,
 };
-use crate::side_menu::{Entry, item};
+use crate::menus::side_menu::{Entry, item};
 
 /// The commit that was right-clicked, and what the repository allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,7 +24,7 @@ pub struct Target {
 }
 
 fn disabled_if(entry: Entry, off: bool) -> Entry {
-    crate::side_menu::disabled_if(entry, off)
+    crate::menus::side_menu::disabled_if(entry, off)
 }
 
 pub fn entries(t: &Target) -> Vec<Entry> {

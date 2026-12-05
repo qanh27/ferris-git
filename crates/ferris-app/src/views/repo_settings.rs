@@ -10,10 +10,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::OpenRepoConfig;
-use crate::commit_form::CommitForm;
 use crate::fonts;
 use crate::issue_links::{IssueLink, rule_problem};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::views::commit_form::CommitForm;
 
 pub type SettingsReader = Arc<dyn Fn() -> Result<RepoSettings> + Send + Sync>;
 
@@ -409,7 +409,7 @@ impl RepoSettingsView {
         label: &'static str,
         enabled: bool,
     ) -> Stateful<Div> {
-        crate::controls::button(t, id, label, None).map(|b| {
+        crate::widgets::controls::button(t, id, label, None).map(|b| {
             if enabled {
                 b.bg(t.raised).border_color(t.rule).text_color(t.text)
             } else {
@@ -489,7 +489,7 @@ impl RepoSettingsView {
                         .child(shown),
                 )
                 .child(
-                    crate::controls::button(t, ("remote-edit", ix), "Edit URL", None)
+                    crate::widgets::controls::button(t, ("remote-edit", ix), "Edit URL", None)
                         .bg(t.raised)
                         .border_color(t.rule)
                         .text_color(t.text)
@@ -498,7 +498,7 @@ impl RepoSettingsView {
                         })),
                 )
                 .child(
-                    crate::controls::button(t, ("remote-remove", ix), "Remove…", None)
+                    crate::widgets::controls::button(t, ("remote-remove", ix), "Remove…", None)
                         .bg(t.raised)
                         .border_color(t.rule)
                         .text_color(t.text)
@@ -569,7 +569,7 @@ impl RepoSettingsView {
                             .child(pattern.clone()),
                     )
                     .child(
-                        crate::controls::button(t, ("lfs-untrack", ix), "Stop Tracking", None)
+                        crate::widgets::controls::button(t, ("lfs-untrack", ix), "Stop Tracking", None)
                             .bg(t.raised)
                             .border_color(t.rule)
                             .text_color(t.text)

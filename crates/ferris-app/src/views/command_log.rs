@@ -251,7 +251,7 @@ impl Render for CommandLogView {
                     )
                     .child(div().flex_1())
                     .child(
-                        crate::controls::focus_ring(div().id("close-log"), &t)
+                        crate::widgets::controls::focus_ring(div().id("close-log"), &t)
                             .px(px(6.))
                             .h(px(24.))
                             .flex()
@@ -282,7 +282,7 @@ impl Render for CommandLogView {
                             .child("No git commands yet")
                     })
                     .children(rows)
-                    .child(crate::controls::scrollbar(&t, &self.scroll)),
+                    .child(crate::widgets::controls::scrollbar(&t, &self.scroll)),
             )
     }
 }

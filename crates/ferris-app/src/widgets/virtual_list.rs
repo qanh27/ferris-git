@@ -30,7 +30,7 @@ pub enum ListEvent {
 
 /// The context menu of row `ix`, read when it is right-clicked; empty for
 /// none (a folder row, say).
-pub type RowMenu = Rc<dyn Fn(usize, &App) -> Vec<crate::side_menu::Entry>>;
+pub type RowMenu = Rc<dyn Fn(usize, &App) -> Vec<crate::menus::side_menu::Entry>>;
 
 pub struct VirtualList {
     id: SharedString,
@@ -108,7 +108,7 @@ impl VirtualList {
             .map(|menu| menu(ix, cx))
             .unwrap_or_default();
         if !entries.is_empty() {
-            crate::side_menu::show_entries(entries, at, window, cx);
+            crate::menus::side_menu::show_entries(entries, at, window, cx);
         }
     }
 
@@ -314,7 +314,7 @@ impl Render for VirtualList {
             }))
             .on_action(cx.listener(|this, _: &Activate, _, cx| this.activate(cx)))
             .child(rows)
-            .child(crate::controls::scrollbar(&t, &self.scroll))
+            .child(crate::widgets::controls::scrollbar(&t, &self.scroll))
     }
 }
 

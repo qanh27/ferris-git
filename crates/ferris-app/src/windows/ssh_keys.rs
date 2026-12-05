@@ -10,10 +10,10 @@ use ferris_service::ssh_keys::{self, SshError, SshKey};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::*;
 
-use crate::commit_form::CommitForm;
 use crate::fonts;
 use crate::settings;
 use crate::theme::{self, Theme, fonts as type_scale};
+use crate::views::commit_form::CommitForm;
 
 /// The last thing done, or why it failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -210,7 +210,7 @@ impl SshKeysEditor {
     }
 
     fn upload(&mut self, key: SshKey, account: Account, cx: &mut Context<Self>) {
-        let found = crate::accounts::git_env(cx);
+        let found = crate::windows::accounts::git_env(cx);
         let name = key.name();
         let to = account.hosting.label();
         self.run(
@@ -245,7 +245,7 @@ impl SshKeysEditor {
         label: impl Into<SharedString>,
         on: bool,
     ) -> Stateful<Div> {
-        let b = crate::controls::button(t, id, label, None);
+        let b = crate::widgets::controls::button(t, id, label, None);
         if on {
             b.bg(t.raised).border_color(t.rule).text_color(t.text)
         } else {

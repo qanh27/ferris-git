@@ -9,11 +9,11 @@ use gpui_kit::*;
 
 use super::{Workspace, display_path};
 use crate::actions::{CloneRepo, OpenRepo};
-use crate::commit_form::CommitForm;
 use crate::fonts;
 use crate::repo_scan;
 use crate::state;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::views::commit_form::CommitForm;
 
 /// The start page's own state; the bookmarks themselves live in `AppState`.
 #[derive(Default)]
@@ -469,7 +469,7 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&self.start_scroll)
-            .child(crate::controls::scrollbar(t, &self.start_scroll))
+            .child(crate::widgets::controls::scrollbar(t, &self.start_scroll))
             .flex()
             .flex_col()
             .items_center()

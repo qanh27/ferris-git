@@ -189,7 +189,7 @@ impl Render for ConfirmDialog {
         }
         div()
             .id("confirm-scrim")
-            .map(|d| crate::controls::trap_tab(d, &self.root))
+            .map(|d| crate::widgets::controls::trap_tab(d, &self.root))
             .role(Role::Dialog)
             .aria_label(self.lines.first().cloned().unwrap_or_default())
             .key_context(CONFIRM_CONTEXT)
@@ -234,7 +234,7 @@ impl Render for ConfirmDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                crate::controls::button(
+                                crate::widgets::controls::button(
                                     &t,
                                     "confirm-cancel",
                                     "Cancel",
@@ -248,7 +248,7 @@ impl Render for ConfirmDialog {
                                 )),
                             )
                             .child(
-                                crate::controls::button(
+                                crate::widgets::controls::button(
                                     &t,
                                     "confirm-ok",
                                     self.action,

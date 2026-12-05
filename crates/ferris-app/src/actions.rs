@@ -3,7 +3,7 @@
 
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
-use crate::toolbar::Command;
+use crate::views::toolbar::Command;
 
 actions!(
     ferris,
@@ -475,7 +475,7 @@ pub fn repo_command(command: Command) -> &'static RepoCommand {
 
 /// The menu bar: the app menu and Repository, built from the same table.
 /// The menu bar; the Repository menu lists `custom` actions.
-pub fn menus(custom: &[crate::custom_actions::CustomAction]) -> Vec<Menu> {
+pub fn menus(custom: &[crate::windows::custom_actions::CustomAction]) -> Vec<Menu> {
     vec![
         Menu::new("ferris-git").items([
             MenuItem::action("About ferris-git", About),
@@ -599,14 +599,16 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Activate, Some(LIST_CONTEXT)),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &OpenSettings, cx| crate::settings_window::open(cx));
-    cx.on_action(|_: &About, cx| crate::about_window::open(cx));
+    cx.on_action(|_: &OpenSettings, cx| crate::windows::settings_window::open(cx));
+    cx.on_action(|_: &About, cx| crate::windows::about_window::open(cx));
     cx.on_action(|_: &RevealLogs, _| crate::logs::reveal());
 }
 
 /// "Custom Actions", a submenu of every action run on the repository;
 /// none until one is added in Settings.
-fn custom_actions_menu(custom: &[crate::custom_actions::CustomAction]) -> Option<MenuItem> {
+fn custom_actions_menu(
+    custom: &[crate::windows::custom_actions::CustomAction],
+) -> Option<MenuItem> {
     if custom.is_empty() {
         return None;
     }

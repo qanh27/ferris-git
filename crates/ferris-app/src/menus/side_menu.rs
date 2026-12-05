@@ -9,7 +9,7 @@ use crate::actions::{
     FetchRemote, MergeBranch, OpenInNewTab, PopStash, PruneWorktrees, Push, PushTag, RebaseOnto,
     RemoveWorktree, SyncSubmodule, TrackBranch, UpdateSubmodule,
 };
-use crate::sidebar::Open;
+use crate::views::sidebar::Open;
 
 /// The row that was right-clicked.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,7 +298,7 @@ pub fn show_entries(
 #[cfg(test)]
 mod tests {
     use super::{Entry, Target, entries};
-    use crate::sidebar::Open;
+    use crate::views::sidebar::Open;
 
     fn all_targets() -> Vec<Target> {
         vec![

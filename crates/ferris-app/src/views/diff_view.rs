@@ -20,11 +20,11 @@ use gpui_kit::*;
 use crate::actions::{
     ClearSelection, DIFF_CONTEXT, ExtendNext, ExtendPrev, SelectNext, SelectPrev, ToggleStage,
 };
-use crate::details::{display_path, tag};
 use crate::fonts;
 use crate::format::thousands;
-use crate::highlight::{self, BlobSpans};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::views::details::{display_path, tag};
+use crate::views::highlight::{self, BlobSpans};
 
 /// Diffs with more lines than this show a "Show anyway" note first.
 pub const LARGE_LINES: usize = 5_000;
@@ -773,7 +773,7 @@ impl DiffView {
             .on_mouse_up(MouseButton::Left, cx.listener(stop))
             .on_mouse_up_out(MouseButton::Left, cx.listener(stop))
             .child(list)
-            .child(crate::controls::scrollbar(&t, &self.scroll))
+            .child(crate::widgets::controls::scrollbar(&t, &self.scroll))
     }
 }
 
@@ -977,7 +977,7 @@ fn hunk_button(
     label: &'static str,
     ink: Rgba,
 ) -> Stateful<Div> {
-    crate::controls::focus_ring(div().id((id, hunk)), t)
+    crate::widgets::controls::focus_ring(div().id((id, hunk)), t)
         .role(Role::Button)
         .aria_label(label)
         .h(px(18.))

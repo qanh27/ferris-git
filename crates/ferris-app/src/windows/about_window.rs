@@ -87,7 +87,7 @@ fn link(t: &Theme, id: &'static str, label: &'static str, enabled: bool) -> Stat
         .font_weight(FontWeight::SEMIBOLD)
         .child(label);
     if enabled {
-        crate::controls::focus_ring(d, t)
+        crate::widgets::controls::focus_ring(d, t)
             .text_color(t.link)
             .cursor_pointer()
             .hover(|s| s.bg(t.raised))

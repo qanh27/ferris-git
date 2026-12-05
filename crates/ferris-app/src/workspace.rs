@@ -16,14 +16,14 @@ use crate::actions::{
     Stash, TrackBranch, repo_command,
 };
 use crate::assets::icon;
-use crate::clone_dialog::{CloneDialog, CloneDialogEvent};
-use crate::commit_form::RecentMessages;
-use crate::discarded::DiscardedFiles;
+use crate::dialogs::clone_dialog::{CloneDialog, CloneDialogEvent};
 use crate::fonts;
 use crate::repo_view::{CommitAction, FileAction, RepoView, RepoViewEvent, SideAction};
 use crate::state::{self, AppState};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::toolbar::{self, Command};
+use crate::views::commit_form::RecentMessages;
+use crate::views::discarded::DiscardedFiles;
+use crate::views::toolbar::{self, Command};
 
 mod browser;
 

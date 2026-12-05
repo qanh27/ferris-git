@@ -37,7 +37,7 @@ pub struct Settings {
     /// Where the Clone dialog puts new clones; `None` is the home folder.
     pub clone_into: Option<PathBuf>,
     /// The person's own commands, in the commit, file and Repository menus.
-    pub custom_actions: Vec<crate::custom_actions::CustomAction>,
+    pub custom_actions: Vec<crate::windows::custom_actions::CustomAction>,
     /// Signed-in hosting accounts; their tokens are in the Keychain.
     pub accounts: Vec<ferris_core::Account>,
 }

@@ -11,12 +11,12 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{Cancel, CloseTab, SETTINGS_CONTEXT};
-use crate::commit_form::CommitForm;
-use crate::controls::{checkbox, segment};
 use crate::external::{Editor, TerminalApp};
 use crate::fonts;
 use crate::settings::{self, CODE_SIZES, CONTEXT_LINES, FETCH_MINUTES, Settings, ThemeChoice};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::{checkbox, segment};
 
 const WIDTH: f32 = 560.;
 const LABEL_W: f32 = 170.;
@@ -206,9 +206,9 @@ fn apply_text(
 pub struct SettingsWindow {
     /// The window's scroll position, which its scrollbar follows.
     scroll: ScrollHandle,
-    custom: Entity<crate::custom_actions::CustomActionsEditor>,
-    accounts: Entity<crate::accounts::AccountsEditor>,
-    ssh_keys: Entity<crate::ssh_keys::SshKeysEditor>,
+    custom: Entity<crate::windows::custom_actions::CustomActionsEditor>,
+    accounts: Entity<crate::windows::accounts::AccountsEditor>,
+    ssh_keys: Entity<crate::windows::ssh_keys::SshKeysEditor>,
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
@@ -327,9 +327,10 @@ impl SettingsWindow {
             git_in_use: (s.git_path.clone(), git_in_use),
             git_check: Task::ready(()),
             scroll: ScrollHandle::new(),
-            custom: cx.new(|cx| crate::custom_actions::CustomActionsEditor::new(window, cx)),
-            accounts: cx.new(|cx| crate::accounts::AccountsEditor::new(window, cx)),
-            ssh_keys: cx.new(|cx| crate::ssh_keys::SshKeysEditor::new(window, cx)),
+            custom: cx
+                .new(|cx| crate::windows::custom_actions::CustomActionsEditor::new(window, cx)),
+            accounts: cx.new(|cx| crate::windows::accounts::AccountsEditor::new(window, cx)),
+            ssh_keys: cx.new(|cx| crate::windows::ssh_keys::SshKeysEditor::new(window, cx)),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -822,7 +823,7 @@ impl Render for SettingsWindow {
             .size_full()
             .overflow_y_scroll()
             .track_scroll(&self.scroll)
-            .child(crate::controls::scrollbar(&t, &self.scroll))
+            .child(crate::widgets::controls::scrollbar(&t, &self.scroll))
             .bg(t.bg)
             .font(fonts::ui(FontWeight::NORMAL))
             .text_size(px(13.))

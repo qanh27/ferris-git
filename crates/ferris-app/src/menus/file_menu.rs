@@ -12,7 +12,7 @@ use crate::actions::{
     OpenFile, ResetFile, ResolveFile, RevealFile, StageFile, StopTrackingFile, TrackLfsFile,
     UnstageFile,
 };
-use crate::side_menu::{Entry, disabled_if, item};
+use crate::menus::side_menu::{Entry, disabled_if, item};
 
 const HISTORY_READY: bool = true;
 const BLAME_READY: bool = true;

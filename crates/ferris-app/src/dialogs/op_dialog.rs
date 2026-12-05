@@ -8,10 +8,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
-use crate::commit_form::CommitForm;
-use crate::controls::{check_mark, option_row, radio_mark};
 use crate::fonts;
 use crate::theme::{self, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::{check_mark, option_row, radio_mark};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
@@ -1068,7 +1068,7 @@ impl Render for OpDialog {
         let label = |s: &'static str| div().text_size(px(12.)).text_color(t.muted).child(s);
         div()
             .id("op-scrim")
-            .map(|d| crate::controls::trap_tab(d, &self.root))
+            .map(|d| crate::widgets::controls::trap_tab(d, &self.root))
             .role(Role::Dialog)
             .aria_label(self.kind.title())
             .key_context(CONFIRM_CONTEXT)
@@ -1087,10 +1087,16 @@ impl Render for OpDialog {
                     .chain(this.second.iter())
                     .map(|i| i.read(cx).focus_handle(cx))
                     .collect();
-                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
-                    crate::controls::Enter::Run => this.submit(cx),
-                    crate::controls::Enter::Cancel => cx.emit(OpDialogEvent::Cancelled),
-                    crate::controls::Enter::Pass => cx.propagate(),
+                match crate::widgets::controls::enter(
+                    window,
+                    &fields,
+                    &this.root,
+                    &this.ok,
+                    &this.cancel,
+                ) {
+                    crate::widgets::controls::Enter::Run => this.submit(cx),
+                    crate::widgets::controls::Enter::Cancel => cx.emit(OpDialogEvent::Cancelled),
+                    crate::widgets::controls::Enter::Pass => cx.propagate(),
                 }
             }))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled)))
@@ -1149,7 +1155,7 @@ impl Render for OpDialog {
                                     })
                                     .children(suggestions.iter().enumerate().map(|(i, name)| {
                                         let fill = name.clone();
-                                        crate::controls::focus_ring(
+                                        crate::widgets::controls::focus_ring(
                                             div().id(("merge-suggestion", i)),
                                             &t,
                                         )
@@ -1256,7 +1262,7 @@ impl Render for OpDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                crate::controls::button(
+                                crate::widgets::controls::button(
                                     &t,
                                     "op-cancel",
                                     "Cancel",
@@ -1270,23 +1276,26 @@ impl Render for OpDialog {
                                 )),
                             )
                             .child(
-                                crate::controls::button(&t, "op-ok", action, Some(&self.ok))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .map(|b| match (enabled, force) {
-                                        // As the commit form's disabled Commit.
-                                        (false, _) => b
-                                            .bg(transparent_black())
-                                            .border_color(t.rule)
-                                            .text_color(t.faint)
-                                            .cursor_default(),
-                                        (true, true) => b.bg(t.danger).text_color(t.on_cobalt),
-                                        (true, false) => {
-                                            b.bg(t.primary_bg).text_color(t.primary_fg)
-                                        }
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
-                                    ),
+                                crate::widgets::controls::button(
+                                    &t,
+                                    "op-ok",
+                                    action,
+                                    Some(&self.ok),
+                                )
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .map(|b| match (enabled, force) {
+                                    // As the commit form's disabled Commit.
+                                    (false, _) => b
+                                        .bg(transparent_black())
+                                        .border_color(t.rule)
+                                        .text_color(t.faint)
+                                        .cursor_default(),
+                                    (true, true) => b.bg(t.danger).text_color(t.on_cobalt),
+                                    (true, false) => b.bg(t.primary_bg).text_color(t.primary_fg),
+                                })
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
+                                ),
                             ),
                     ),
             )

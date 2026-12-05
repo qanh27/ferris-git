@@ -10,9 +10,9 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::commit_form::CommitForm;
-use crate::controls::segment;
 use crate::theme::{self, Theme, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::segment;
 
 pub enum RepoBrowserEvent {
     /// Clone this URL.
@@ -92,7 +92,7 @@ impl RepoBrowser {
                 );
             return;
         }
-        let found = crate::accounts::git_env(cx);
+        let found = crate::windows::accounts::git_env(cx);
         let job = cx.background_executor().spawn(async move {
             let (env, home) = found?;
             let token = hosting::token(&env, &home, &account).map_err(|e| e.to_string())?;
@@ -199,7 +199,7 @@ impl Render for RepoBrowser {
                         .overflow_y_scroll()
                         .children(shown.into_iter().enumerate().map(|(ix, r)| {
                             let url = if ssh { r.ssh.clone() } else { r.https.clone() };
-                            crate::controls::focus_ring(div().id(("clone-repo", ix)), &t)
+                            crate::widgets::controls::focus_ring(div().id(("clone-repo", ix)), &t)
                                 .role(Role::Button)
                                 .aria_label(SharedString::from(r.name.clone()))
                                 .h(px(30.))

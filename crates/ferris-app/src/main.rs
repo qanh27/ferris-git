@@ -1,54 +1,26 @@
 //! ferris-git desktop app entry point.
 
-mod about_window;
-mod accounts;
 mod actions;
 mod assets;
-mod blame_view;
-mod clone_dialog;
-mod command_log;
-mod commit_form;
-mod commit_menu;
-mod confirm;
-mod controls;
-mod custom_actions;
-mod details;
-mod diff_view;
-mod discarded;
+mod dialogs;
 mod external;
-mod file_history;
-mod file_menu;
-mod file_status;
 mod fonts;
 mod format;
-mod graph;
-mod highlight;
 mod issue_links;
-mod job_progress;
 mod logs;
-mod merge_view;
-mod op_banner;
-mod op_dialog;
-mod rebase_dialog;
-mod repo_browser;
+mod menus;
 mod repo_scan;
-mod repo_settings;
 mod repo_view;
 mod resolve;
-mod search_view;
 mod settings;
-mod settings_window;
-mod side_menu;
-mod sidebar;
-mod sign_in;
 #[cfg(feature = "snapshot")]
 mod snapshot;
-mod ssh_keys;
 mod state;
 #[allow(dead_code)] // State-tag and diff tokens are used from M1-18/19.
 mod theme;
-mod toolbar;
-mod virtual_list;
+mod views;
+mod widgets;
+mod windows;
 mod workspace;
 
 use gpui_kit::*;
@@ -136,7 +108,7 @@ fn main() {
         .detach();
         #[cfg(feature = "snapshot")]
         if snapshot::settings_screen() {
-            settings_window::open(cx);
+            windows::settings_window::open(cx);
         }
         // Snapshot runs stay in the background so they never take the keyboard.
         if !(cfg!(feature = "snapshot") && std::env::var_os("FERRIS_SNAPSHOT").is_some()) {

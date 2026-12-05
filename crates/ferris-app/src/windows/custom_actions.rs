@@ -11,11 +11,11 @@ use gpui_kit::*;
 use serde::{Deserialize, Serialize};
 
 use crate::actions::RunCustomAction;
-use crate::commit_form::CommitForm;
 use crate::fonts;
+use crate::menus::side_menu::{Entry, item};
 use crate::settings;
-use crate::side_menu::{Entry, item};
 use crate::theme::{self, Theme, fonts as type_scale};
+use crate::views::commit_form::CommitForm;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -162,7 +162,7 @@ impl CustomActionsEditor {
     }
 
     fn button(t: &Theme, id: impl Into<ElementId>, label: &'static str, on: bool) -> Stateful<Div> {
-        crate::controls::button(t, id, label, None).map(|b| {
+        crate::widgets::controls::button(t, id, label, None).map(|b| {
             if on {
                 b.bg(t.raised).border_color(t.rule).text_color(t.text)
             } else {
@@ -285,7 +285,7 @@ impl Render for CustomActionsEditor {
 #[cfg(test)]
 mod tests {
     use super::{CustomAction, entries, problem, process};
-    use crate::side_menu::Entry;
+    use crate::menus::side_menu::Entry;
 
     fn action(name: &str) -> CustomAction {
         CustomAction {

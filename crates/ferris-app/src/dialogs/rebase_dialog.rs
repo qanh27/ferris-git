@@ -9,10 +9,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
-use crate::commit_form::CommitForm;
-use crate::controls::segment;
 use crate::fonts;
 use crate::theme::{self, Theme, metrics};
+use crate::views::commit_form::CommitForm;
+use crate::widgets::controls::segment;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebaseDialogEvent {
@@ -386,7 +386,7 @@ impl Render for RebaseDialog {
         let rows: Vec<AnyElement> = (0..n).map(|ix| self.row(&t, ix, window, cx)).collect();
         div()
             .id("rebase-scrim")
-            .map(|d| crate::controls::trap_tab(d, &self.root))
+            .map(|d| crate::widgets::controls::trap_tab(d, &self.root))
             .role(Role::Dialog)
             .aria_label("Rebase interactively")
             .key_context(CONFIRM_CONTEXT)
@@ -405,10 +405,18 @@ impl Render for RebaseDialog {
                     cx.propagate();
                     return;
                 }
-                match crate::controls::enter(window, &[], &this.root, &this.ok, &this.cancel) {
-                    crate::controls::Enter::Run => this.submit(cx),
-                    crate::controls::Enter::Cancel => cx.emit(RebaseDialogEvent::Cancelled),
-                    crate::controls::Enter::Pass => cx.propagate(),
+                match crate::widgets::controls::enter(
+                    window,
+                    &[],
+                    &this.root,
+                    &this.ok,
+                    &this.cancel,
+                ) {
+                    crate::widgets::controls::Enter::Run => this.submit(cx),
+                    crate::widgets::controls::Enter::Cancel => {
+                        cx.emit(RebaseDialogEvent::Cancelled)
+                    }
+                    crate::widgets::controls::Enter::Pass => cx.propagate(),
                 }
             }))
             .child(
@@ -457,7 +465,7 @@ impl Render for RebaseDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                crate::controls::button(
+                                crate::widgets::controls::button(
                                     &t,
                                     "rebase-cancel",
                                     "Cancel",
@@ -473,21 +481,26 @@ impl Render for RebaseDialog {
                                 )),
                             )
                             .child(
-                                crate::controls::button(&t, "rebase-ok", action, Some(&self.ok))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .map(|b| {
-                                        if enabled {
-                                            b.bg(t.primary_bg).text_color(t.primary_fg)
-                                        } else {
-                                            b.bg(transparent_black())
-                                                .border_color(t.rule)
-                                                .text_color(t.faint)
-                                                .cursor_default()
-                                        }
-                                    })
-                                    .on_click(
-                                        cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
-                                    ),
+                                crate::widgets::controls::button(
+                                    &t,
+                                    "rebase-ok",
+                                    action,
+                                    Some(&self.ok),
+                                )
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .map(|b| {
+                                    if enabled {
+                                        b.bg(t.primary_bg).text_color(t.primary_fg)
+                                    } else {
+                                        b.bg(transparent_black())
+                                            .border_color(t.rule)
+                                            .text_color(t.faint)
+                                            .cursor_default()
+                                    }
+                                })
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.submit(cx)),
+                                ),
                             ),
                     ),
             )

@@ -147,6 +147,6 @@ pub fn screen(
                     )
                 })
                 .children(rows)
-                .child(crate::controls::scrollbar(t, scroll)),
+                .child(crate::widgets::controls::scrollbar(t, scroll)),
         )
 }

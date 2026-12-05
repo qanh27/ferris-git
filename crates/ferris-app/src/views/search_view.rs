@@ -10,12 +10,12 @@ use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::commit_form::CommitForm;
-use crate::controls::segment;
-use crate::file_history::commit_row;
 use crate::format::now_secs;
 use crate::theme::{self, Theme};
-use crate::virtual_list::{ListEvent, RowRenderer, VirtualList};
+use crate::views::commit_form::CommitForm;
+use crate::views::file_history::commit_row;
+use crate::widgets::controls::segment;
+use crate::widgets::virtual_list::{ListEvent, RowRenderer, VirtualList};
 
 pub type SearchReader = Arc<dyn Fn(SearchMode, &str) -> Result<Vec<CommitSummary>> + Send + Sync>;
 

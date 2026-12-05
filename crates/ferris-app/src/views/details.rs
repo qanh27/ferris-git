@@ -12,7 +12,7 @@ use crate::fonts;
 use crate::format::date_time;
 use crate::issue_links::Linker;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::virtual_list::{RowRenderer, VirtualList};
+use crate::widgets::virtual_list::{RowRenderer, VirtualList};
 
 /// Width of the details pane; the diff takes the rest.
 pub const WIDTH: f32 = 380.;
@@ -402,7 +402,7 @@ mod tests {
     // Not `super::*`: gpui_kit's `test` macro would shadow `#[test]`.
     use super::{display_path, file_rows, pane, tag};
     use crate::theme::Theme;
-    use crate::virtual_list::VirtualList;
+    use crate::widgets::virtual_list::VirtualList;
     use ferris_core::{ChangeKind, CommitDetail, CommitSummary, FileChange, Oid, Signature, Time};
     use gpui_kit::{
         AppContext, Context, Entity, InputEvent, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,

@@ -9,11 +9,11 @@ use ferris_core::{CommitSummary, DiffSpec, FileCommit, FileDiff, Oid, Result};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::diff_view::{BlobReader, DiffView};
 use crate::fonts;
 use crate::format::{now_secs, relative_date};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::virtual_list::{ListEvent, RowRenderer, VirtualList};
+use crate::views::diff_view::{BlobReader, DiffView};
+use crate::widgets::virtual_list::{ListEvent, RowRenderer, VirtualList};
 
 pub type LogReader = Arc<dyn Fn(&Path) -> Result<Vec<FileCommit>> + Send + Sync>;
 pub type DiffReader = Arc<dyn Fn(&DiffSpec) -> Result<Vec<FileDiff>> + Send + Sync>;
@@ -226,7 +226,7 @@ fn rows(commits: Rc<Vec<FileCommit>>) -> RowRenderer {
         let Some(c) = commits.get(ix) else {
             return div().into_any_element();
         };
-        let (letter, ink) = crate::details::tag(&c.change, &t);
+        let (letter, ink) = crate::views::details::tag(&c.change, &t);
         // The name the file had in this commit, when it isn't the one asked
         // about (newest first, so the first row has the current name).
         let was = commits

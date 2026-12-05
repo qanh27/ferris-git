@@ -9,9 +9,9 @@ use ferris_diff::merge::{Take, merged_text, parse_merge};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::controls::segment;
 use crate::fonts;
 use crate::theme::{self, Theme, fonts as type_scale};
+use crate::widgets::controls::segment;
 
 pub type MergeReader = Arc<dyn Fn(&Path) -> Result<String> + Send + Sync>;
 
@@ -397,7 +397,7 @@ impl Render for MergeView {
                             .child(format!("{done} of {} conflicts resolved", takes.len())),
                     )
                     .child(
-                        crate::controls::button(&t, "merge-cancel", "Cancel", None)
+                        crate::widgets::controls::button(&t, "merge-cancel", "Cancel", None)
                             .bg(t.raised)
                             .border_color(t.rule)
                             .text_color(t.text)
@@ -406,7 +406,7 @@ impl Render for MergeView {
                             ),
                     )
                     .child(
-                        crate::controls::button(&t, "merge-save", "Save and Stage", None)
+                        crate::widgets::controls::button(&t, "merge-save", "Save and Stage", None)
                             .font_weight(FontWeight::SEMIBOLD)
                             .map(|b| {
                                 if ready {

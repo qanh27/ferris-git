@@ -129,7 +129,7 @@ pub fn op_banner(
     on_action: impl Fn(SequencerAction, &mut Window, &mut App) + Clone + 'static,
 ) -> Div {
     let secondary = |id, label| {
-        crate::controls::button(t, id, label, None)
+        crate::widgets::controls::button(t, id, label, None)
             .bg(t.panel)
             .border_color(t.rule)
             .text_color(t.text)
@@ -192,7 +192,7 @@ pub fn op_banner(
                 d.child(secondary("op-skip", "Skip").on_click(press(SequencerAction::Skip)))
             })
             .child(match blocked {
-                Some(why) => crate::controls::button(t, "op-continue", "Continue", None)
+                Some(why) => crate::widgets::controls::button(t, "op-continue", "Continue", None)
                     .bg(t.raised)
                     .border_color(t.rule)
                     .text_color(t.faint)
@@ -201,7 +201,7 @@ pub fn op_banner(
                     // Disabled: skipped by Tab.
                     .tab_stop(false)
                     .tooltip(move |window, cx| Tooltip::new(why.clone()).build(window, cx)),
-                None => crate::controls::button(t, "op-continue", "Continue", None)
+                None => crate::widgets::controls::button(t, "op-continue", "Continue", None)
                     .bg(t.primary_bg)
                     .text_color(t.primary_fg)
                     .font_weight(FontWeight::SEMIBOLD)
@@ -241,7 +241,7 @@ pub fn reset_strip(
                 .child(text),
         )
         .child(
-            crate::controls::button(t, "reset-undo", "Undo", None)
+            crate::widgets::controls::button(t, "reset-undo", "Undo", None)
                 .bg(t.panel)
                 .border_color(t.rule)
                 .text_color(t.text)
@@ -249,7 +249,7 @@ pub fn reset_strip(
                 .on_click(on_undo),
         )
         .child(
-            crate::controls::button(t, "reset-dismiss", "Dismiss", None)
+            crate::widgets::controls::button(t, "reset-dismiss", "Dismiss", None)
                 .px(px(8.))
                 .text_color(t.muted)
                 .hover(|s| s.bg(t.rule))

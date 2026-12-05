@@ -15,14 +15,14 @@ use gpui_kit::*;
 
 use crate::actions::{ToggleStage, UnstageSelected};
 use crate::assets::icon;
-use crate::commit_form::{CommitForm, CommitFormEvent, CommitTarget};
-use crate::controls::{check_mark, segment};
-use crate::diff_view::{BlobReader, DiffEvent, DiffView, StageSide};
 use crate::fonts;
 use crate::format::thousands;
-use crate::merge_view::{MergeEvent, MergeReader, MergeView};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
+use crate::views::commit_form::{CommitForm, CommitFormEvent, CommitTarget};
+use crate::views::diff_view::{BlobReader, DiffEvent, DiffView, StageSide};
+use crate::views::merge_view::{MergeEvent, MergeReader, MergeView};
+use crate::widgets::controls::{check_mark, segment};
+use crate::widgets::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
 
 /// Width of the two file lists; the diff takes the rest.
 const LISTS_WIDTH: f32 = 420.;
@@ -590,7 +590,7 @@ impl FileStatusView {
             })
         };
         let secondary = |id, label: String| {
-            crate::controls::button(t, id, label, None)
+            crate::widgets::controls::button(t, id, label, None)
                 .bg(t.panel)
                 .border_color(t.rule)
                 .text_color(t.text)
@@ -676,7 +676,7 @@ impl FileStatusView {
                         )),
                     )
                     .child(
-                        crate::controls::button(t, "resolve-mark", "Mark Resolved", None)
+                        crate::widgets::controls::button(t, "resolve-mark", "Mark Resolved", None)
                             .bg(t.cobalt)
                             .text_color(t.on_cobalt)
                             .on_click(run(GitOp::Stage {
@@ -786,22 +786,23 @@ impl FileStatusView {
     }
 
     /// The context menu of row `ix` in `side`'s list; none for folders.
-    fn menu_for(&self, side: Side, ix: usize, cx: &App) -> Vec<crate::side_menu::Entry> {
+    fn menu_for(&self, side: Side, ix: usize, cx: &App) -> Vec<crate::menus::side_menu::Entry> {
         let Some(Row::File { item, .. }) = self.row_list(side).get(ix) else {
             return Vec::new();
         };
         let Some(item) = self.items(side).get(*item) else {
             return Vec::new();
         };
-        let mut entries = crate::file_menu::status_entries(&crate::file_menu::StatusFile {
-            path: item.path.clone(),
-            staged: side == Side::Staged,
-            state: item.state,
-            rebasing: self.rebasing,
-            on_disk: self.workdir.join(&item.path).exists(),
-            lfs: self.lfs.contains(&item.path),
-        });
-        entries.extend(crate::custom_actions::entries(
+        let mut entries =
+            crate::menus::file_menu::status_entries(&crate::menus::file_menu::StatusFile {
+                path: item.path.clone(),
+                staged: side == Side::Staged,
+                state: item.state,
+                rebasing: self.rebasing,
+                on_disk: self.workdir.join(&item.path).exists(),
+                lfs: self.lfs.contains(&item.path),
+            });
+        entries.extend(crate::windows::custom_actions::entries(
             &crate::settings::get(cx).custom_actions,
             None,
             Some(item.path.clone()),
@@ -1322,7 +1323,7 @@ fn spoken_row(items: &[Item], row: &Row) -> String {
     }
 }
 
-fn row_label(items: Rc<Vec<Item>>, rows: Rc<Vec<Row>>) -> crate::virtual_list::RowLabel {
+fn row_label(items: Rc<Vec<Item>>, rows: Rc<Vec<Row>>) -> crate::widgets::virtual_list::RowLabel {
     Rc::new(move |ix| {
         rows.get(ix)
             .map(|row| spoken_row(&items, row))
@@ -1584,7 +1585,7 @@ impl Render for FileStatusView {
                                             .items_center()
                                             .py(px(24.))
                                             .child(panel.my_auto())
-                                            .child(crate::controls::scrollbar(
+                                            .child(crate::widgets::controls::scrollbar(
                                                 &t,
                                                 &self.resolve_scroll,
                                             )),
@@ -1955,7 +1956,10 @@ mod tests {
         let diff = host.read_with(cx, |h, cx| h.view.read(cx).diff.clone());
         diff.update(cx, |d, cx| {
             d.set_stage(None, cx);
-            d.set_file(Some(Arc::new(crate::diff_view::tests::two_hunks())), cx);
+            d.set_file(
+                Some(Arc::new(crate::views::diff_view::tests::two_hunks())),
+                cx,
+            );
         });
         cx.run_until_parked();
         cx.update(|window, cx| {
