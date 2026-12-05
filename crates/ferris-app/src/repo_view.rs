@@ -2262,6 +2262,18 @@ impl RepoView {
                     self.load_lfs_locks(cx);
                 }
                 self.head = self.service.head();
+                // Undo only makes sense while HEAD is where the reset left it.
+                let head_at = match &self.head {
+                    Some(Head::Branch { target, .. } | Head::Detached { target }) => Some(*target),
+                    _ => None,
+                };
+                if self
+                    .last_reset
+                    .as_ref()
+                    .is_some_and(|r| head_at != Some(r.to))
+                {
+                    self.last_reset = None;
+                }
                 self.refresh_rows(cx);
                 self.dev_open();
             }

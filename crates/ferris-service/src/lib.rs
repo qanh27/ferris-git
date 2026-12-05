@@ -343,7 +343,7 @@ impl RepoService {
             };
             // Through `reset_to`, so a hard undo backs up what was edited
             // since the reset instead of overwriting it.
-            let undo = inner.repo.reset_to(record.from, record.mode, &ctx)?;
+            let undo = inner.repo.undo_reset_to(&record, &ctx)?;
             if !undo.backups.is_empty() {
                 inner.send(Event::Discarded(undo.backups));
             }

@@ -219,11 +219,26 @@ pub fn default_path() -> Option<PathBuf> {
 }
 
 /// A missing or unreadable file gives the default state; a broken one is
-/// logged, so the app still starts.
+/// moved aside (`state.json.bad-<secs>`) and logged, so the app still starts.
 pub fn load(path: &Path) -> AppState {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            tracing::warn!("ignoring unreadable {}: {err}", path.display());
+            // Keep the file for recovery: the next save would overwrite it
+            // with defaults, losing bookmarks and the discarded-files index.
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let aside = path.with_extension(format!("json.bad-{secs}"));
+            match std::fs::rename(path, &aside) {
+                Ok(()) => tracing::warn!(
+                    "{} couldn't be read ({err}); kept it as {}",
+                    path.display(),
+                    aside.display()
+                ),
+                Err(e) => {
+                    tracing::warn!("{} couldn't be read ({err}) or moved ({e})", path.display())
+                }
+            }
             AppState::default()
         }),
         Err(_) => AppState::default(),
@@ -247,6 +262,26 @@ mod tests {
     use super::{AppState, MAX_DISCARDED, MAX_MESSAGES, MAX_RECENTS, load, matches, save};
     use ferris_core::{Backup, Oid};
     use std::path::PathBuf;
+
+    #[test]
+    fn an_unreadable_file_is_kept_aside_not_overwritten() {
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        assert_eq!(load(&path), AppState::default());
+        assert!(!path.exists(), "moved aside");
+        let kept: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(kept.len(), 1);
+        assert!(kept[0].starts_with("state.json.bad-"), "{kept:?}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(&kept[0])).unwrap(),
+            "{ not json"
+        );
+    }
 
     #[test]
     fn bookmarks_live_in_groups_once_each() {

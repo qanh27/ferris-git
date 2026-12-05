@@ -1842,6 +1842,25 @@ impl Repository {
         }) {
             return Err(fail("a reworded commit needs a message".to_owned()));
         }
+        // The plan was read when the dialog opened. If HEAD has moved since
+        // (a commit made elsewhere, another branch checked out), running it
+        // would drop the new commits or rewrite the wrong branch.
+        if let GitOp::RebaseInteractive { base, .. } = op {
+            let out = self.cli.run(["rev-list", &format!("{base}..HEAD")])?;
+            if !out.success() {
+                return Err(classify(&out));
+            }
+            let now: std::collections::HashSet<String> =
+                out.stdout_str().lines().map(str::to_owned).collect();
+            let planned: std::collections::HashSet<String> =
+                steps.iter().map(|s| s.id.to_string()).collect();
+            if now != planned {
+                return Err(fail(
+                    "the branch changed since the plan was made. Open Interactive Rebase again to see its commits now."
+                        .to_owned(),
+                ));
+            }
+        }
         let dir = self.git_dir().join("ferris-rebase");
         // Left from a finished rebase; an `exec` may still need them until
         // then, so they are cleared here rather than after.
@@ -3234,6 +3253,37 @@ done
     }
 
     #[test]
+    fn an_interactive_rebase_refuses_a_plan_made_before_head_moved() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let base = Oid::from_hex(fx.git(&["rev-parse", "HEAD~2"]).as_bytes()).unwrap();
+        let plan: Vec<RebaseStep> = repo
+            .rebase_plan(base)
+            .unwrap()
+            .into_iter()
+            .map(|c| RebaseStep {
+                action: RebaseAction::Pick,
+                id: c.summary.id,
+                message: None,
+            })
+            .collect();
+        // A commit made after the plan was read.
+        std::fs::write(fx.path().join("late.txt"), "late\n").unwrap();
+        fx.git(&["add", "late.txt"]);
+        fx.git(&["commit", "-qm", "Late"]);
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        let refused = repo.run_op(
+            &GitOp::RebaseInteractive { base, steps: plan },
+            &OpContext::default(),
+        );
+        assert!(
+            matches!(&refused, Err(GitError::Other { stderr, .. }) if stderr.contains("changed since")),
+            "{refused:?}"
+        );
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), head, "nothing rewritten");
+    }
+
+    #[test]
     fn interactive_rebase_reorders_rewords_folds_and_can_be_undone() {
         let fx = ferris_testutil::fixture("linear");
         let base = fx.git(&["rev-parse", "HEAD"]);
@@ -3301,6 +3351,8 @@ done
                 steps: vec![
                     step(RebaseAction::Edit, one, None),
                     step(RebaseAction::Pick, two, None),
+                    step(RebaseAction::Pick, three, None),
+                    step(RebaseAction::Pick, four, None),
                 ],
             },
             &ctx,

@@ -15,6 +15,8 @@ pub struct ResetRecord {
     pub from: Oid,
     pub to: Oid,
     pub mode: ResetMode,
+    /// The branch that was reset; `None` on a detached HEAD.
+    pub branch: Option<String>,
     /// Changed files a hard reset overwrote, saved first.
     pub backups: Vec<Backup>,
 }
@@ -26,8 +28,9 @@ impl Repository {
     /// asking); if that fails, nothing is reset. Other untracked files are
     /// left alone, as git does.
     pub fn reset_to(&self, target: Oid, mode: ResetMode, ctx: &OpContext) -> Result<ResetRecord> {
-        let from = match self.head()? {
-            Head::Branch { target, .. } | Head::Detached { target } => target,
+        let (from, branch) = match self.head()? {
+            Head::Branch { target, name } => (target, Some(name)),
+            Head::Detached { target } => (target, None),
             Head::Unborn { .. } => {
                 return Err(GitError::NotFound {
                     what: "a commit to reset from".to_owned(),
@@ -70,12 +73,35 @@ impl Repository {
             from,
             to: target,
             mode,
+            branch,
             backups,
         })
     }
 }
 
 impl Repository {
+    /// Undo `record`: reset back to where the branch was. Refused when HEAD
+    /// has moved since (another branch checked out, a commit made), as it
+    /// would move the wrong branch or drop the new commits.
+    pub fn undo_reset_to(&self, record: &ResetRecord, ctx: &OpContext) -> Result<ResetRecord> {
+        let (now, branch) = match self.head()? {
+            Head::Branch { target, name } => (Some(target), Some(name)),
+            Head::Detached { target } => (Some(target), None),
+            Head::Unborn { .. } => (None, None),
+        };
+        if now != Some(record.to) || branch != record.branch {
+            return Err(GitError::Other {
+                command: GitOp::Reset {
+                    target: record.from,
+                    mode: record.mode,
+                }
+                .command_line(),
+                stderr: "HEAD has moved since the reset, so undoing it now would move the wrong commits. Reset from the History instead.".to_owned(),
+            });
+        }
+        self.reset_to(record.from, record.mode, ctx)
+    }
+
     /// Every file path in `commit`'s tree.
     fn tree_paths(&self, commit: Oid) -> Result<std::collections::HashSet<PathBuf>> {
         let out = self
@@ -125,6 +151,26 @@ mod tests {
         assert!(record.backups.is_empty());
         assert_eq!(fx.git(&["diff", "--cached", "--name-only"]), "");
         assert_eq!(fx.git(&["status", "--porcelain"]), "?? file5.txt");
+    }
+
+    #[test]
+    fn undo_is_refused_once_head_has_moved() {
+        let ctx = OpContext::default();
+        let fx = ferris_testutil::fixture("linear");
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        let record = repo
+            .reset_to(oid(&fx, "HEAD~1"), ResetMode::Mixed, &ctx)
+            .unwrap();
+        assert!(record.branch.is_some());
+        // A commit made elsewhere after the reset.
+        fx.git(&["commit", "-q", "--allow-empty", "-m", "Later"]);
+        let head = oid(&fx, "HEAD");
+        assert!(repo.undo_reset_to(&record, &ctx).is_err());
+        assert_eq!(oid(&fx, "HEAD"), head, "nothing moved");
+        // Back where the reset left it, undo works.
+        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        repo.undo_reset_to(&record, &ctx).unwrap();
+        assert_eq!(oid(&fx, "HEAD"), record.from);
     }
 
     /// git overwrites an untracked file the target tracks without asking:
