@@ -84,9 +84,14 @@ impl TextCache {
 
     /// A history load started: let unreadable commits be tried again.
     pub(crate) fn retry_failed(&mut self) {
-        for id in std::mem::take(&mut self.failed) {
-            self.texts.remove(&id);
+        let failed = std::mem::take(&mut self.failed);
+        if failed.is_empty() {
+            return;
         }
+        self.texts.retain(|id, _| !failed.contains(id));
+        // Their eviction slots go too, or a re-read would be evicted early
+        // by its old slot.
+        self.order.retain(|id| !failed.contains(id));
     }
 
     /// Text the history walk read anyway, so the first screen never waits.
@@ -185,5 +190,16 @@ mod tests {
         }
         assert_eq!(c.texts.len(), CAPACITY);
         assert!(!c.texts.contains_key(&oid(1)), "oldest evicted first");
+    }
+
+    #[test]
+    fn a_retried_row_is_not_evicted_by_its_old_slot() {
+        let mut c = TextCache::default();
+        c.insert(oid(1), RowText::unreadable());
+        c.failed.insert(oid(1));
+        c.retry_failed();
+        assert!(c.order.is_empty() && c.texts.is_empty());
+        c.insert(oid(1), text("read now"));
+        assert_eq!(c.order.len(), 1);
     }
 }

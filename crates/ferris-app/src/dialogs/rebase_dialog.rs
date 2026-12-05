@@ -68,9 +68,14 @@ pub struct RebaseDialog {
 
 /// Why the plan can't run, or `None` when it can.
 fn problem(actions: &[(RebaseAction, bool)], base: Oid) -> Option<String> {
-    if actions.first().is_some_and(|(a, _)| a.folds()) {
+    // Dropped commits don't count: git needs a kept commit to fold into.
+    if actions
+        .iter()
+        .find(|(a, _)| *a != RebaseAction::Drop)
+        .is_some_and(|(a, _)| a.folds())
+    {
         return Some(
-            "The first commit can't be squashed or fixed up: there is nothing before it."
+            "The first kept commit can't be squashed or fixed up: there is nothing before it."
                 .to_owned(),
         );
     }
@@ -536,8 +541,15 @@ mod tests {
         assert!(
             p(&[(Fixup, false), (Pick, false)])
                 .unwrap()
-                .starts_with("The first commit")
+                .starts_with("The first kept commit")
         );
+        assert!(
+            p(&[(Drop, false), (Squash, false), (Pick, false)])
+                .unwrap()
+                .starts_with("The first kept commit"),
+            "git refuses a squash after only dropped commits"
+        );
+        assert_eq!(p(&[(Pick, false), (Drop, false), (Squash, false)]), None);
         assert_eq!(
             p(&[(Reword, false)]).as_deref(),
             Some("Give each reworded commit a message.")

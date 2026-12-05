@@ -2048,7 +2048,7 @@ impl RepoView {
         let dialog = cx.new(|cx| {
             ConfirmDialog::danger(
                 format!("Remove the worktree at {}?", path.display()),
-                "Its folder is deleted. Git refuses if it has uncommitted changes or untracked files, so nothing unsaved is lost; its branch and commits stay.".to_owned(),
+                "Its folder is deleted, including ignored files such as .env or build output. Git refuses if it has uncommitted changes or untracked files; its branch and commits stay.".to_owned(),
                 "Remove",
                 cx,
             )

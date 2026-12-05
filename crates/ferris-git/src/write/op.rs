@@ -1830,9 +1830,13 @@ impl Repository {
         if steps.is_empty() {
             return Err(fail("no commits to rebase".to_owned()));
         }
-        if steps.first().is_some_and(|s| s.action.folds()) {
+        if steps
+            .iter()
+            .find(|s| s.action != RebaseAction::Drop)
+            .is_some_and(|s| s.action.folds())
+        {
             return Err(fail(
-                "the first commit can't be squashed: there is nothing before it to fold into"
+                "the first kept commit can't be squashed: there is nothing before it to fold into"
                     .to_owned(),
             ));
         }
