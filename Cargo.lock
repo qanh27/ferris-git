@@ -2057,6 +2057,7 @@ dependencies = [
  "notify",
  "parking_lot 0.12.5",
  "serde_json",
+ "smallvec",
  "thiserror 2.0.21",
  "tracing",
 ]

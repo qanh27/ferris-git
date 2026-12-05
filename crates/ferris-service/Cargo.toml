@@ -17,6 +17,7 @@ ferris-git.workspace = true
 ferris-graph.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+smallvec.workspace = true
 notify.workspace = true
 tracing.workspace = true
 thiserror.workspace = true

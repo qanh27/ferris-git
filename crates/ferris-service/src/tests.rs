@@ -40,6 +40,7 @@ fn history_events(rx: &Receiver<Event>) -> Vec<Arc<HistorySnapshot>> {
             Event::JobFailed { job, error, .. } => panic!("{job} failed: {error}"),
             Event::Conflicted { job, paths, .. } => panic!("{job} conflicted: {paths:?}"),
             Event::RefsChanged(_)
+            | Event::RowTextLoaded
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
@@ -68,6 +69,7 @@ fn opening_a_fixture_publishes_refs_and_history() {
             Event::RefsChanged(r) => refs = Some(r),
             Event::HistoryChanged(h) if h.complete => history = Some(h),
             Event::HistoryChanged(_)
+            | Event::RowTextLoaded
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
@@ -88,8 +90,12 @@ fn opening_a_fixture_publishes_refs_and_history() {
     assert!(refs.iter().any(|r| r.short_name == "main"));
     let history = history.unwrap();
     assert_eq!(history.len(), 9);
-    assert_eq!(history.row(0).unwrap().summary, "Add askpass helper");
-    assert_eq!(history.row(0).unwrap().author, "Fixture Author");
+    let text = svc.row_texts().get(&history.row(0).unwrap().id).unwrap();
+    assert_eq!(
+        &*text.summary, "Add askpass helper",
+        "the walk kept the first rows' text"
+    );
+    assert_eq!(&*text.author, "Fixture Author");
     assert_eq!(svc.history().len(), 9, "the latest snapshot is readable");
     assert_eq!(svc.refs().len(), refs.len());
     assert!(matches!(svc.head(), Some(Head::Branch { ref name, .. }) if name == "main"));
@@ -119,7 +125,7 @@ fn history_streams_in_pages_and_matches_git_log() {
 
     // Lookups work in every page.
     for row in [0, 4_999, 5_000, 10_999] {
-        let id = *all.row(row).unwrap().id;
+        let id = all.row(row).unwrap().id;
         assert_eq!(all.row_of(&id), Some(row));
     }
 }
@@ -133,7 +139,7 @@ fn layout_replay_matches_one_pass_layout() {
     let one_pass: Vec<_> = (0..all.len())
         .map(|i| {
             let r = all.row(i).unwrap();
-            g.push(*r.id, r.parents)
+            g.push(r.id, &r.parents)
         })
         .collect();
     // Windows inside a page, across a checkpoint, and across a page boundary.
@@ -208,7 +214,8 @@ fn a_commit_from_the_terminal_reloads_history_once() {
     let first = history_events(&rx);
     assert_eq!(first.len(), 1, "one HistoryChanged for a small repo");
     assert_eq!(first[0].len(), 10);
-    assert_eq!(first[0].row(0).unwrap().summary, "From the terminal");
+    let top = svc.row_texts().get(&first[0].row(0).unwrap().id).unwrap();
+    assert_eq!(&*top.summary, "From the terminal");
     // No second reload trickles in after the debounce.
     let late = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(1_000)).ok())
         .filter(|e| matches!(e, Event::HistoryChanged(_)))
@@ -261,6 +268,7 @@ fn history_until_failure(rx: &Receiver<Event>) -> (Vec<Arc<HistorySnapshot>>, St
                 return (snaps, error);
             }
             Event::RefsChanged(_)
+            | Event::RowTextLoaded
             | Event::CommitLoaded(_)
             | Event::DiffLoaded { .. }
             | Event::OpFinished(_)
@@ -1137,4 +1145,37 @@ fn a_linked_worktree_sees_a_branch_moved_from_the_main_checkout() {
         })
         .expect("RefsChanged from the shared git directory");
     assert!(seen.iter().any(|r| r.name.contains("moved")), "{seen:?}");
+}
+
+#[test]
+fn row_text_is_read_on_demand_once() {
+    // No history load, so nothing is prefilled.
+    let (fx, svc, rx) = service("branches");
+    let head = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).trim().as_bytes()).unwrap();
+    let missing = Oid::from_bytes_or_panic(&[7; 20]);
+    let texts = svc.row_texts();
+    assert!(texts.get(&head).is_none());
+    texts.request([head, missing]);
+    texts.request([head]); // already being read: no second job
+    loop {
+        match next_event(&rx) {
+            Event::RowTextLoaded => break,
+            Event::JobFailed { job, error, .. } => panic!("{job} failed: {error}"),
+            _ => {}
+        }
+    }
+    let text = texts.get(&head).unwrap();
+    assert_eq!(&*text.author, "Fixture Author");
+    assert!(!text.summary.is_empty());
+    assert_eq!(
+        &*texts.get(&missing).unwrap().summary,
+        "Couldn't read this commit",
+        "an unreadable commit doesn't leave its row waiting"
+    );
+    assert!(!texts.get(&missing).unwrap().readable);
+    assert!(
+        std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok())
+            .all(|e| !matches!(e, Event::RowTextLoaded)),
+        "each id is read once"
+    );
 }

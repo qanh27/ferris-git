@@ -1,115 +1,108 @@
 //! The history list model: compact, paged, immutable once published.
 //!
 //! A page holds up to [`PAGE_ROWS`] commits as parallel arrays (struct of
-//! arrays) so per-commit overhead stays small on million-commit repos. Graph
-//! edges are not stored: a page keeps a copy of the layout state every
-//! [`CHECKPOINT_EVERY`] rows, and [`HistorySnapshot::layout`] replays from the
-//! nearest copy for the rows on screen.
+//! arrays). Only what the order and the graph need stays in memory: ids,
+//! laid-out parents and a sorted index for [`HistorySnapshot::row_of`].
+//! Author, date and summary are read from the object store on demand
+//! ([`crate::RowTexts`]). Graph edges are not stored either: a page
+//! keeps copies of the layout state, spaced by size, and
+//! [`HistorySnapshot::layout`] replays from the nearest copy.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
 use ferris_core::{CommitSummary, Oid};
 use ferris_graph::{GraphLayout, RowLayout};
+use smallvec::SmallVec;
 
 pub const PAGE_ROWS: usize = 5_000;
+/// A layout checkpoint at least this often, so replaying a screen is quick.
 const CHECKPOINT_EVERY: usize = 256;
+/// ... and further apart on wide graphs: a checkpoint's lanes may cost at
+/// most this many bytes per row it covers (968 lanes on linux.git would
+/// otherwise cost ~110 bytes per commit).
+const CHECKPOINT_BYTES_PER_ROW: usize = 8;
+/// ... but never further apart than this: drawing a row replays every row
+/// since its checkpoint, on the UI thread.
+const CHECKPOINT_MAX_GAP: usize = 1_024;
 
-/// One commit as the list shows it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RowView<'a> {
-    pub id: &'a Oid,
+/// One commit as the list knows it without reading it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowView {
+    pub id: Oid,
     /// Parents as laid out in the graph (clock-skewed ones dropped).
-    pub parents: &'a [Oid],
-    pub author: &'a str,
-    /// Author time, seconds since the epoch.
-    pub time: i64,
-    /// The author's UTC offset in seconds, so dates read as they do in git.
-    pub offset: i32,
-    pub summary: &'a str,
+    pub parents: SmallVec<[Oid; 2]>,
 }
 
+/// Ids are kept as packed hash bytes: an `Oid` is 33 bytes (it can hold a
+/// SHA-256), a SHA-1 hash 20.
 #[derive(Debug, Default)]
 pub struct HistoryPage {
     first_row: usize,
-    ids: Vec<Oid>,
-    /// `parents[parent_starts[i]..parent_starts[i + 1]]`; one longer than `ids`.
+    /// Bytes per hash: 20, or 32 in a SHA-256 repository.
+    hash_len: usize,
+    ids: Vec<u8>,
+    /// Parent `k` of row `i` is hash `parent_starts[i] + k` in `parents`;
+    /// one longer than the rows.
     parent_starts: Vec<u32>,
-    parents: Vec<Oid>,
-    authors: Vec<u32>,
-    author_names: Vec<Box<str>>,
-    times: Vec<i64>,
-    offsets: Vec<i32>,
-    /// Summaries share one buffer; `summary_ends[i]` is the end of row `i`.
-    text: String,
-    summary_ends: Vec<u32>,
-    /// `(first 8 id bytes, row)` sorted by prefix, for `row_of`.
-    by_prefix: Vec<(u64, u32)>,
-    /// Layout state before page rows 0, 256, 512, ...
-    checkpoints: Vec<GraphLayout>,
+    parents: Vec<u8>,
+    /// Page rows sorted by id, for `row_of`.
+    by_id: Vec<u32>,
+    /// `(page row, layout state before it)`, the first at row 0.
+    checkpoints: Vec<(u32, GraphLayout)>,
     max_width: u16,
 }
 
 impl HistoryPage {
     fn len(&self) -> usize {
-        self.ids.len()
+        self.parent_starts.len().saturating_sub(1)
     }
 
-    fn row(&self, i: usize) -> RowView<'_> {
+    fn id_bytes(&self, i: usize) -> &[u8] {
+        &self.ids[i * self.hash_len..(i + 1) * self.hash_len]
+    }
+
+    fn row(&self, i: usize) -> RowView {
+        let w = self.hash_len;
         let p = self.parent_starts[i] as usize..self.parent_starts[i + 1] as usize;
-        let s = if i == 0 {
-            0
-        } else {
-            self.summary_ends[i - 1] as usize
-        };
         RowView {
-            id: &self.ids[i],
-            parents: &self.parents[p],
-            author: &self.author_names[self.authors[i] as usize],
-            time: self.times[i],
-            offset: self.offsets[i],
-            summary: &self.text[s..self.summary_ends[i] as usize],
+            id: Oid::from_bytes_or_panic(self.id_bytes(i)),
+            parents: p
+                .map(|k| Oid::from_bytes_or_panic(&self.parents[k * w..(k + 1) * w]))
+                .collect(),
         }
     }
 
     fn row_of(&self, id: &Oid) -> Option<usize> {
-        let key = prefix(id);
-        let start = self.by_prefix.partition_point(|(p, _)| *p < key);
-        self.by_prefix[start..]
-            .iter()
-            .take_while(|(p, _)| *p == key)
-            .map(|(_, r)| *r as usize)
-            .find(|&r| self.ids[r] == *id)
+        let id = id.as_bytes();
+        let at = self
+            .by_id
+            .partition_point(|&r| self.id_bytes(r as usize) < id);
+        let r = *self.by_id.get(at)? as usize;
+        (self.id_bytes(r) == id).then_some(r)
+    }
+
+    /// The checkpoint at or before page row `i`.
+    fn checkpoint(&self, i: usize) -> &(u32, GraphLayout) {
+        let at = self.checkpoints.partition_point(|(r, _)| *r as usize <= i);
+        &self.checkpoints[at.saturating_sub(1)]
     }
 
     /// Heap bytes held by this page (capacity, not length).
     fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
-        self.ids.capacity() * size_of::<Oid>()
+        self.ids.capacity()
             + self.parent_starts.capacity() * 4
-            + self.parents.capacity() * size_of::<Oid>()
-            + self.authors.capacity() * 4
-            + self.author_names.capacity() * size_of::<Box<str>>()
-            + self.author_names.iter().map(|n| n.len()).sum::<usize>()
-            + self.times.capacity() * 8
-            + self.offsets.capacity() * 4
-            + self.text.capacity()
-            + self.summary_ends.capacity() * 4
-            + self.by_prefix.capacity() * size_of::<(u64, u32)>()
+            + self.parents.capacity()
+            + self.by_id.capacity() * 4
             + self
                 .checkpoints
                 .iter()
-                .map(GraphLayout::heap_bytes)
+                .map(|(_, g)| g.heap_bytes())
                 .sum::<usize>()
-            + self.checkpoints.capacity() * size_of::<GraphLayout>()
+            + self.checkpoints.capacity() * size_of::<(u32, GraphLayout)>()
     }
-}
-
-fn prefix(id: &Oid) -> u64 {
-    let mut b = [0u8; 8];
-    b.copy_from_slice(&id.as_bytes()[..8]);
-    u64::from_be_bytes(b)
 }
 
 /// An immutable view of the history loaded so far.
@@ -136,7 +129,7 @@ impl HistorySnapshot {
         (i < p.len()).then_some((p, i))
     }
 
-    pub fn row(&self, row: usize) -> Option<RowView<'_>> {
+    pub fn row(&self, row: usize) -> Option<RowView> {
         self.page_of(row).map(|(p, i)| p.row(i))
     }
 
@@ -161,12 +154,12 @@ impl HistorySnapshot {
             let Some((page, i)) = self.page_of(row) else {
                 break;
             };
-            let cp = i / CHECKPOINT_EVERY;
-            let mut g = page.checkpoints[cp].clone();
+            let (from, g) = page.checkpoint(i);
+            let mut g = g.clone();
             let end = (rows.end - page.first_row).min(page.len());
-            for k in cp * CHECKPOINT_EVERY..end {
+            for k in *from as usize..end {
                 let r = page.row(k);
-                let l = g.push(*r.id, r.parents);
+                let l = g.push(r.id, &r.parents);
                 if k >= i {
                     out.push(l);
                 }
@@ -187,8 +180,9 @@ impl HistorySnapshot {
 pub(crate) struct HistoryBuilder {
     snapshot: HistorySnapshot,
     page: HistoryPage,
-    author_ix: HashMap<String, u32>,
     layout: GraphLayout,
+    /// Page row of the last checkpoint.
+    last_checkpoint: usize,
     /// Everything laid out so far, to drop clock-skewed parents. Dropped with
     /// the builder once the walk ends.
     seen: HashSet<Oid>,
@@ -202,11 +196,17 @@ impl HistoryBuilder {
     }
 
     /// Add a commit. Returns a snapshot to publish when a page fills up.
-    pub fn push(&mut self, c: CommitSummary) -> Option<HistorySnapshot> {
+    /// Only the id and parents are kept; the caller keeps any text it wants.
+    pub fn push(&mut self, c: &CommitSummary) -> Option<HistorySnapshot> {
         let page = &mut self.page;
         let i = page.len();
-        if i.is_multiple_of(CHECKPOINT_EVERY) {
-            page.checkpoints.push(self.layout.clone());
+        let since = i - self.last_checkpoint;
+        let due = since >= CHECKPOINT_MAX_GAP
+            || (since >= CHECKPOINT_EVERY
+                && since * CHECKPOINT_BYTES_PER_ROW >= self.layout.heap_bytes());
+        if i == 0 || due {
+            page.checkpoints.push((i as u32, self.layout.clone()));
+            self.last_checkpoint = i;
         }
         self.seen.insert(c.id);
         let parents: Vec<Oid> = c
@@ -217,24 +217,13 @@ impl HistoryBuilder {
             .collect();
         let row = self.layout.push(c.id, &parents);
         page.max_width = page.max_width.max(row.width);
-
-        page.by_prefix.push((prefix(&c.id), i as u32));
-        page.ids.push(c.id);
-        page.parents.extend_from_slice(&parents);
-        page.parent_starts.push(page.parents.len() as u32);
-        let next = page.author_names.len() as u32;
-        let author = *self
-            .author_ix
-            .entry(c.author.name)
-            .or_insert_with_key(|name| {
-                page.author_names.push(name.as_str().into());
-                next
-            });
-        page.authors.push(author);
-        page.times.push(c.author.time.seconds);
-        page.offsets.push(c.author.time.offset);
-        page.text.push_str(&c.summary);
-        page.summary_ends.push(page.text.len() as u32);
+        page.hash_len = c.id.as_bytes().len();
+        page.ids.extend_from_slice(c.id.as_bytes());
+        for p in &parents {
+            page.parents.extend_from_slice(p.as_bytes());
+        }
+        let count = page.parents.len() / page.hash_len;
+        page.parent_starts.push(count as u32);
 
         (page.len() == PAGE_ROWS).then(|| self.seal())
     }
@@ -251,13 +240,14 @@ impl HistoryBuilder {
     fn seal(&mut self) -> HistorySnapshot {
         let mut page = std::mem::take(&mut self.page);
         page.first_row = self.snapshot.len;
-        page.by_prefix.sort_unstable();
+        let mut by_id: Vec<u32> = (0..page.len() as u32).collect();
+        by_id.sort_unstable_by(|&a, &b| page.id_bytes(a as usize).cmp(page.id_bytes(b as usize)));
+        page.by_id = by_id;
         shrink(&mut page);
         self.snapshot.len += page.len();
         self.snapshot.pages.push(Arc::new(page));
         self.page.parent_starts.push(0);
-        // Author names are interned per page, so each page stands alone.
-        self.author_ix.clear();
+        self.last_checkpoint = 0;
         self.snapshot.clone()
     }
 }
@@ -266,12 +256,113 @@ fn shrink(p: &mut HistoryPage) {
     p.ids.shrink_to_fit();
     p.parent_starts.shrink_to_fit();
     p.parents.shrink_to_fit();
-    p.authors.shrink_to_fit();
-    p.author_names.shrink_to_fit();
-    p.times.shrink_to_fit();
-    p.offsets.shrink_to_fit();
-    p.text.shrink_to_fit();
-    p.summary_ends.shrink_to_fit();
-    p.by_prefix.shrink_to_fit();
+    p.by_id.shrink_to_fit();
     p.checkpoints.shrink_to_fit();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferris_core::{Signature, Time};
+
+    fn oid(n: u32) -> Oid {
+        let mut b = [0u8; 20];
+        b[..4].copy_from_slice(&n.to_be_bytes());
+        b[19] = 1;
+        Oid::from_bytes_or_panic(&b)
+    }
+
+    fn commit(id: u32, parents: &[u32]) -> CommitSummary {
+        let sig = Signature {
+            name: "A".into(),
+            email: "a@example.com".into(),
+            time: Time {
+                seconds: 0,
+                offset: 0,
+            },
+        };
+        CommitSummary {
+            id: oid(id),
+            parents: parents.iter().map(|&p| oid(p)).collect(),
+            author: sig.clone(),
+            committer: sig,
+            summary: String::new(),
+        }
+    }
+
+    /// `width` branches side by side, each a long chain, newest first: every
+    /// row carries `width` lanes, like linux.git's widest stretches.
+    fn wide(width: u32, depth: u32) -> Vec<CommitSummary> {
+        let id = |d: u32, b: u32| d * width + b + 1;
+        let mut out = Vec::new();
+        for d in 0..depth {
+            for b in 0..width {
+                let parents: Vec<u32> = if d + 1 < depth {
+                    vec![id(d + 1, b)]
+                } else {
+                    vec![]
+                };
+                out.push(commit(id(d, b), &parents));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn checkpoints_on_wide_graphs_cost_a_few_bytes_per_row() {
+        let commits = wide(1_000, 12); // 12,000 rows, 1,000 lanes
+        let mut b = HistoryBuilder::new();
+        for c in &commits {
+            b.push(c);
+        }
+        let all = b.finish();
+        assert_eq!(all.len(), commits.len());
+        let checkpoint_bytes: usize = all
+            .pages
+            .iter()
+            .flat_map(|p| &p.checkpoints)
+            .map(|(_, g)| g.heap_bytes())
+            .sum();
+        let per_row = checkpoint_bytes / all.len();
+        // The cap (or the gap limit on very wide graphs), plus the copy each
+        // page starts with.
+        assert!(per_row <= 40, "{per_row} B/row");
+        let first = &all.pages[0].checkpoints;
+        assert!(first.len() < PAGE_ROWS / CHECKPOINT_EVERY, "spaced by size");
+        // ...but a row never replays more than the cap.
+        for p in &all.pages {
+            let mut at: Vec<usize> = p.checkpoints.iter().map(|(r, _)| *r as usize).collect();
+            at.push(p.len());
+            assert!(at.windows(2).all(|w| w[1] - w[0] <= CHECKPOINT_MAX_GAP));
+        }
+
+        // Replaying from the sparser checkpoints still matches one pass.
+        let mut g = GraphLayout::new();
+        let one_pass: Vec<_> = (0..all.len())
+            .map(|i| {
+                let r = all.row(i).unwrap();
+                g.push(r.id, &r.parents)
+            })
+            .collect();
+        for window in [0..40, 4_990..5_010, 7_777..7_800, 11_960..12_000] {
+            assert_eq!(all.layout(window.clone()), one_pass[window]);
+        }
+        for row in [0, 4_999, 5_000, 11_999] {
+            assert_eq!(all.row_of(&all.row(row).unwrap().id), Some(row));
+        }
+    }
+
+    #[test]
+    fn rows_keep_ids_and_parents_as_given() {
+        let mut b = HistoryBuilder::new();
+        b.push(&commit(3, &[2, 1]));
+        b.push(&commit(2, &[1]));
+        b.push(&commit(1, &[]));
+        let all = b.finish();
+        let r = all.row(0).unwrap();
+        assert_eq!((r.id, r.parents.to_vec()), (oid(3), vec![oid(2), oid(1)]));
+        assert!(all.row(2).unwrap().parents.is_empty());
+        assert_eq!(all.row(3), None);
+        assert_eq!(all.row_of(&oid(9)), None);
+    }
 }
