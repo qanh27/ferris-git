@@ -129,6 +129,12 @@ impl Editor {
     /// Open `path` (the repository, or a file in it) in the editor.
     pub fn launch(&self, path: &Path) -> Launch {
         match self {
+            // An empty command would make the shell run the file itself:
+            // open it in the default text editor instead.
+            Self::Custom { command } if command.trim().is_empty() => Launch {
+                program: "open".into(),
+                args: vec!["-t".into(), path.into()],
+            },
             // The path goes in as "$1", never into the command text.
             Self::Custom { command } => Launch {
                 program: "/bin/sh".into(),
@@ -201,6 +207,14 @@ mod tests {
                 "sh",
                 path.to_str().unwrap()
             ]
+        );
+        let empty = Editor::Custom {
+            command: "  ".into(),
+        };
+        assert_eq!(
+            argv(&empty.launch(path)),
+            ["open", "-t", path.to_str().unwrap()],
+            "an empty command must not let the shell run the file"
         );
     }
 

@@ -852,11 +852,22 @@ impl RepoView {
             return;
         };
         let op = GitOp::Sequencer { sequence, action };
-        if action == SequencerAction::Abort {
-            let (question, note, button) = op_banner::abort_wording(sequence);
-            self.ask(question, note, button, op, cx);
-        } else {
-            self.service.run_op(op);
+        match action {
+            SequencerAction::Abort => {
+                let (question, note, button) = op_banner::abort_wording(sequence);
+                self.ask(question, note, button, op, cx);
+            }
+            // Skip resets the working tree to before this commit: conflict
+            // fixes made so far go with it.
+            SequencerAction::Skip => self.ask(
+                "Skip this commit?".to_owned(),
+                "Its changes are left out, and any conflicts you've fixed in it are lost."
+                    .to_owned(),
+                "Skip Commit",
+                op,
+                cx,
+            ),
+            SequencerAction::Continue => self.service.run_op(op),
         }
     }
 
@@ -1438,10 +1449,13 @@ impl RepoView {
                         .map(|e| e.path.clone())
                 });
                 if let Some(path) = first {
-                    self.service.run_op(GitOp::TakeSide {
-                        paths: vec![path],
-                        side: crate::resolve::git_side(choice, rebasing),
-                    });
+                    self.ask_discard(
+                        Discard::TakeSide {
+                            paths: vec![path],
+                            side: crate::resolve::git_side(choice, rebasing),
+                        },
+                        cx,
+                    );
                 }
                 return;
             }
@@ -1666,10 +1680,14 @@ impl RepoView {
                 self.blame.update(cx, |v, cx| v.open(path, rev, cx));
                 self.show_screen(Screen::Blame, cx);
             }
-            FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
-                paths: vec![path],
-                side,
-            }),
+            // The hand edits so far go to Recently discarded first.
+            FileAction::Resolve(path, side) => self.ask_discard(
+                Discard::TakeSide {
+                    paths: vec![path],
+                    side,
+                },
+                cx,
+            ),
         }
     }
 
@@ -2048,7 +2066,7 @@ impl RepoView {
         let dialog = cx.new(|cx| {
             ConfirmDialog::danger(
                 format!("Remove the worktree at {}?", path.display()),
-                "Its folder is deleted. Git refuses if it has uncommitted changes or untracked files, so nothing unsaved is lost; its branch and commits stay.".to_owned(),
+                "Its folder is deleted, including ignored files such as .env or build output. Git refuses if it has uncommitted changes or untracked files; its branch and commits stay.".to_owned(),
                 "Remove",
                 cx,
             )

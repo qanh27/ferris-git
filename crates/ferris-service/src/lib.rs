@@ -867,7 +867,16 @@ fn run_write(
         // Counted down however the job ends, panics included.
         let pending = Pending(&inner.writes_pending);
         let started = std::time::SystemTime::now();
-        let result = f(inner).or_else(|err| {
+        // Caught here rather than by the pool, so a write that panics part
+        // way still reloads status below: it may have changed files.
+        let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(inner)))
+            .unwrap_or_else(|panic| {
+                Err(GitError::Other {
+                    command: job.to_owned(),
+                    stderr: format!("panicked: {}", pool::panic_message(panic.as_ref())),
+                })
+            });
+        let result = ran.or_else(|err| {
             // Report it here, with the git run that failed.
             let command = failed_run_since(inner, started);
             inner.send(match err {

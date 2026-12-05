@@ -110,16 +110,65 @@ fn parse(text: &str) -> Result<Blame> {
             "author-time" => fields.seconds = value.parse().unwrap_or(0),
             "author-tz" => fields.tz = value.to_owned(),
             "summary" => fields.summary = value.to_owned(),
-            "filename" => fields.path = PathBuf::from(value),
+            "filename" => fields.path = unquote(value),
             "previous" => {
                 fields.previous = value.split_once(' ').and_then(|(id, path)| {
-                    Some((Oid::from_hex(id.as_bytes()).ok()?, PathBuf::from(path)))
+                    Some((Oid::from_hex(id.as_bytes()).ok()?, unquote(path)))
                 })
             }
             _ => {}
         }
     }
     Ok(blame)
+}
+
+/// A path as blame prints it: C-quoted when it holds `"`, `\\`, a tab, a
+/// newline or another control character, even with `core.quotePath=false`.
+fn unquote(text: &str) -> PathBuf {
+    let Some(inner) = text.strip_prefix('"').and_then(|t| t.strip_suffix('"')) else {
+        return PathBuf::from(text);
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let mut chars = inner.bytes().peekable();
+    while let Some(b) = chars.next() {
+        if b != b'\\' {
+            bytes.push(b);
+            continue;
+        }
+        match chars.next() {
+            Some(b'n') => bytes.push(b'\n'),
+            Some(b't') => bytes.push(b'\t'),
+            Some(b'r') => bytes.push(b'\r'),
+            Some(b'a') => bytes.push(7),
+            Some(b'b') => bytes.push(8),
+            Some(b'f') => bytes.push(12),
+            Some(b'v') => bytes.push(11),
+            Some(d @ b'0'..=b'7') => {
+                let mut n = u32::from(d - b'0');
+                for _ in 0..2 {
+                    match chars.peek() {
+                        Some(&d @ b'0'..=b'7') => {
+                            n = n * 8 + u32::from(d - b'0');
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                bytes.push(u8::try_from(n).unwrap_or(b'?'));
+            }
+            Some(other) => bytes.push(other),
+            None => bytes.push(b'\\'),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
 }
 
 /// `+hhmm` / `-hhmm` in seconds.
@@ -137,6 +186,14 @@ fn offset(tz: &str) -> i32 {
 mod tests {
     use super::*;
     use crate::GitEnv;
+
+    #[test]
+    fn quoted_paths_are_unquoted() {
+        assert_eq!(unquote("plain name.txt"), PathBuf::from("plain name.txt"));
+        assert_eq!(unquote(r#""q\"t.txt""#), PathBuf::from("q\"t.txt"));
+        assert_eq!(unquote(r#""a\tb\\c""#), PathBuf::from("a\tb\\c"));
+        assert_eq!(unquote(r#""caf\303\251""#), PathBuf::from("café"));
+    }
 
     #[test]
     fn blames_each_line_as_git_does() {

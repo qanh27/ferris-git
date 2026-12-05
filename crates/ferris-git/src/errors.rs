@@ -125,6 +125,14 @@ fn auth_failure(stderr: &str) -> Option<(String, AuthProblem)> {
         if line.starts_with("fatal: Authentication failed for ") {
             return Some((quoted(line).unwrap_or_default(), AuthProblem::HttpsRejected));
         }
+        // fatal: unable to access 'https://host/repo.git/': The requested
+        // URL returned error: 403 (signed in, but this login has no access:
+        // a token without the scope, or the wrong saved account).
+        if line.starts_with("fatal: unable to access ")
+            && line.ends_with("The requested URL returned error: 403")
+        {
+            return Some((quoted(line).unwrap_or_default(), AuthProblem::HttpsRejected));
+        }
         // fatal: could not read Username for 'https://host': terminal prompts disabled
         if line.starts_with("fatal: could not read ") && line.contains(" for '") {
             return Some((
@@ -202,6 +210,7 @@ fn local_hook(out: &Output, stdout: &str) -> Option<&'static str> {
         "commit"
             if !git_said_something
                 && !stdout.contains("nothing to commit")
+                && !stdout.contains("nothing added to commit")
                 && !stdout.contains("no changes added to commit") =>
         {
             Some("pre-commit or commit-msg")
@@ -349,6 +358,18 @@ mod tests {
                 NonFastForward,
             ),
             (
+                "https 403",
+                out(
+                    "push",
+                    "remote: Permission to o/r.git denied to someone.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403\n",
+                    "",
+                ),
+                AuthFailed {
+                    remote: "https://github.com/o/r.git/".into(),
+                    problem: AuthProblem::HttpsRejected,
+                },
+            ),
+            (
                 "https bad password",
                 out("ls-remote", sample!("auth_https_bad_password"), ""),
                 AuthFailed {
@@ -482,6 +503,19 @@ mod tests {
                 Other {
                     command: "git commit".into(),
                     stderr: sample!("nothing_to_commit.stdout").trim().into(),
+                },
+            ),
+            (
+                // Only untracked files: git says so on stdout, not a hook.
+                "nothing added",
+                out(
+                    "commit",
+                    "",
+                    "On branch main\nUntracked files:\n\tnew.txt\n\nnothing added to commit but untracked files present (use \"git add\" to track)\n",
+                ),
+                Other {
+                    command: "git commit".into(),
+                    stderr: "On branch main\nUntracked files:\n\tnew.txt\n\nnothing added to commit but untracked files present (use \"git add\" to track)".into(),
                 },
             ),
             (

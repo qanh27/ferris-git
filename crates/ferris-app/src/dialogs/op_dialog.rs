@@ -468,12 +468,18 @@ fn build(
         DialogKind::Pull { .. } => GitOp::Pull {
             mode: PULL_MODES.get(choice).map_or(PullMode::Configured, |m| m.0),
         },
-        DialogKind::Push { branch, remote, .. } => GitOp::Push {
+        DialogKind::Push {
+            branch,
+            remote,
+            upstream,
+            ..
+        } => GitOp::Push {
             remote: remote.clone(),
             branch: branch.clone(),
             set_upstream: on(Opt::Track),
             tags: on(Opt::Tags),
             force: on(Opt::Force),
+            remote_branch: crate::views::toolbar::upstream_branch(remote, upstream.as_deref()),
         },
         DialogKind::Branch {
             existing, start, ..
@@ -1467,6 +1473,7 @@ mod tests {
                 set_upstream: true,
                 tags: false,
                 force: false,
+                remote_branch: None,
             })
         );
         set(&mut opts, Opt::Force, true);

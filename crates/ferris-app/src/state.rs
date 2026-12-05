@@ -82,7 +82,9 @@ impl AppState {
             backup: b.clone(),
         });
         self.discarded.splice(0..0, new);
-        self.discarded.truncate(MAX_DISCARDED);
+        // Never drop part of the discard just made: it is the one most
+        // likely to be wanted back.
+        self.discarded.truncate(MAX_DISCARDED.max(backups.len()));
     }
 
     /// Drop a backup that was put back.
@@ -440,6 +442,14 @@ mod tests {
         }
         assert_eq!(s.discarded.len(), MAX_DISCARDED);
         assert_eq!(s.discarded[0].backup.saved_at, 59);
+        let big: Vec<_> = (100..100 + MAX_DISCARDED as u8 + 10).map(backup).collect();
+        let mut b = s.clone();
+        b.record_discarded(&PathBuf::from("/repo"), &big);
+        assert_eq!(
+            b.discarded.len(),
+            big.len(),
+            "a large discard keeps all of itself"
+        );
 
         let path = temp();
         save(&path, &s).unwrap();

@@ -150,7 +150,20 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
     let reason = match std::fs::read_to_string(path) {
         Ok(text) => match toml::from_str::<Settings>(&text) {
             Ok(s) => return (s.sanitised(), None),
-            Err(err) => err.message().to_owned(),
+            // One bad value (a setting from a newer version, say) makes
+            // the whole file unreadable, and the next save rewrites it
+            // with defaults: keep a copy of it first.
+            Err(err) => match keep_copy(path) {
+                Some(copy) => format!(
+                    "{} (a copy is kept as {})",
+                    err.message(),
+                    copy.file_name().map_or_else(
+                        || copy.display().to_string(),
+                        |n| n.to_string_lossy().into_owned()
+                    )
+                ),
+                None => err.message().to_owned(),
+            },
         },
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             return (Settings::default(), None);
@@ -159,6 +172,21 @@ pub fn load(path: &Path) -> (Settings, Option<String>) {
     };
     tracing::warn!("ignoring unreadable {}: {reason}", path.display());
     (Settings::default(), Some(reason))
+}
+
+/// Copy an unreadable settings file to `settings.toml.bad-<secs>`.
+fn keep_copy(path: &Path) -> Option<PathBuf> {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let copy = path.with_extension(format!("toml.bad-{secs}"));
+    match std::fs::copy(path, &copy) {
+        Ok(_) => Some(copy),
+        Err(err) => {
+            tracing::warn!("could not keep a copy of {}: {err}", path.display());
+            None
+        }
+    }
 }
 
 /// Write via a temporary file and a rename.
@@ -275,7 +303,25 @@ mod tests {
         std::fs::write(&path, "theme = \"sepia\"\n").unwrap();
         let (s, problem) = load(&path);
         assert_eq!(s, Settings::default());
-        assert!(problem.is_some_and(|p| p.contains("sepia")));
+        let problem = problem.unwrap();
+        assert!(
+            problem.contains("sepia") && problem.contains("a copy is kept"),
+            "{problem}"
+        );
+        let copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("settings.toml.bad-")
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "kept before a save can overwrite it");
+        assert_eq!(
+            std::fs::read_to_string(copies[0].path()).unwrap(),
+            "theme = \"sepia\"\n"
+        );
         std::fs::write(&path, "code_size = 40\n").unwrap();
         assert_eq!(load(&path).0.code_size, 12, "out of range comes back in");
     }
