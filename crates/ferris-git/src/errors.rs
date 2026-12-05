@@ -33,6 +33,19 @@ pub fn classify(out: &Output) -> GitError {
     if rejected(&["(stale info)", "(remote ref updated since checkout)"]) {
         return GitError::LeaseRefused;
     }
+    if let Some(l) =
+        lines().find(|l| l.starts_with(" ! [rejected]") && l.ends_with("(already exists)"))
+    {
+        // ` ! [rejected]        v1 -> v1 (already exists)`
+        let tag = l
+            .split(" -> ")
+            .nth(1)
+            .and_then(|r| r.strip_suffix(" (already exists)"))
+            .unwrap_or_default();
+        return GitError::TagOnRemote {
+            tag: tag.to_owned(),
+        };
+    }
     if rejected(&["(non-fast-forward)", "(fetch first)"]) {
         return GitError::NonFastForward;
     }
@@ -235,6 +248,13 @@ fn not_found(stderr: &str) -> Option<String> {
         }
         if let Some(r) = l.strip_prefix("fatal: couldn't find remote ref ") {
             return Some(format!("remote ref '{r}'"));
+        }
+        // `clone --branch` naming a branch the remote doesn't have.
+        if let Some(b) = l
+            .strip_prefix("fatal: Remote branch ")
+            .and_then(|r| r.strip_suffix(" not found in upstream origin"))
+        {
+            return Some(format!("branch '{b}' on the remote"));
         }
         if l.starts_with("error: branch '") && l.ends_with("' not found") {
             return quoted(l).map(|b| format!("branch '{b}'"));
@@ -545,6 +565,18 @@ mod tests {
             "force-if-includes",
             out("push", sample!("push_if_includes"), ""),
             LeaseRefused,
+        ));
+        cases.push((
+            "clone of a missing branch",
+            out("clone", sample!("clone_branch_not_found"), ""),
+            NotFound {
+                what: "branch 'no-such-branch' on the remote".into(),
+            },
+        ));
+        cases.push((
+            "tag already on the remote",
+            out("push", sample!("push_tag_exists"), ""),
+            TagOnRemote { tag: "v1".into() },
         ));
         cases.push((
             "pull, divergent",

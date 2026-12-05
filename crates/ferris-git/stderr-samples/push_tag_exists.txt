@@ -1,0 +1,4 @@
+To ../r.git
+ ! [rejected]        v1 -> v1 (already exists)
+error: failed to push some refs to '../r.git'
+hint: Updates were rejected because the tag already exists in the remote.
