@@ -6,7 +6,7 @@ use gpui_kit::{Action, App, Pixels, Point, Window};
 
 use crate::actions::{
     ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteTag, DropStash,
-    FetchRemote, MergeBranch, PopStash, Push, PushTag, TrackBranch,
+    FetchRemote, MergeBranch, PopStash, Push, PushTag, RebaseOnto, TrackBranch,
 };
 use crate::sidebar::Open;
 
@@ -81,6 +81,14 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             },
         )
     };
+    let rebase = |name: &str| {
+        item(
+            "Rebase Current Branch onto This…",
+            RebaseOnto {
+                onto: name.to_owned(),
+            },
+        )
+    };
     let merge = |name: &str| {
         item(
             "Merge into Current Branch…",
@@ -97,6 +105,7 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             ),
             branch_from(name),
             disabled_if(merge(name), *current),
+            disabled_if(rebase(name), *current),
             disabled_if(item("Push…", Push), !*current),
             Entry::Separator,
             copy(name),
@@ -138,6 +147,7 @@ pub fn entries(target: &Target) -> Vec<Entry> {
                 check_out,
                 branch_from(name),
                 merge(name),
+                rebase(name),
                 Entry::Separator,
                 copy(name),
             ]
@@ -291,7 +301,12 @@ mod tests {
             .collect();
         assert_eq!(
             off,
-            ["Check Out", "Merge into Current Branch…", "Delete main…"]
+            [
+                "Check Out",
+                "Merge into Current Branch…",
+                "Rebase Current Branch onto This…",
+                "Delete main…"
+            ]
         );
         let other = items(&Target::Local {
             name: "dev".into(),

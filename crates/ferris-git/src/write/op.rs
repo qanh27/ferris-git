@@ -210,6 +210,12 @@ pub enum GitOp {
         path: PathBuf,
         source: Oid,
     },
+    /// Replay the current branch's commits on top of `onto` (a branch, tag
+    /// or commit id). Conflicts stop it part way; the operation banner
+    /// continues, skips or aborts it.
+    Rebase {
+        onto: String,
+    },
     /// Add `pattern` to the repository's top-level `.gitignore` (once), then
     /// take `untrack` out of the index so the pattern applies to them.
     Ignore {
@@ -580,6 +586,7 @@ impl GitOp {
             GitOp::RestoreFile { path, source } => {
                 format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
             }
+            GitOp::Rebase { onto } => format!("Rebase onto {onto}"),
             GitOp::Ignore { pattern, untrack } if untrack.is_empty() => {
                 format!("Ignore {pattern}")
             }
@@ -704,6 +711,7 @@ impl GitOp {
             } => vec![remote],
             GitOp::Push { remote, branch, .. } => vec![remote, branch],
             GitOp::Merge { branch, .. } => vec![branch],
+            GitOp::Rebase { onto } => vec![onto],
             _ => Vec::new(),
         };
         names
@@ -934,6 +942,7 @@ impl GitOp {
                     None,
                 )
             }
+            GitOp::Rebase { onto } => (plain(&["rebase", onto]), None),
             // Written by `run_op` itself; git only untracks.
             GitOp::Ignore { untrack, .. } => {
                 (with_paths(&["rm", "--cached", "-r", "-q"], untrack), None)
@@ -1544,6 +1553,9 @@ mod tests {
             GitOp::RestoreFile {
                 path: "a.txt".into(),
                 source: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+            },
+            GitOp::Rebase {
+                onto: "main".into(),
             },
             GitOp::Ignore {
                 pattern: "*.log".into(),
@@ -2326,6 +2338,63 @@ done
         )
         .unwrap();
         assert_eq!(rev(&fx, "from-second"), rev(&fx, "HEAD~1"));
+    }
+
+    #[test]
+    fn rebase_onto_replays_commits_and_abort_restores() {
+        let fx = ferris_testutil::fixture("linear");
+        let main = fx.git(&["branch", "--show-current"]);
+        let commit = |file: &str, body: &str| {
+            std::fs::write(fx.path().join(file), body).unwrap();
+            fx.git(&["add", file]);
+            fx.git(&["commit", "-qm", file]);
+        };
+        fx.git(&["checkout", "-qb", "topic"]);
+        commit("topic.txt", "topic\n");
+        fx.git(&["checkout", "-q", &main]);
+        commit("main.txt", "main\n");
+        fx.git(&["checkout", "-q", "topic"]);
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+
+        repo.run_op(&GitOp::Rebase { onto: main.clone() }, &ctx)
+            .unwrap();
+        assert_eq!(
+            fx.git(&["rev-parse", "HEAD~1"]),
+            fx.git(&["rev-parse", &main])
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%s"]), "topic.txt");
+
+        // A conflict stops it part way, as a conflict; abort goes back.
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        fx.git(&["checkout", "-q", &main]);
+        commit("topic.txt", "main's version\n");
+        fx.git(&["checkout", "-q", "topic"]);
+        let err = repo
+            .run_op(&GitOp::Rebase { onto: main.clone() }, &ctx)
+            .unwrap_err();
+        assert!(matches!(err, GitError::Conflict { .. }), "{err:?}");
+        assert_eq!(Sequence::of(repo.state().unwrap()), Some(Sequence::Rebase));
+        repo.run_op(
+            &GitOp::Sequencer {
+                sequence: Sequence::Rebase,
+                action: SequencerAction::Abort,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before, "abort restores");
+
+        // A name that would be read as an option is refused.
+        assert!(
+            repo.run_op(
+                &GitOp::Rebase {
+                    onto: "--root".into()
+                },
+                &ctx
+            )
+            .is_err()
+        );
     }
 
     #[test]

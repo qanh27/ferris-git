@@ -112,6 +112,8 @@ Open a.txt in the diff tool
     git -c color.ui=false -c core.quotePath=false -c 'difftool.ferris.cmd=code --wait --diff "$LOCAL" "$REMOTE"' --literal-pathspecs difftool --no-prompt --tool=ferris --cached -- a.txt
 Reset a.txt to 0123456
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs restore --source=0123456789abcdef0123456789abcdef01234567 --staged --worktree -- a.txt
+Rebase onto main
+    git -c color.ui=false -c core.quotePath=false rebase main
 Ignore *.log
     append *.log to .gitignore
 Ignore /build/ and stop tracking build/out.o

@@ -1143,6 +1143,12 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `rebase:<onto>` asks to rebase the current branch.
+        if let Some(onto) = command.strip_prefix("rebase:") {
+            self.dev_commanded = true;
+            self.ask_rebase(onto.to_owned(), cx);
+            return;
+        }
         // `ignore:<path>` opens the Ignore dialog for a tracked file.
         if let Some(path) = command.strip_prefix("ignore:") {
             self.dev_commanded = true;
@@ -1470,6 +1476,34 @@ impl RepoView {
                 side,
             }),
         }
+    }
+
+    /// Ask, then rebase the current branch onto `onto` (a branch, or a
+    /// commit id, shown short).
+    pub fn ask_rebase(&mut self, onto: String, cx: &mut Context<Self>) {
+        let Some(branch) = self.current_branch() else {
+            self.fail(
+                "Check out a branch to rebase. HEAD is detached, so there is nothing to move."
+                    .to_owned(),
+                cx,
+            );
+            return;
+        };
+        let shown = match Oid::from_hex(onto.as_bytes()) {
+            Ok(id) => id.to_hex_with_len(7).to_string(),
+            Err(_) => onto.clone(),
+        };
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::ask(
+                format!("Rebase {branch} onto {shown}?"),
+                format!(
+                    "{branch}'s own commits are replayed on top of {shown}. If one conflicts, the rebase stops so you can fix it, then continue or abort. If {branch} was pushed, the next push needs force."
+                ),
+                "Rebase",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::Rebase { onto }), cx);
     }
 
     /// Show the Search screen, making it the first time.

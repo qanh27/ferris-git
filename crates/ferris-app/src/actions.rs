@@ -221,6 +221,14 @@ pub struct BlameFile {
     pub rev: String,
 }
 
+/// Ask, then rebase the current branch onto `onto` (a branch name or a
+/// commit id).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RebaseOnto {
+    pub onto: String,
+}
+
 /// Select a commit in History.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
