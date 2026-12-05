@@ -118,6 +118,14 @@ Set user.email for this repository to ada@example.com
     git -c color.ui=false -c core.quotePath=false config --local -- user.email ada@example.com
 Save the merged src/a.rs and stage it
     write src/a.rs; git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- src/a.rs
+Save commit 0123456 as a patch in /tmp/fix.patch
+    git -c color.ui=false -c core.quotePath=false format-patch --stdout --binary -1 0123456789abcdef0123456789abcdef01234567 > /tmp/fix.patch
+Save the uncommitted changes as a patch in /tmp/wip.patch
+    git -c color.ui=false -c core.quotePath=false diff --binary HEAD > /tmp/wip.patch
+Apply fix.patch as commits
+    git -c color.ui=false -c core.quotePath=false am --3way -- /tmp/fix.patch
+Apply wip.patch and stage it
+    git -c color.ui=false -c core.quotePath=false apply --index -- /tmp/wip.patch
 Track *.psd with LFS
     append *.psd to .gitattributes for LFS
 Stop tracking *.psd with LFS

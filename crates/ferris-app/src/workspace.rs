@@ -794,6 +794,27 @@ impl Render for Workspace {
                     repo.update(cx, |repo, _| repo.sync_submodule(a.path.clone()));
                 }
             }))
+            .on_action(cx.listener(|this, a: &actions::CreateCommitPatch, w, cx| {
+                let (Some(tip), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) else {
+                    return;
+                };
+                let source = ferris_service::PatchSource::Commits { tip, count: 1 };
+                let name = format!("{}.patch", tip.to_hex_with_len(7));
+                repo.update(cx, |repo, cx| repo.create_patch(source, name, w, cx));
+            }))
+            .on_action(cx.listener(|this, _: &actions::CreateChangesPatch, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    let source = ferris_service::PatchSource::WorkingCopy;
+                    repo.update(cx, |repo, cx| {
+                        repo.create_patch(source, "changes.patch".to_owned(), w, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::ApplyPatchFile, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.apply_patch_file(w, cx));
+                }
+            }))
             .on_action(cx.listener(|this, a: &actions::TrackLfsFile, w, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.track_lfs(a.path.clone(), w, cx));

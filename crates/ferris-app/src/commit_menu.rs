@@ -7,8 +7,8 @@ use ferris_core::Oid;
 use ferris_service::ResetMode;
 
 use crate::actions::{
-    BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, RebaseInteractively,
-    RebaseOnto, ResetHere, RevertCommit, TagHere,
+    BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, CreateCommitPatch,
+    RebaseInteractively, RebaseOnto, ResetHere, RevertCommit, TagHere,
 };
 use crate::side_menu::{Entry, item, show_entries};
 
@@ -89,6 +89,11 @@ pub fn entries(t: &Target) -> Vec<Entry> {
             ResetMode::Hard,
         ),
         Entry::Separator,
+        // format-patch skips merges: there would be nothing to save.
+        disabled_if(
+            item("Create Patch…", CreateCommitPatch { id: id.clone() }),
+            t.is_merge,
+        ),
         item("Copy SHA", CopyText { text: id.clone() }),
         item("Copy Message", CopyMessage { id }),
     ]
@@ -147,6 +152,7 @@ mod tests {
                 "Reset main to Here, Keep Changes Unstaged",
                 "Reset main to Here, Discard Changes…",
                 "—",
+                "Create Patch…",
                 "Copy SHA",
                 "Copy Message",
             ]
@@ -185,7 +191,7 @@ mod tests {
             is_merge: true,
             ..target()
         };
-        assert_eq!(off(&merge), ["Revert Commit"]);
+        assert_eq!(off(&merge), ["Revert Commit", "Create Patch…"]);
         let busy = Target {
             busy: true,
             ..target()

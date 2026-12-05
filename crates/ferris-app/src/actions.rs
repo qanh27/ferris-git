@@ -35,6 +35,8 @@ actions!(
         AddSubmodule,
         PullLfs,
         PushLfs,
+        CreateChangesPatch,
+        ApplyPatchFile,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -286,6 +288,13 @@ pub struct StopTrackingFile {
     pub path: std::path::PathBuf,
 }
 
+/// Save a commit as a patch file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct CreateCommitPatch {
+    pub id: String,
+}
+
 /// Open the Track with LFS dialog for a file.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
@@ -463,6 +472,9 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Refresh", Refresh),
         ]),
         Menu::new("Repository").items(repo_menu_items().into_iter().chain([
+            MenuItem::separator(),
+            MenuItem::action("Create Patch from Changes…", CreateChangesPatch),
+            MenuItem::action("Apply Patch…", ApplyPatchFile),
             MenuItem::separator(),
             MenuItem::action("Add Submodule…", AddSubmodule),
             MenuItem::action("Download LFS Files", PullLfs),

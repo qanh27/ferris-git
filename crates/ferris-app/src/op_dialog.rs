@@ -1,7 +1,7 @@
 //! The toolbar's action dialogs: Pull, Push, New branch, Stash. Each turns
 //! its fields and options into one `GitOp`; what they do is in `build`.
 
-use ferris_service::{GitOp, MergeMode, PullMode};
+use ferris_service::{GitOp, MergeMode, PatchDestination, PullMode};
 use gpui_kit::base::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -62,6 +62,12 @@ pub enum DialogKind {
         path: String,
         /// In the index: ignoring it also stops tracking it.
         tracked: bool,
+    },
+    /// Apply a patch file; `mail` when it came from format-patch (so `git
+    /// am` can make commits of it).
+    ApplyPatch {
+        file: std::path::PathBuf,
+        mail: bool,
     },
     /// Send a file, or every file like it, through LFS.
     LfsTrack {
@@ -127,6 +133,9 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<String>)> {
             "What to ignore",
             ignore_choices(path).into_iter().map(|c| c.0).collect(),
         )),
+        DialogKind::ApplyPatch { .. } => {
+            Some(("How to apply it", labels(&PATCH_DESTINATIONS.map(|d| d.1))))
+        }
         DialogKind::LfsTrack { path } => Some((
             "What to track",
             lfs_choices(path).into_iter().map(|c| c.0).collect(),
@@ -134,6 +143,15 @@ fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<String>)> {
         _ => None,
     }
 }
+
+const PATCH_DESTINATIONS: [(PatchDestination, &str); 3] = [
+    (PatchDestination::WorkingCopy, "To the working copy"),
+    (
+        PatchDestination::Staged,
+        "To the working copy, and stage it",
+    ),
+    (PatchDestination::Commits, "As commits (git am)"),
+];
 
 /// Track with LFS's choices for `path`: every file with its extension
 /// (what people usually want), then the file alone.
@@ -206,6 +224,10 @@ fn initial_choice(kind: &DialogKind) -> usize {
         } => PULL_MODES
             .iter()
             .position(|m| m.0 == PullMode::Merge)
+            .unwrap_or(0),
+        DialogKind::ApplyPatch { mail: true, .. } => PATCH_DESTINATIONS
+            .iter()
+            .position(|d| d.0 == PatchDestination::Commits)
             .unwrap_or(0),
         _ => 0,
     }
@@ -336,6 +358,21 @@ fn build(
             include_untracked: on(Opt::Untracked),
             keep_index: on(Opt::KeepIndex),
         },
+        DialogKind::ApplyPatch { file, mail } => {
+            let to = PATCH_DESTINATIONS
+                .get(choice)
+                .map_or(PatchDestination::WorkingCopy, |d| d.0);
+            if to == PatchDestination::Commits && !mail {
+                return Err(Some(
+                    "This patch has no commit messages; git am needs one made by Create Patch on a commit"
+                        .to_owned(),
+                ));
+            }
+            GitOp::ApplyPatchFile {
+                file: file.clone(),
+                to,
+            }
+        }
         DialogKind::LfsTrack { .. } => {
             let pattern = text.trim();
             if pattern.is_empty() {
@@ -437,6 +474,7 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
         | DialogKind::Merge { .. }
         | DialogKind::Ignore { .. }
         | DialogKind::LfsTrack { .. }
+        | DialogKind::ApplyPatch { .. }
         | DialogKind::Submodule { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
@@ -469,6 +507,7 @@ impl DialogKind {
             DialogKind::Ignore { .. } => "Ignore".to_owned(),
             DialogKind::Submodule { .. } => "Add submodule".to_owned(),
             DialogKind::LfsTrack { .. } => "Track with LFS".to_owned(),
+            DialogKind::ApplyPatch { .. } => "Apply patch".to_owned(),
         }
     }
 
@@ -522,6 +561,9 @@ impl DialogKind {
             } => format!(
                 "Adds a line to the .gitignore at the top of the repository. {path} is tracked, so it also stops being tracked: it stays on disk, and the next commit records it as deleted."
             ),
+            DialogKind::ApplyPatch { file, .. } => file
+                .file_name()
+                .map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()),
             DialogKind::LfsTrack { .. } => {
                 "Adds a line to the .gitattributes at the top of the repository. Matching files are stored with LFS from their next commit; commit .gitattributes with them."
                     .to_owned()
@@ -563,6 +605,7 @@ impl DialogKind {
             DialogKind::Ignore { .. } => "Ignore",
             DialogKind::Submodule { .. } => "Add submodule",
             DialogKind::LfsTrack { .. } => "Track",
+            DialogKind::ApplyPatch { .. } => "Apply",
         }
     }
 }
@@ -964,7 +1007,7 @@ impl Render for OpDialog {
 
 #[cfg(test)]
 mod tests {
-    use ferris_service::{GitOp, MergeMode, PullMode};
+    use ferris_service::{GitOp, MergeMode, PatchDestination, PullMode};
 
     use super::{
         DialogKind, Opt, build, choices, ignore_choices, initial_choice, name_problem, options,
@@ -1372,5 +1415,24 @@ mod tests {
             })
         );
         assert_eq!(build(&kind, " ", &[], 0), Err(None));
+    }
+
+    #[test]
+    fn apply_patch_offers_am_only_for_mail() {
+        let kind = |mail| DialogKind::ApplyPatch {
+            file: "/p/fix.patch".into(),
+            mail,
+        };
+        assert_eq!(initial_choice(&kind(true)), 2, "mail starts on As commits");
+        assert_eq!(initial_choice(&kind(false)), 0);
+        assert_eq!(
+            build(&kind(false), "", &[], 1),
+            Ok(GitOp::ApplyPatchFile {
+                file: "/p/fix.patch".into(),
+                to: PatchDestination::Staged
+            })
+        );
+        assert!(matches!(build(&kind(false), "", &[], 2), Err(Some(_))));
+        assert!(build(&kind(true), "", &[], 2).is_ok());
     }
 }

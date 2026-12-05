@@ -1230,6 +1230,14 @@ impl RepoView {
             return;
         }
         // `ignore:<path>` opens the Ignore dialog for a tracked file.
+        // `apply-patch:<absolute path>` opens Apply Patch on that file.
+        if let Some(file) = command.strip_prefix("apply-patch:") {
+            self.dev_commanded = true;
+            let mail = std::fs::read(file).is_ok_and(|b| b.starts_with(b"From "));
+            let file = PathBuf::from(file);
+            self.open_op_dialog(DialogKind::ApplyPatch { file, mail }, window, cx);
+            return;
+        }
         // `status:` shows File Status; `lfs-track:<path>` opens Track with LFS.
         if command == "status:" {
             self.dev_commanded = true;
@@ -1703,6 +1711,56 @@ impl RepoView {
     pub fn sync_submodule(&mut self, path: PathBuf) {
         self.service
             .run_op(GitOp::SubmoduleSync { paths: vec![path] });
+    }
+
+    /// Ask where to save, then write the patch there.
+    pub fn create_patch(
+        &mut self,
+        source: ferris_service::PatchSource,
+        suggested: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = cx.prompt_for_new_path(self.path(), Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = chosen.await else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                this.service.run_op(GitOp::CreatePatch { source, dest })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick a patch file, then ask how to apply it.
+    pub fn apply_patch_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Apply".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(file) = paths.into_iter().next() else {
+                return;
+            };
+            // format-patch mail starts with its "From <id>" line.
+            let mail = std::fs::File::open(&file).is_ok_and(|f| {
+                use std::io::Read;
+                let mut head = [0u8; 5];
+                f.take(5).read_exact(&mut head).is_ok() && &head == b"From "
+            });
+            this.update_in(cx, |this, window, cx| {
+                this.open_op_dialog(DialogKind::ApplyPatch { file, mail }, window, cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 
     pub fn track_lfs(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

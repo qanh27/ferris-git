@@ -1,5 +1,5 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,6 +131,16 @@ pub enum GitOp {
     },
     RemoveRemote {
         name: String,
+    },
+    /// Write a patch file (`dest`, absolute).
+    CreatePatch {
+        source: PatchSource,
+        dest: PathBuf,
+    },
+    /// Apply a patch file (`file`, absolute).
+    ApplyPatchFile {
+        file: PathBuf,
+        to: PatchDestination,
     },
     /// Send files matching `pattern` through LFS (a line in the top-level
     /// .gitattributes), or stop.
@@ -684,6 +694,29 @@ impl GitOp {
             GitOp::SubmoduleAdd { url, path } => {
                 format!("Add submodule {} from {url}", path.display())
             }
+            GitOp::CreatePatch { source, dest } => {
+                let what = match source {
+                    PatchSource::Commits { count: 1, tip } => {
+                        format!("commit {}", tip.to_hex_with_len(7))
+                    }
+                    PatchSource::Commits { count, tip } => {
+                        format!("{count} commits up to {}", tip.to_hex_with_len(7))
+                    }
+                    PatchSource::WorkingCopy => "the uncommitted changes".to_owned(),
+                };
+                format!("Save {what} as a patch in {}", dest.display())
+            }
+            GitOp::ApplyPatchFile { file, to } => {
+                let name = file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                match to {
+                    PatchDestination::WorkingCopy => format!("Apply {name} to the working copy"),
+                    PatchDestination::Staged => format!("Apply {name} and stage it"),
+                    PatchDestination::Commits => format!("Apply {name} as commits"),
+                }
+            }
             GitOp::LfsTrack { pattern } => format!("Track {pattern} with LFS"),
             GitOp::LfsUntrack { pattern } => format!("Stop tracking {pattern} with LFS"),
             GitOp::LfsPull => "Download LFS files".to_owned(),
@@ -1142,6 +1175,29 @@ impl GitOp {
                 plain(&["config", "--local", "--unset-all", key.config_key()]),
                 None,
             ),
+            // `run_op` writes the output to `dest`.
+            GitOp::CreatePatch { source, .. } => match source {
+                PatchSource::Commits { tip, count } => {
+                    let count = format!("-{count}");
+                    let tip = tip.to_string();
+                    (
+                        plain(&["format-patch", "--stdout", "--binary", &count, &tip]),
+                        None,
+                    )
+                }
+                PatchSource::WorkingCopy => (plain(&["diff", "--binary", "HEAD"]), None),
+            },
+            GitOp::ApplyPatchFile { file, to } => {
+                let base: &[&str] = match to {
+                    PatchDestination::WorkingCopy => &["apply"],
+                    PatchDestination::Staged => &["apply", "--index"],
+                    PatchDestination::Commits => &["am", "--3way"],
+                };
+                let mut args: Vec<OsString> = base.iter().map(OsString::from).collect();
+                args.push("--".into());
+                args.push(file.as_os_str().to_owned());
+                (args, None)
+            }
             // Written by `run_op` itself, as `git lfs track` would.
             GitOp::LfsTrack { pattern } => (plain(&["lfs", "track", "--", pattern]), None),
             GitOp::LfsUntrack { pattern } => (plain(&["lfs", "untrack", "--", pattern]), None),
@@ -1281,6 +1337,11 @@ impl GitOp {
             GitOp::LfsTrack { pattern } => {
                 format!("append {pattern} to .gitattributes for LFS")
             }
+            GitOp::CreatePatch { dest, .. } => format!(
+                "{} > {}",
+                crate::cli::command_line(&self.invocation().0),
+                dest.display()
+            ),
             GitOp::LfsUntrack { pattern } => {
                 format!("remove {pattern} from .gitattributes")
             }
@@ -1326,6 +1387,25 @@ fn tool_args(
     base.extend(extra);
     args.extend(with_paths(&base, std::slice::from_ref(path)));
     args
+}
+
+/// What a patch file is made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchSource {
+    /// The `count` commits ending at `tip`, as mail `git am` can apply.
+    Commits { tip: Oid, count: usize },
+    /// Staged and unstaged changes to tracked files, against HEAD.
+    WorkingCopy,
+}
+
+/// Where a patch file goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDestination {
+    WorkingCopy,
+    /// The working copy and the index.
+    Staged,
+    /// As commits, with `git am` (it needs mail from `format-patch`).
+    Commits,
 }
 
 /// "vendor/lib", "2 submodules" or "every submodule".
@@ -1436,6 +1516,17 @@ impl Repository {
         }
         if let GitOp::Ignore { pattern, untrack } = op {
             return self.ignore(pattern, untrack, ctx);
+        }
+        if let GitOp::CreatePatch { dest, .. } = op {
+            return self.create_patch(op, dest, ctx);
+        }
+        if let GitOp::ApplyPatchFile { file, .. } = op
+            && !file.is_absolute()
+        {
+            return Err(GitError::Other {
+                command: op.command_line(),
+                stderr: "the patch file's path must be absolute".to_owned(),
+            });
         }
         if let GitOp::LfsTrack { pattern } | GitOp::LfsUntrack { pattern } = op {
             return self.lfs_track(op, pattern, matches!(op, GitOp::LfsTrack { .. }));
@@ -1628,6 +1719,33 @@ impl Repository {
         })
     }
 
+    fn create_patch(&self, op: &GitOp, dest: &Path, ctx: &OpContext) -> Result<OpOutcome> {
+        let started = std::time::Instant::now();
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        if !dest.is_absolute() {
+            return Err(fail("the patch file's path must be absolute".to_owned()));
+        }
+        let (args, _) = op.invocation();
+        let out = self.cli.run_with(Request::new(args).cancel(&ctx.cancel))?;
+        if !out.success() {
+            return Err(classify(&out));
+        }
+        if out.stdout.is_empty() {
+            return Err(fail("there are no changes to put in a patch".to_owned()));
+        }
+        std::fs::write(dest, &out.stdout)
+            .map_err(|e| fail(format!("couldn't write {}: {e}", dest.display())))?;
+        Ok(OpOutcome {
+            command_line: op.command_line(),
+            stdout: String::new(),
+            stderr: out.stderr,
+            duration: started.elapsed(),
+        })
+    }
+
     fn take_side(
         &self,
         paths: &[PathBuf],
@@ -1712,6 +1830,7 @@ mod tests {
         BEFORE_REBASE_REF, CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode,
         RebaseAction, RebaseStep, ResetMode, Sequence, SequencerAction, StashRef, ToolChange,
     };
+    use super::{PatchDestination, PatchSource};
     use crate::{GitEnv, Repository};
 
     fn apply(target: ApplyTarget) -> GitOp {
@@ -1926,6 +2045,25 @@ mod tests {
             GitOp::WriteResolved {
                 path: "src/a.rs".into(),
                 content: "x\n".into(),
+            },
+            GitOp::CreatePatch {
+                source: PatchSource::Commits {
+                    tip: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+                    count: 1,
+                },
+                dest: "/tmp/fix.patch".into(),
+            },
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: "/tmp/wip.patch".into(),
+            },
+            GitOp::ApplyPatchFile {
+                file: "/tmp/fix.patch".into(),
+                to: PatchDestination::Commits,
+            },
+            GitOp::ApplyPatchFile {
+                file: "/tmp/wip.patch".into(),
+                to: PatchDestination::Staged,
             },
             GitOp::LfsTrack {
                 pattern: "*.psd".into(),
@@ -3882,6 +4020,117 @@ done
         );
         assert_eq!(fx.git(&["tag", "-l"]), "v1.0");
         let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn patches_are_made_and_applied_each_way() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let tip = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+
+        // A commit as mail, applied back as a commit by `git am`.
+        let mail = dir.path().join("commit.patch");
+        run(
+            &repo,
+            GitOp::CreatePatch {
+                source: PatchSource::Commits { tip, count: 1 },
+                dest: mail.clone(),
+            },
+        );
+        let text = std::fs::read_to_string(&mail).unwrap();
+        assert!(text.starts_with("From ") && text.contains("Subject: [PATCH] Commit 5"));
+        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: mail.clone(),
+                to: PatchDestination::Commits,
+            },
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%s"]), "Commit 5");
+        assert_eq!(fx.git(&["rev-parse", "HEAD^{tree}"]), tree);
+
+        // Uncommitted changes as a diff, applied to the working copy, then
+        // undone with the same patch in reverse.
+        std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
+        let wip = dir.path().join("wip.patch");
+        run(
+            &repo,
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: wip.clone(),
+            },
+        );
+        fx.git(&["checkout", "-q", "--", "file1.txt"]);
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: wip.clone(),
+                to: PatchDestination::WorkingCopy,
+            },
+        );
+        assert_eq!(fx.git(&["status", "--porcelain"]), " M file1.txt");
+        fx.git(&["apply", "-R", wip.to_str().unwrap()]);
+        assert_eq!(fx.git(&["status", "--porcelain"]), "", "recoverable");
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: wip.clone(),
+                to: PatchDestination::Staged,
+            },
+        );
+        assert_eq!(fx.git(&["status", "--porcelain"]), "M  file1.txt");
+        fx.git(&["reset", "-q", "--hard"]);
+
+        // Nothing to save, and relative paths, are refused.
+        let empty = repo.run_op(
+            &GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: dir.path().join("none.patch"),
+            },
+            &OpContext::default(),
+        );
+        assert!(empty.is_err());
+        assert!(!dir.path().join("none.patch").exists());
+        for op in [
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: "rel.patch".into(),
+            },
+            GitOp::ApplyPatchFile {
+                file: "rel.patch".into(),
+                to: PatchDestination::WorkingCopy,
+            },
+        ] {
+            assert!(repo.run_op(&op, &OpContext::default()).is_err(), "{op:?}");
+        }
+
+        // A mail that conflicts stops `git am` part way; abort restores HEAD.
+        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(fx.path().join("file5.txt"), "other\n").unwrap();
+        fx.git(&["add", "file5.txt"]);
+        fx.git(&["commit", "-q", "-m", "Other file5"]);
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        let stopped = repo.run_op(
+            &GitOp::ApplyPatchFile {
+                file: mail,
+                to: PatchDestination::Commits,
+            },
+            &OpContext::default(),
+        );
+        assert!(stopped.is_err());
+        assert_eq!(repo.state().unwrap(), RepoState::ApplyingMailbox);
+        run(
+            &repo,
+            GitOp::Sequencer {
+                sequence: super::Sequence::Mailbox,
+                action: super::SequencerAction::Abort,
+            },
+        );
+        assert_eq!(repo.state().unwrap(), RepoState::Clean);
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
     }
 
     #[test]

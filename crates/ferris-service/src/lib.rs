@@ -33,8 +33,9 @@ pub use ferris_git::askpass;
 pub use ferris_git::credential::{self, Login};
 pub use ferris_git::{
     CloneOptions, CommandLogEntry, CommitOptions, ConflictSide, Discard, GitEnv, GitOp, LogOptions,
-    LogScope, MergeMode, OpContext, PullMode, RebaseAction, RebaseStep, ResetMode, ResetRecord,
-    SEARCH_LIMIT, Sequence, SequencerAction, StashRef, ToolChange,
+    LogScope, MergeMode, OpContext, PatchDestination, PatchSource, PullMode, RebaseAction,
+    RebaseStep, ResetMode, ResetRecord, SEARCH_LIMIT, Sequence, SequencerAction, StashRef,
+    ToolChange,
 };
 
 use history::HistoryBuilder;
