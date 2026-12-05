@@ -618,6 +618,7 @@ impl RepoView {
             head_message: self.head_message.clone(),
             push_unavailable: toolbar::push_after_commit(&self.facts()).err(),
             pushed_to: toolbar::head_is_pushed(&self.facts()),
+            template: self.service.commit_template(),
         }
     }
 
@@ -990,6 +991,7 @@ impl RepoView {
                         .ok();
                     },
                     self.files.clone(),
+                    &self.linker(cx),
                 ))
                 .child(div().flex_1().min_w_0().h_full().child(self.diff.clone()))
             })

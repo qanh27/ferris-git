@@ -39,6 +39,8 @@ pub struct CommitTarget {
     /// The upstream (`origin/main`) when the last commit is already on it,
     /// so amending it rewrites pushed history.
     pub pushed_to: Option<String>,
+    /// `commit.template`'s text, which an untouched form starts with.
+    pub template: Option<String>,
 }
 
 /// The warning shown while Amend is ticked over a pushed commit.
@@ -63,6 +65,18 @@ pub fn split_message(message: &str) -> (String, String) {
     match message.split_once('\n') {
         Some((summary, rest)) => (summary.to_owned(), rest.trim_start_matches('\n').to_owned()),
         None => (message.to_owned(), String::new()),
+    }
+}
+
+/// A template as the form's fields. Unlike `split_message` the summary
+/// keeps trailing spaces: "Ticket: " is meant to be typed after.
+fn template_values(template: &str) -> (String, String) {
+    match template.split_once('\n') {
+        Some((summary, rest)) => (
+            summary.to_owned(),
+            rest.trim_start_matches('\n').trim_end().to_owned(),
+        ),
+        None => (template.to_owned(), String::new()),
     }
 }
 
@@ -147,7 +161,23 @@ impl CommitForm {
 
     pub fn set_target(&mut self, target: CommitTarget, cx: &mut Context<Self>) {
         if self.target != target {
-            self.target = target;
+            let old = std::mem::replace(&mut self.target, target);
+            if old.template != self.target.template && !self.amend && !self.committing {
+                // Fill only a form nobody has typed in: empty, or still
+                // holding the template it was filled with.
+                let typed = self.values(cx);
+                let untouched = (typed.0.trim().is_empty() && typed.1.trim().is_empty())
+                    || old.template.as_deref().map(template_values) == Some(typed);
+                if untouched {
+                    self.pending = Some(
+                        self.target
+                            .template
+                            .as_deref()
+                            .map(template_values)
+                            .unwrap_or_default(),
+                    );
+                }
+            }
             cx.notify();
         }
     }
@@ -217,7 +247,13 @@ impl CommitForm {
         self.committing = false;
         self.amend = false;
         self.saved = None;
-        self.pending = Some(Default::default());
+        self.pending = Some(
+            self.target
+                .template
+                .as_deref()
+                .map(template_values)
+                .unwrap_or_default(),
+        );
         cx.notify();
     }
 
@@ -628,6 +664,7 @@ mod tests {
                     head_message: Some("Last one\n\nWith a body.\n".into()),
                     push_unavailable: None,
                     pushed_to: None,
+                    template: None,
                 },
                 cx,
             );
@@ -671,6 +708,40 @@ mod tests {
             (String::new(), String::new()),
             "cleared after"
         );
+    }
+
+    #[gpui_kit::test]
+    fn the_template_fills_an_untouched_form(cx: &mut TestAppContext) {
+        let (form, _, cx) = form(cx);
+        let with = |template: Option<&'static str>| {
+            move |f: &mut CommitForm, cx: &mut gpui_kit::Context<CommitForm>| {
+                let target = CommitTarget {
+                    template: template.map(str::to_owned),
+                    ..f.target.clone()
+                };
+                f.set_target(target, cx)
+            }
+        };
+        let values = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            form.read_with(cx, |f, cx| f.values(cx))
+        };
+        form.update(cx, with(Some("PROJ-: \n\nWhy:")));
+        assert_eq!(values(cx), ("PROJ-: ".into(), "Why:".into()));
+        // Still untouched: a new template replaces it.
+        form.update(cx, with(Some("Ticket: ")));
+        assert_eq!(values(cx), ("Ticket: ".into(), String::new()));
+        // Typed in: kept.
+        cx.update(|window, cx| {
+            form.update(cx, |f, cx| {
+                f.set_values(("Fix it".into(), String::new()), window, cx)
+            })
+        });
+        form.update(cx, with(Some("Other: ")));
+        assert_eq!(values(cx), ("Fix it".into(), String::new()));
+        // After a commit the form starts from the template again.
+        form.update(cx, |f, cx| f.committed(cx));
+        assert_eq!(values(cx), ("Other: ".into(), String::new()));
     }
 
     #[gpui_kit::test]

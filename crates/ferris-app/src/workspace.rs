@@ -76,6 +76,17 @@ impl Workspace {
                     this.state.record_message(message);
                     cx.set_global(RecentMessages(this.state.messages.clone()));
                 }
+                RepoViewEvent::IssueLinks(rules) => {
+                    let workdir = repo.read(cx).path().to_path_buf();
+                    if rules.is_empty() {
+                        this.state.issue_links.remove(&workdir);
+                    } else {
+                        this.state.issue_links.insert(workdir, rules.clone());
+                    }
+                    cx.set_global(crate::issue_links::IssueLinks(
+                        this.state.issue_links.clone(),
+                    ));
+                }
             }
             this.persist(cx);
         })
@@ -105,6 +116,7 @@ impl Workspace {
         let state_path = state::default_path();
         let state = state_path.as_deref().map(state::load).unwrap_or_default();
         cx.set_global(RecentMessages(state.messages.clone()));
+        cx.set_global(crate::issue_links::IssueLinks(state.issue_links.clone()));
         cx.set_global(DiscardedFiles(state.discarded.clone()));
         let mut this = Self {
             repos: Vec::new(),

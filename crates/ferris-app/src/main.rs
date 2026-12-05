@@ -21,6 +21,7 @@ mod fonts;
 mod format;
 mod graph;
 mod highlight;
+mod issue_links;
 mod job_progress;
 mod logs;
 mod merge_view;

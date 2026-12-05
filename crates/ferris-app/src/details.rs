@@ -10,6 +10,7 @@ use gpui_kit::*;
 
 use crate::fonts;
 use crate::format::date_time;
+use crate::issue_links::Linker;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
 use crate::virtual_list::{RowRenderer, VirtualList};
 
@@ -219,14 +220,46 @@ fn meta_row(t: &Theme, name: &'static str) -> Div {
         .child(label(t, name))
 }
 
+/// `text`, with the linker's matches as links that open in the browser.
+fn linked(t: &Theme, id: &'static str, text: String, linker: &Linker) -> AnyElement {
+    let links = linker.links(&text);
+    if links.is_empty() {
+        return div().child(text).into_any_element();
+    }
+    let link: Hsla = t.link.into();
+    let style = HighlightStyle {
+        color: Some(link),
+        underline: Some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(link),
+            wavy: false,
+        }),
+        ..Default::default()
+    };
+    let ranges: Vec<_> = links.iter().map(|(r, _)| r.clone()).collect();
+    let urls: Vec<String> = links.into_iter().map(|(_, u)| u).collect();
+    let highlights = ranges
+        .iter()
+        .map(|r| (r.clone(), style))
+        .collect::<Vec<_>>();
+    InteractiveText::new(id, StyledText::new(text).with_highlights(highlights))
+        .on_click(ranges, move |ix, _, cx| {
+            if let Some(url) = urls.get(ix) {
+                cx.open_url(url);
+            }
+        })
+        .into_any_element()
+}
+
 /// The pane. `parent_in_list` says which parents are in the list (clickable);
-/// `on_parent` selects one.
+/// `on_parent` selects one. Issue references link through `linker`.
 pub fn pane(
     t: &Theme,
     detail: Option<&CommitDetail>,
     parent_in_list: impl Fn(&Oid) -> bool,
     on_parent: impl Fn(Oid, &mut Window, &mut App) + 'static,
     files: Entity<VirtualList>,
+    linker: &Linker,
 ) -> Div {
     let on_parent = Rc::new(on_parent);
     let body = detail.map(|d| {
@@ -277,10 +310,15 @@ pub fn pane(
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(t.text)
-                            .child(s.summary.clone()),
+                            .child(linked(t, "detail-summary", s.summary.clone(), linker)),
                     )
                     .when(!rest.is_empty(), |d| {
-                        d.child(div().text_color(t.muted).child(rest))
+                        d.child(div().text_color(t.muted).child(linked(
+                            t,
+                            "detail-body",
+                            rest,
+                            linker,
+                        )))
                     }),
             )
             .child(
@@ -391,6 +429,7 @@ mod tests {
                 |id| *id == oid(2),
                 move |id, _, _| clicked.borrow_mut().push(id),
                 self.files.clone(),
+                &crate::issue_links::Linker::default(),
             )
         }
     }

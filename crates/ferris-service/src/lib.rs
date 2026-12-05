@@ -117,6 +117,7 @@ struct Inner {
     head: RwLock<Option<Head>>,
     stashes: RwLock<Arc<Vec<StashInfo>>>,
     submodules: RwLock<Arc<Vec<SubmoduleInfo>>>,
+    commit_template: RwLock<Option<String>>,
     remotes: RwLock<Arc<Vec<String>>>,
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
@@ -157,6 +158,7 @@ impl RepoService {
             head: RwLock::default(),
             stashes: RwLock::default(),
             submodules: RwLock::default(),
+            commit_template: RwLock::default(),
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
@@ -202,6 +204,11 @@ impl RepoService {
     /// The stash list as of the last refs load, newest first.
     pub fn stashes(&self) -> Arc<Vec<StashInfo>> {
         self.inner.stashes.read().clone()
+    }
+
+    /// `commit.template`'s text as of the last refs reload.
+    pub fn commit_template(&self) -> Option<String> {
+        self.inner.commit_template.read().clone()
     }
 
     /// The submodules as of the last refs reload.
@@ -662,8 +669,13 @@ fn reload_refs(inner: &Arc<Inner>) {
             tracing::warn!("couldn't list submodules: {e}");
             Vec::new()
         }));
+        let template = inner.repo.commit_template().unwrap_or_else(|e| {
+            tracing::warn!("commit template: {e}");
+            None
+        });
         inner.refs_latest.publish(generation, || {
             *inner.submodules.write() = submodules;
+            *inner.commit_template.write() = template;
             *inner.head.write() = Some(head);
             *inner.remotes.write() = remotes;
             *inner.stashes.write() = stashes;

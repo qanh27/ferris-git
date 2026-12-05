@@ -1,4 +1,6 @@
-use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, Oid, RepoSettings, Result};
+use ferris_core::{
+    CommitDetail, CommitSummary, DiffSpec, FileChange, GitError, Oid, RepoSettings, Result,
+};
 
 use crate::read::diff::describe;
 
@@ -61,6 +63,39 @@ impl Repository {
             inherited_email: inherited("user.email")?,
             lfs_patterns: self.lfs_patterns()?,
         })
+    }
+
+    /// The text of the file `commit.template` names, without its comment
+    /// lines; `None` when unset. A file that can't be read is an error (the
+    /// caller logs it and starts the form empty).
+    pub fn commit_template(&self) -> Result<Option<String>> {
+        let out = self
+            .cli
+            .run(["config", "--path", "--get", "commit.template"])?;
+        let path = match out.exit_code {
+            Some(0) => out.stdout_str().trim_end_matches(['\n', '\r']).to_owned(),
+            Some(1) => return Ok(None),
+            _ => return Err(crate::errors::classify(&out)),
+        };
+        if path.is_empty() {
+            return Ok(None);
+        }
+        // git reads a relative path from the top of the work tree.
+        let path = std::path::PathBuf::from(path);
+        let path = match self.workdir() {
+            Some(top) if path.is_relative() => top.join(path),
+            _ => path,
+        };
+        let text = match std::fs::read(&path) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => {
+                return Err(GitError::Other {
+                    command: format!("read commit.template {}", path.display()),
+                    stderr: e.to_string(),
+                });
+            }
+        };
+        Ok(Some(strip_template(&text)))
     }
 
     /// HEAD's full message, to fill the editor when amending. `None` before
@@ -254,5 +289,39 @@ mod tests {
             assert!(open().pull_is_configured(), "{k} is set");
             fx.git(&["config", "--unset", k]);
         }
+    }
+}
+
+/// A template as the form shows it: comment lines dropped (git drops them
+/// from the message too) and trailing blank lines trimmed.
+fn strip_template(text: &str) -> String {
+    let kept: Vec<&str> = text.lines().filter(|l| !l.starts_with('#')).collect();
+    kept.join("\n").trim_end().to_owned()
+}
+
+#[cfg(test)]
+mod template_tests {
+    use crate::{GitEnv, Repository};
+
+    #[test]
+    fn the_template_fills_from_the_configured_file() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        // An empty value turns off any template a global config sets.
+        fx.git(&["config", "commit.template", ""]);
+        assert_eq!(repo.commit_template().unwrap(), None);
+        std::fs::write(
+            fx.path().join(".gitmessage"),
+            "PROJ-: \n\n# Why this change?\nWhy:\n\n# trailing comment\n\n",
+        )
+        .unwrap();
+        // Relative to the work tree, as git reads it.
+        fx.git(&["config", "commit.template", ".gitmessage"]);
+        assert_eq!(
+            repo.commit_template().unwrap().as_deref(),
+            Some("PROJ-: \n\nWhy:")
+        );
+        fx.git(&["config", "commit.template", "missing.txt"]);
+        assert!(repo.commit_template().is_err());
     }
 }

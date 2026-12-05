@@ -72,6 +72,8 @@ pub enum RepoViewEvent {
     Committed(String),
     /// A backup was put back; it leaves "Recently discarded".
     Restored(Backup),
+    /// This repository's issue-tracker link rules changed.
+    IssueLinks(Vec<crate::issue_links::IssueLink>),
 }
 
 impl EventEmitter<RepoViewEvent> for RepoView {}
@@ -164,6 +166,11 @@ pub struct RepoView {
     refs: Arc<Vec<RefInfo>>,
     stashes: Arc<Vec<StashInfo>>,
     submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
+    /// This repository's issue-link rules, compiled; rebuilt when they change.
+    linker: std::cell::RefCell<(
+        Vec<crate::issue_links::IssueLink>,
+        Rc<crate::issue_links::Linker>,
+    )>,
     /// Line ink of each local branch tip that is in the list.
     tip_inks: HashMap<Oid, usize>,
     /// Sidebar folders the user opened or closed.
@@ -376,6 +383,7 @@ impl RepoView {
                 refs: Arc::default(),
                 stashes: Arc::default(),
                 submodules: Arc::default(),
+                linker: Default::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
                 sidebar_scroll: ScrollHandle::new(),
@@ -1708,6 +1716,24 @@ impl RepoView {
         self.confirm_then(dialog, Pending::Run(op), cx);
     }
 
+    /// This repository's issue-link rules.
+    pub fn issue_links(&self, cx: &App) -> Vec<crate::issue_links::IssueLink> {
+        cx.try_global::<crate::issue_links::IssueLinks>()
+            .and_then(|g| g.0.get(self.path()).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The compiled rules, compiled again only when they changed.
+    pub fn linker(&self, cx: &App) -> Rc<crate::issue_links::Linker> {
+        let rules = self.issue_links(cx);
+        let mut cache = self.linker.borrow_mut();
+        if cache.0 != rules {
+            let linker = Rc::new(crate::issue_links::Linker::new(&rules));
+            *cache = (rules, linker);
+        }
+        cache.1.clone()
+    }
+
     pub fn sync_submodule(&mut self, path: PathBuf) {
         self.service
             .run_op(GitOp::SubmoduleSync { paths: vec![path] });
@@ -1853,8 +1879,14 @@ impl RepoView {
                                 this.ask_remove_remote(name.clone(), cx)
                             }
                             RepoSettingsEvent::Failed(message) => this.fail(message.clone(), cx),
+                            RepoSettingsEvent::IssueLinks(rules) => {
+                                cx.emit(RepoViewEvent::IssueLinks(rules.clone()));
+                                cx.notify();
+                            }
                         },
                     );
+                let links = self.issue_links(cx);
+                view.update(cx, |v, cx| v.set_issue_links(links, cx));
                 self.repo_settings = Some((view, sub));
             }
         }

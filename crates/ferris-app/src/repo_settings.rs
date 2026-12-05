@@ -12,6 +12,7 @@ use gpui_kit::*;
 use crate::actions::OpenRepoConfig;
 use crate::commit_form::CommitForm;
 use crate::fonts;
+use crate::issue_links::{IssueLink, rule_problem};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
 
 pub type SettingsReader = Arc<dyn Fn() -> Result<RepoSettings> + Send + Sync>;
@@ -22,6 +23,8 @@ pub enum RepoSettingsEvent {
     /// Ask before removing this remote.
     Remove(String),
     Failed(String),
+    /// The issue-tracker link rules are now these.
+    IssueLinks(Vec<IssueLink>),
 }
 
 impl EventEmitter<RepoSettingsEvent> for RepoSettingsView {}
@@ -41,6 +44,11 @@ pub struct RepoSettingsView {
     fill: bool,
     /// The add line's remote now exists: clear it on the next render.
     clear_add: bool,
+    links: Vec<IssueLink>,
+    add_pattern: Entity<InputState>,
+    add_link: Entity<InputState>,
+    /// A rule was added: clear its fields on the next render.
+    clear_link: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -105,7 +113,22 @@ impl RepoSettingsView {
         let add_name = field("Name", window, cx);
         let add_url = field("URL", window, cx);
         let edit_url = field("URL", window, cx);
+        let add_pattern = field(r"Pattern, like PROJ-\d+", window, cx);
+        let add_link = field("https://tracker.example.com/browse/$0", window, cx);
         let mut subs = Vec::new();
+        subs.push(cx.subscribe(&add_pattern, |_, _, e: &InputEvent, cx| {
+            if let InputEvent::Change = e {
+                cx.notify();
+            }
+        }));
+        subs.push(cx.subscribe(
+            &add_link,
+            |this: &mut Self, _, e: &InputEvent, cx| match e {
+                InputEvent::PressEnter { .. } => this.add_issue_link(cx),
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            },
+        ));
         for input in [&name, &email, &add_name] {
             subs.push(cx.subscribe(input, |_, _, e: &InputEvent, cx| {
                 if let InputEvent::Change = e {
@@ -139,6 +162,10 @@ impl RepoSettingsView {
             edit_url,
             fill: false,
             clear_add: false,
+            links: Vec::new(),
+            add_pattern,
+            add_link,
+            clear_link: false,
             _subs: subs,
         };
         this.reload(cx);
@@ -165,6 +192,114 @@ impl RepoSettingsView {
             })
             .ok();
         });
+    }
+
+    pub fn set_issue_links(&mut self, links: Vec<IssueLink>, cx: &mut Context<Self>) {
+        if self.links != links {
+            self.links = links;
+            cx.notify();
+        }
+    }
+
+    fn add_issue_link(&mut self, cx: &mut Context<Self>) {
+        let (pattern, url) = (
+            Self::text(&self.add_pattern, cx),
+            Self::text(&self.add_link, cx),
+        );
+        if rule_problem(&pattern, &url).is_some() {
+            return;
+        }
+        let mut links = self.links.clone();
+        links.push(IssueLink {
+            pattern: pattern.trim().to_owned(),
+            url: url.trim().to_owned(),
+        });
+        self.clear_link = true;
+        self.set_links(links, cx);
+    }
+
+    fn set_links(&mut self, links: Vec<IssueLink>, cx: &mut Context<Self>) {
+        self.links = links.clone();
+        cx.emit(RepoSettingsEvent::IssueLinks(links));
+        cx.notify();
+    }
+
+    /// The rules, each with Remove, then a line to add one.
+    fn issue_links(&self, t: &Theme, cx: &mut Context<Self>) -> Div {
+        let (pattern, url) = (
+            Self::text(&self.add_pattern, cx),
+            Self::text(&self.add_link, cx),
+        );
+        let typed = !pattern.trim().is_empty() || !url.trim().is_empty();
+        let problem = rule_problem(&pattern, &url).filter(|_| typed);
+        let can_add = typed && problem.is_none();
+        let field = |input: &Entity<InputState>| {
+            CommitForm::field(t, false)
+                .h(px(32.))
+                .flex()
+                .items_center()
+                .child(div().flex_1().min_w_0().child(Input::new(input)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .when(self.links.is_empty(), |d| {
+                d.child(div().text_color(t.faint).child(
+                    "Turn issue numbers in commit messages into links. $0 is the whole match, $1 its first group.",
+                ))
+            })
+            .children(self.links.iter().enumerate().map(|(ix, link)| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(200.))
+                            .flex_none()
+                            .truncate()
+                            .font(fonts::mono())
+                            .text_size(px(type_scale::SMALL_SIZE))
+                            .text_color(t.text)
+                            .child(link.pattern.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(t.muted)
+                            .child(link.url.clone()),
+                    )
+                    .child(
+                        Self::button(t, ("issue-link-remove", ix), "Remove", true).on_click(
+                            cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                let mut links = this.links.clone();
+                                if ix < links.len() {
+                                    links.remove(ix);
+                                    this.set_links(links, cx);
+                                }
+                            }),
+                        ),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(field(&self.add_pattern).w(px(200.)).flex_none())
+                    .child(field(&self.add_link).flex_1().min_w_0())
+                    .child(
+                        Self::button(t, "issue-link-add", "Add", can_add).on_click(cx.listener(
+                            |this, _: &ClickEvent, _, cx| this.add_issue_link(cx),
+                        )),
+                    ),
+            )
+            .children(
+                problem.map(|p| div().text_size(px(12.)).text_color(t.del_fg).child(p)),
+            )
     }
 
     fn text(input: &Entity<InputState>, cx: &App) -> String {
@@ -268,7 +403,12 @@ impl RepoSettingsView {
             .child(div().flex_1().min_w_0().child(Input::new(input)))
     }
 
-    fn button(t: &Theme, id: &'static str, label: &'static str, enabled: bool) -> Stateful<Div> {
+    fn button(
+        t: &Theme,
+        id: impl Into<ElementId>,
+        label: &'static str,
+        enabled: bool,
+    ) -> Stateful<Div> {
         crate::controls::button(t, id, label, None).map(|b| {
             if enabled {
                 b.bg(t.raised).border_color(t.rule).text_color(t.text)
@@ -508,6 +648,11 @@ impl RepoSettingsView {
 impl Render for RepoSettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
+        if std::mem::take(&mut self.clear_link) {
+            for input in [&self.add_pattern, &self.add_link] {
+                input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
+            }
+        }
         if std::mem::take(&mut self.clear_add) {
             for input in [&self.add_name, &self.add_url] {
                 input.update(cx, |i, cx| i.set_value(String::new(), window, cx));
@@ -527,6 +672,8 @@ impl Render for RepoSettingsView {
                 .child(self.remotes(&t, &s, window, cx))
                 .child(Self::section(&t, "WHO COMMITS HERE"))
                 .child(self.identity(&t, window, cx))
+                .child(Self::section(&t, "ISSUE TRACKER LINKS"))
+                .child(self.issue_links(&t, cx))
                 .child(Self::section(&t, "LARGE FILES (LFS)"))
                 .child(Self::lfs(&t, &s, cx))
                 .child(Self::section(&t, "ADVANCED"))

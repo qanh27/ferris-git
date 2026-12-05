@@ -1991,6 +1991,7 @@ dependencies = [
  "ferris-testutil",
  "gpui-kit",
  "image",
+ "regex",
  "serde",
  "serde_json",
  "syntect",

@@ -44,6 +44,9 @@ pub struct AppState {
     pub messages: Vec<String>,
     /// Bookmarked repositories, in groups, in the order shown.
     pub groups: Vec<BookmarkGroup>,
+    /// Issue-tracker link rules, by repository work tree. Kept here, not in
+    /// the repository's config, so setting them never writes to it.
+    pub issue_links: std::collections::BTreeMap<PathBuf, Vec<crate::issue_links::IssueLink>>,
 }
 
 /// `path`'s name or full path contains `query`, ignoring case. An empty
@@ -320,6 +323,14 @@ mod tests {
                 name: "Work".into(),
                 repos: vec!["/a".into()],
             }],
+            issue_links: [(
+                "/a".into(),
+                vec![crate::issue_links::IssueLink {
+                    pattern: r"#(\d+)".into(),
+                    url: "https://example.com/issues/$1".into(),
+                }],
+            )]
+            .into(),
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path), state);
