@@ -914,6 +914,18 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, a: &actions::ResolveFile, _, cx| {
                 this.file(FileAction::Resolve(a.path.clone(), a.side), cx)
             }))
+            .on_action(cx.listener(|this, a: &actions::BlameFile, _, cx| {
+                // An empty rev blames the working tree's version.
+                let rev = oid(&a.rev);
+                if rev.is_some() || a.rev.is_empty() {
+                    this.file(FileAction::Blame(a.path.clone(), rev), cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::ShowCommit, _, cx| {
+                if let (Some(id), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) {
+                    repo.update(cx, |repo, cx| repo.show_commit(id, cx));
+                }
+            }))
             .on_action(cx.listener(|this, a: &actions::LogFile, _, cx| {
                 this.file(FileAction::Log(a.path.clone()), cx)
             }))

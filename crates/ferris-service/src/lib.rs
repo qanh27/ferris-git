@@ -478,6 +478,16 @@ impl RepoService {
         move |path| inner.repo.file_log(path)
     }
 
+    /// Blames a file from any thread (Annotate Selected…); `None` blames
+    /// the working tree's version.
+    pub fn blame_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path, Option<Oid>) -> Result<ferris_core::Blame> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |path, rev| inner.repo.blame(path, rev)
+    }
+
     /// Diffs from any thread, for screens with their own selection (File
     /// history), so their loads never cross the History tab's.
     pub fn diff_reader(

@@ -23,6 +23,7 @@ use gpui_kit::*;
 
 use crate::actions::{ShowFileStatus, ShowHistory, ToggleCommandLog};
 use crate::assets::icon;
+use crate::blame_view::{BlameEvent, BlameView};
 use crate::command_log::{CommandLogEvent, CommandLogView, details, details_text};
 use crate::commit_form::CommitTarget;
 use crate::commit_menu;
@@ -76,6 +77,8 @@ pub enum Screen {
     Discarded,
     /// One file's commits (Log Selected…).
     FileHistory,
+    /// Who last changed each line of a file (Annotate Selected…).
+    Blame,
 }
 
 pub struct RepoView {
@@ -128,6 +131,8 @@ pub struct RepoView {
     /// The screen File history goes back to.
     history_back: Screen,
     _file_history_events: Subscription,
+    blame: Entity<BlameView>,
+    _blame_events: Subscription,
     name: SharedString,
     service: RepoService,
     /// The History filters.
@@ -263,19 +268,18 @@ impl RepoView {
                 &file_history,
                 |this: &mut Self, _, event: &FileHistoryEvent, cx| match event {
                     FileHistoryEvent::Back => this.show_screen(this.history_back, cx),
-                    FileHistoryEvent::ShowCommit(id) => {
-                        this.show_screen(Screen::History, cx);
-                        this.select_commit(*id, cx);
-                    }
-                    FileHistoryEvent::Failed(message) => {
-                        this.banner = Some(Banner {
-                            message: message.clone(),
-                            command: None,
-                            open: false,
-                            conflict: false,
-                        });
-                        cx.notify();
-                    }
+                    FileHistoryEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                    FileHistoryEvent::Failed(message) => this.fail(message.clone(), cx),
+                },
+            );
+            let read_blame = service.blame_reader();
+            let blame = cx.new(|cx| BlameView::new(Arc::new(read_blame), cx));
+            let blame_events = cx.subscribe(
+                &blame,
+                |this: &mut Self, _, event: &BlameEvent, cx| match event {
+                    BlameEvent::Back => this.show_screen(this.history_back, cx),
+                    BlameEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                    BlameEvent::Failed(message) => this.fail(message.clone(), cx),
                 },
             );
             let screen = initial_screen();
@@ -283,6 +287,11 @@ impl RepoView {
                 && let Ok(file) = std::env::var("FERRIS_FILE")
             {
                 file_history.update(cx, |v, cx| v.open(file.into(), cx));
+            }
+            if screen == Screen::Blame
+                && let Ok(file) = std::env::var("FERRIS_FILE")
+            {
+                blame.update(cx, |v, cx| v.open(file.into(), None, cx));
             }
             let applied = crate::settings::get(cx).clone();
             service.set_auto_fetch(applied.fetch_every());
@@ -315,6 +324,8 @@ impl RepoView {
                 file_history,
                 history_back: Screen::History,
                 _file_history_events: file_history_events,
+                blame,
+                _blame_events: blame_events,
                 diff: cx.new(|cx| DiffView::new(read_blob, cx)),
                 path,
                 name,
@@ -391,6 +402,7 @@ impl RepoView {
             Screen::FileStatus => Some(self.file_status.read(cx).list_focus(cx)),
             Screen::Discarded => None,
             Screen::FileHistory => Some(self.file_history.read(cx).list_focus(cx)),
+            Screen::Blame => Some(self.blame.read(cx).list_focus(cx)),
         }
     }
 
@@ -1415,17 +1427,53 @@ impl RepoView {
                 self.confirm_then(dialog, Pending::Run(op), cx);
             }
             FileAction::Log(path) => {
-                if self.screen != Screen::FileHistory {
-                    self.history_back = self.screen;
-                }
+                self.remember_back();
                 self.file_history.update(cx, |v, cx| v.open(path, cx));
                 self.show_screen(Screen::FileHistory, cx);
+            }
+            FileAction::Blame(path, rev) => {
+                self.remember_back();
+                self.blame.update(cx, |v, cx| v.open(path, rev, cx));
+                self.show_screen(Screen::Blame, cx);
             }
             FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
                 paths: vec![path],
                 side,
             }),
         }
+    }
+
+    /// Where File history and Blame go back to: the screen they were
+    /// opened from, not each other (Blame Previous Revision stays on Blame).
+    fn remember_back(&mut self) {
+        if !matches!(self.screen, Screen::FileHistory | Screen::Blame) {
+            self.history_back = self.screen;
+        }
+    }
+
+    /// Select a commit in History.
+    pub fn show_commit(&mut self, id: Oid, cx: &mut Context<Self>) {
+        self.show_screen(Screen::History, cx);
+        if !self.select_commit(id, cx) {
+            self.fail(
+                format!(
+                    "{} isn't in the history list. Show all branches to find it.",
+                    id.to_hex_with_len(7)
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// A message in the error banner.
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.banner = Some(Banner {
+            message,
+            command: None,
+            open: false,
+            conflict: false,
+        });
+        cx.notify();
     }
 
     /// The context menu of the selected commit's file `ix`.
@@ -1755,7 +1803,7 @@ impl RepoView {
 }
 
 /// Snapshot builds can start on another screen: `FERRIS_SCREEN=status`,
-/// `discarded`, or `file-history` (with `FERRIS_FILE=<path>`).
+/// `discarded`, `file-history` or `blame` (with `FERRIS_FILE=<path>`).
 fn initial_screen() -> Screen {
     if !cfg!(feature = "snapshot") {
         return Screen::History;
@@ -1764,6 +1812,7 @@ fn initial_screen() -> Screen {
         Ok("status") => Screen::FileStatus,
         Ok("discarded") => Screen::Discarded,
         Ok("file-history") => Screen::FileHistory,
+        Ok("blame") => Screen::Blame,
         _ => Screen::History,
     }
 }
@@ -1827,6 +1876,8 @@ pub enum FileAction {
     MergeTool(PathBuf),
     /// Show the file's history.
     Log(PathBuf),
+    /// Blame the file at a commit, or the working tree's version.
+    Blame(PathBuf, Option<Oid>),
 }
 
 /// What a sidebar menu item asks for; see `side_menu`.
@@ -1935,10 +1986,11 @@ impl Render for RepoView {
                     window.focus(&focus, cx);
                 }
                 Screen::Discarded => self.show_pending = false,
-                Screen::FileHistory => {
+                Screen::FileHistory | Screen::Blame => {
                     self.show_pending = false;
-                    let focus = self.file_history.read(cx).list_focus(cx);
-                    window.focus(&focus, cx);
+                    if let Some(focus) = self.screen_focus(cx) {
+                        window.focus(&focus, cx);
+                    }
                 }
             }
         }
@@ -1963,6 +2015,12 @@ impl Render for RepoView {
                 .flex()
                 .flex_col()
                 .child(self.file_history.clone()),
+            Screen::Blame => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.blame.clone()),
             Screen::History => div()
                 .flex_1()
                 .min_h_0()

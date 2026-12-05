@@ -69,6 +69,36 @@ pub struct FileCommit {
     pub change: ChangeKind,
 }
 
+/// Who last changed each line of a file (`git blame`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Blame {
+    /// Each commit once, in the order first seen.
+    pub commits: Vec<BlameCommit>,
+    pub lines: Vec<BlameLine>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameCommit {
+    /// All zeros for lines not committed yet.
+    pub id: Oid,
+    pub author: Signature,
+    pub summary: String,
+    /// The file's path in this commit.
+    pub path: PathBuf,
+    /// The commit before this one that had the file, and its path there:
+    /// where "blame the previous revision" goes. `None` where the file began.
+    pub previous: Option<(Oid, PathBuf)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlameLine {
+    /// Index into `Blame::commits`.
+    pub commit: usize,
+    /// 1-based, in the blamed version.
+    pub line: u32,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum RefKind {
     LocalBranch,

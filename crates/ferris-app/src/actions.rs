@@ -221,6 +221,13 @@ pub struct BlameFile {
     pub rev: String,
 }
 
+/// Select a commit in History.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ShowCommit {
+    pub id: String,
+}
+
 /// Ask, then put a file back to how it is in commit `source`.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]

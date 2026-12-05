@@ -3,6 +3,7 @@
 mod about_window;
 mod actions;
 mod assets;
+mod blame_view;
 mod clone_dialog;
 mod command_log;
 mod commit_form;

@@ -13,10 +13,8 @@ use crate::actions::{
 };
 use crate::side_menu::{Entry, disabled_if, item};
 
-/// Blame isn't built yet; its item shows disabled until it is, so the
-/// menus keep their final shape.
 const HISTORY_READY: bool = true;
-const BLAME_READY: bool = false;
+const BLAME_READY: bool = true;
 /// The Ignore dialog isn't built yet either.
 const IGNORE_READY: bool = false;
 
@@ -247,7 +245,7 @@ mod tests {
                 "Open in External Diff Tool",
                 "—",
                 "Log Selected…",
-                "(Annotate Selected…)",
+                "Annotate Selected…",
                 "—",
                 "Reset to Commit…",
                 "Reset to Parent Commit…",
@@ -322,7 +320,7 @@ mod tests {
                 "Open in External Diff Tool",
                 "—",
                 "Log Selected…",
-                "(Annotate Selected…)",
+                "Annotate Selected…",
                 "—",
                 "(Ignore…)",
                 "Stop Tracking…",
