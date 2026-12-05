@@ -547,7 +547,10 @@ impl RepoView {
 
     /// A checkout was blocked by local changes: offer to stash them.
     fn ask_stash_checkout(&mut self, op: GitOp, paths: &[PathBuf], cx: &mut Context<Self>) {
-        let branch = op.switches_to().unwrap_or_default().to_owned();
+        let branch = op
+            .switches_to(&self.service.remotes())
+            .unwrap_or_default()
+            .to_owned();
         let dialog = cx.new(|cx| ConfirmDialog::stash_and_checkout(&branch, paths, cx));
         self.confirm_then(dialog, Pending::StashCheckout(op), cx);
     }
@@ -581,7 +584,8 @@ impl RepoView {
             .map(|r| r.short_name.as_str())
             .collect();
         let current = head.as_deref() == Some(full.as_str());
-        if let Some(open) = sidebar::open_action(swatch, &full, current, &locals) {
+        let remotes = self.service.remotes();
+        if let Some(open) = sidebar::open_action(swatch, &full, current, &locals, &remotes) {
             self.open_ref(open);
         }
     }
@@ -1026,13 +1030,11 @@ impl RepoView {
                 .iter()
                 .find(|r| r.kind == RefKind::LocalBranch && r.short_name == *name)
                 .and_then(|r| r.upstream.as_ref())
-                .map(|u| {
-                    let short = u
-                        .name
-                        .strip_prefix("refs/remotes/")
-                        .unwrap_or(&u.name)
-                        .to_owned();
-                    (short, u.ahead, u.behind)
+                // Push and Pull work with a remote upstream; a local one
+                // (`branch.<name>.remote = .`) is only shown in the sidebar.
+                .and_then(|u| {
+                    let short = u.name.strip_prefix("refs/remotes/")?.to_owned();
+                    Some((short, u.ahead, u.behind))
                 }),
             _ => None,
         };

@@ -53,6 +53,22 @@ impl CloneOptions {
 /// left as it was found: removed if the clone made it, emptied if it was an
 /// empty folder already.
 pub fn clone_repo(env: &GitEnv, opts: &CloneOptions, ctx: &OpContext) -> Result<OpOutcome> {
+    // git runs in the folder's parent, so a relative path would be taken
+    // from there (`a/b` would clone into `a/a/b`): make it whole first.
+    let whole = std::path::absolute(&opts.into).map_err(|e| GitError::Other {
+        command: "git clone".to_owned(),
+        stderr: format!("{}: {e}", opts.into.display()),
+    })?;
+    if whole != opts.into {
+        return clone_repo(
+            env,
+            &CloneOptions {
+                into: whole,
+                ..opts.clone()
+            },
+            ctx,
+        );
+    }
     if opts.branch.as_deref().is_some_and(|b| b.starts_with('-')) {
         return Err(GitError::Other {
             command: "git clone".to_owned(),

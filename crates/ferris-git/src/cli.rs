@@ -34,6 +34,12 @@ const CLEARED_ENV: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
     "GIT_CEILING_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    // Config from the environment (a terminal's `GIT_CONFIG_COUNT` pairs, a
+    // `GIT_CONFIG` file) would apply to every repository we open.
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
     // Git refuses any of these alongside --literal-pathspecs, which stage,
     // discard, blame and file history pass: every one would fail.
     "GIT_GLOB_PATHSPECS",

@@ -133,6 +133,34 @@ fn submodule_repo_status_and_commit() {
     assert_eq!(status(&repo), []);
 }
 
+/// Only untracked files in a submodule: status names it (as git status
+/// does), but the unstaged diff leaves it out, as git diff does. Edited
+/// tracked content shows in both.
+#[test]
+fn a_submodule_with_only_untracked_files_has_no_diff() {
+    let fx = fixture("submodule");
+    let repo = open(fx.path());
+    let unstaged = |repo: &Repository| -> Vec<String> {
+        repo.diff(
+            &ferris_core::DiffSpec::Unstaged { path: None },
+            &Default::default(),
+        )
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.path().map(|p| p.display().to_string()))
+        .collect()
+    };
+    std::fs::write(fx.path().join("vendor/lib/new.txt"), "new\n").unwrap();
+    assert_eq!(git(fx.path(), &home(&fx), &["diff", "--name-only"]), "");
+    assert_eq!(unstaged(&repo), Vec::<String>::new());
+    std::fs::write(fx.path().join("vendor/lib/lib.txt"), "edited\n").unwrap();
+    assert_eq!(
+        git(fx.path(), &home(&fx), &["diff", "--name-only"]),
+        "vendor/lib"
+    );
+    assert_eq!(unstaged(&repo), ["vendor/lib"]);
+}
+
 #[test]
 fn submodule_repo_pulls() {
     let fx = fixture("submodule");

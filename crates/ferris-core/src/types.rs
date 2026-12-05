@@ -662,3 +662,48 @@ pub struct LfsLock {
     /// As the server sent it (RFC 3339).
     pub locked_at: String,
 }
+
+/// Split a remote branch's short name (`team/x/feat`) into its remote and
+/// branch, by the longest remote it starts with: a remote's name may hold
+/// `/` (`team/x`), so the first slash isn't always the split. With no
+/// remote matching, the first slash is used.
+pub fn split_remote_branch<'a, S: AsRef<str>>(
+    name: &'a str,
+    remotes: &[S],
+) -> Option<(&'a str, &'a str)> {
+    remotes
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|r| {
+            name.strip_prefix(*r)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .is_some_and(|b| !b.is_empty())
+        })
+        .max_by_key(|r| r.len())
+        .map(|r| (&name[..r.len()], &name[r.len() + 1..]))
+        .or_else(|| name.split_once('/'))
+}
+
+#[cfg(test)]
+mod split_remote_tests {
+    use super::split_remote_branch;
+
+    #[test]
+    fn the_longest_remote_wins() {
+        let remotes = ["origin", "team", "team/x"];
+        assert_eq!(
+            split_remote_branch("team/x/feat", &remotes),
+            Some(("team/x", "feat"))
+        );
+        assert_eq!(
+            split_remote_branch("team/y/feat", &remotes),
+            Some(("team", "y/feat"))
+        );
+        assert_eq!(
+            split_remote_branch("origin/a/b", &remotes),
+            Some(("origin", "a/b"))
+        );
+        assert_eq!(split_remote_branch("gone/a", &remotes), Some(("gone", "a")));
+        assert_eq!(split_remote_branch("plain", &remotes), None);
+    }
+}

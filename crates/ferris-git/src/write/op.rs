@@ -978,7 +978,10 @@ impl GitOp {
         }
     }
 
-    pub fn switches_to(&self) -> Option<&str> {
+    /// The branch a checkout op leaves checked out. `remotes` splits a
+    /// remote branch to track (`team/x/feat` gives `feat` with a remote
+    /// `team/x`), as git does.
+    pub fn switches_to<S: AsRef<str>>(&self, remotes: &[S]) -> Option<&str> {
         match self {
             GitOp::Checkout { branch } => Some(branch),
             GitOp::CreateBranch {
@@ -987,7 +990,7 @@ impl GitOp {
                 ..
             } => Some(name),
             GitOp::TrackRemoteBranch { remote_branch } => {
-                remote_branch.split_once('/').map(|(_, local)| local)
+                ferris_core::split_remote_branch(remote_branch, remotes).map(|(_, local)| local)
             }
             _ => None,
         }
@@ -1639,7 +1642,8 @@ impl Repository {
     /// way. If the checkout still fails, the changes are on the stash, not
     /// lost.
     pub fn stash_then_switch(&self, op: &GitOp, ctx: &OpContext) -> Result<()> {
-        let target = op.switches_to().ok_or_else(|| GitError::Other {
+        let remotes = self.remotes().unwrap_or_default();
+        let target = op.switches_to(&remotes).ok_or_else(|| GitError::Other {
             command: op.command_line(),
             stderr: "not a checkout".to_owned(),
         })?;
@@ -1883,6 +1887,15 @@ impl Repository {
         };
         if steps.is_empty() {
             return Err(fail("no commits to rebase".to_owned()));
+        }
+        // Checked before anything is written: preparing the plan replaces
+        // the message files and the before-rebase ref that a rebase already
+        // stopped part way still needs.
+        if self.state()? != ferris_core::RepoState::Clean {
+            return Err(fail(
+                "a merge, rebase or other operation is in progress. Finish or abort it first."
+                    .to_owned(),
+            ));
         }
         if steps
             .iter()
@@ -3397,6 +3410,35 @@ done
             "{refused:?}"
         );
         assert_eq!(fx.git(&["rev-parse", "HEAD"]), head, "nothing rewritten");
+    }
+
+    /// A rebase already stopped part way needs its message files and its
+    /// before-rebase ref: a new plan is refused before touching them.
+    #[test]
+    fn an_interactive_rebase_waits_for_an_operation_in_progress() {
+        let fx = ferris_testutil::fixture("conflict");
+        let repo = open(&fx);
+        let base = Oid::from_hex(fx.git(&["rev-parse", "HEAD~1"]).as_bytes()).unwrap();
+        let head = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let refused = repo.run_op(
+            &GitOp::RebaseInteractive {
+                base,
+                steps: vec![RebaseStep {
+                    action: RebaseAction::Pick,
+                    id: head,
+                    message: None,
+                }],
+            },
+            &OpContext::default(),
+        );
+        assert!(
+            matches!(&refused, Err(GitError::Other { stderr, .. }) if stderr.contains("in progress")),
+            "{refused:?}"
+        );
+        assert!(
+            fx.git(&["for-each-ref", "refs/ferris"]).is_empty(),
+            "nothing written"
+        );
     }
 
     #[test]
