@@ -795,18 +795,23 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
         inner.row_texts.lock().retry_failed();
         let mut builder = HistoryBuilder::new();
-        // The walk reads every commit anyway: keep the first screens' text,
-        // so the list never shows placeholders on open.
+        // The walk reads ids and parents only. The first screens' text is
+        // read before the first page goes out, so the list never opens on
+        // placeholders.
         let mut first = Vec::with_capacity(PREFILL_ROWS);
-        inner.repo.walk_log(&opts, |commit| {
+        let prefill = |ids: &[Oid]| {
+            let read = inner.repo.summaries(ids);
+            inner.row_texts.lock().prefill(&read);
+        };
+        inner.repo.walk_graph(&opts, |id, parents| {
             if !current() {
                 return ControlFlow::Break(());
             }
-            let page = builder.push(&commit);
+            let page = builder.push(id, parents);
             if first.len() < PREFILL_ROWS {
-                first.push(commit);
+                first.push(id);
                 if first.len() == PREFILL_ROWS {
-                    inner.row_texts.lock().prefill(&first);
+                    prefill(&first);
                 }
             }
             if let Some(page) = page {
@@ -815,7 +820,7 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
             ControlFlow::Continue(())
         })?;
         if first.len() < PREFILL_ROWS {
-            inner.row_texts.lock().prefill(&first);
+            prefill(&first);
         }
         inner.publish_history(generation, builder.finish());
         Ok(())

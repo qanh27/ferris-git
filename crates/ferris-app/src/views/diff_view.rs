@@ -197,6 +197,31 @@ fn rows(file: &FileDiff, words: bool) -> Vec<Row> {
 const SPANS_KEPT: usize = 32;
 
 /// Past `SPANS_KEPT`, keep only the open file's blobs.
+/// A blob's highlighted lines, from the top.
+#[derive(Clone)]
+struct Highlighted {
+    spans: BlobSpans,
+    /// Every line of the blob, not just the first ones a diff needed.
+    whole: bool,
+}
+
+impl Highlighted {
+    fn covers(&self, lines: usize) -> bool {
+        self.whole || self.spans.len() >= lines
+    }
+}
+
+/// The last line each side of `file` shows (1-based, so a count of lines to
+/// highlight): nothing below it is drawn, so it needn't be highlighted.
+fn last_shown_lines(file: &FileDiff) -> (usize, usize) {
+    file.hunks.iter().fold((0, 0), |(old, new), h| {
+        (
+            old.max((h.old_start + h.old_lines) as usize),
+            new.max((h.new_start + h.new_lines) as usize),
+        )
+    })
+}
+
 fn evict<V>(spans: &mut HashMap<Oid, V>, open: &[Option<Oid>]) {
     if spans.len() > SPANS_KEPT {
         spans.retain(|id, _| open.contains(&Some(*id)));
@@ -209,7 +234,7 @@ pub struct DiffView {
     /// The user chose "Show anyway" for this large file.
     show_large: bool,
     /// Highlighted blobs; `None` when a blob cannot be highlighted.
-    spans: HashMap<Oid, Option<BlobSpans>>,
+    spans: HashMap<Oid, Option<Highlighted>>,
     pending: HashSet<Oid>,
     read_blob: BlobReader,
     scroll: UniformListScrollHandle,
@@ -482,8 +507,15 @@ impl DiffView {
         let ids = [file.old_id, file.new_id];
         evict(&mut self.spans, &ids);
         let path: PathBuf = file.path().cloned().unwrap_or_default();
-        for id in ids.into_iter().flatten() {
-            if self.spans.contains_key(&id) || !self.pending.insert(id) {
+        let (need_old, need_new) = last_shown_lines(&file);
+        for (id, upto) in [(file.old_id, need_old), (file.new_id, need_new)] {
+            let Some(id) = id else { continue };
+            let done = match self.spans.get(&id) {
+                Some(Some(h)) => h.covers(upto),
+                Some(None) => true, // can't be highlighted
+                None => false,
+            };
+            if done || !self.pending.insert(id) {
                 continue;
             }
             let read = self.read_blob.clone();
@@ -494,13 +526,20 @@ impl DiffView {
                 let _log = Log(id, started);
                 let first = highlight::lines(&blob[..blob.len().min(512)]);
                 let syntax = highlight::syntax_for(&path, first.first().map_or("", |s| s))?;
-                highlight::highlight(&blob, syntax).map(Arc::new)
+                let spans = highlight::highlight(&blob, syntax, upto)?;
+                Some(Highlighted {
+                    whole: spans.len() < upto,
+                    spans: Arc::new(spans),
+                })
             });
             cx.spawn(async move |this, cx| {
                 let spans = job.await;
                 this.update(cx, |this, cx| {
                     this.pending.remove(&id);
                     this.spans.insert(id, spans);
+                    // The file shown may have changed meanwhile and need
+                    // more of this blob, or the other one.
+                    this.request_highlights(cx);
                     cx.notify();
                 })
                 .ok();
@@ -698,10 +737,12 @@ impl DiffView {
         let view = cx.entity().downgrade();
         let old = file
             .old_id
-            .and_then(|id| self.spans.get(&id).cloned().flatten());
+            .and_then(|id| self.spans.get(&id).cloned().flatten())
+            .map(|h| h.spans);
         let new = file
             .new_id
-            .and_then(|id| self.spans.get(&id).cloned().flatten());
+            .and_then(|id| self.spans.get(&id).cloned().flatten())
+            .map(|h| h.spans);
         let list = uniform_list("diff-rows", rows.len(), move |range, _, _| {
             range
                 .map(|ix| {
@@ -1097,6 +1138,26 @@ impl Render for DiffView {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    #[test]
+    fn only_the_lines_a_diff_shows_are_highlighted() {
+        let hunk = |old_start, old_lines, new_start, new_lines| ferris_core::Hunk {
+            old_start,
+            old_lines,
+            new_start,
+            new_lines,
+            lines: Vec::new(),
+        };
+        let mut file = super::tests::two_hunks();
+        file.hunks = vec![hunk(41, 6, 41, 9), hunk(7650, 7, 7653, 7)];
+        assert_eq!(super::last_shown_lines(&file), (7657, 7660));
+        let h = super::Highlighted {
+            spans: std::sync::Arc::new(vec![Vec::new(); 50]),
+            whole: false,
+        };
+        assert!(h.covers(50) && !h.covers(51), "a later diff may need more");
+        assert!(super::Highlighted { whole: true, ..h }.covers(10_000));
+    }
+
     #[test]
     fn the_highlight_cache_keeps_only_the_open_file_once_full() {
         use ferris_core::Oid;

@@ -9,10 +9,11 @@
 //! [`HistorySnapshot::layout`] replays from the nearest copy.
 
 use std::collections::HashSet;
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
 
-use ferris_core::{CommitSummary, Oid};
+use ferris_core::Oid;
 use ferris_graph::{GraphLayout, RowLayout};
 use smallvec::SmallVec;
 
@@ -175,6 +176,32 @@ impl HistorySnapshot {
     }
 }
 
+/// Hashes an id by its first bytes: they are already a cryptographic hash,
+/// so hashing them again (std's SipHash) only costs time; ~1.5M inserts and
+/// lookups per walk on linux.git.
+#[derive(Default)]
+pub(crate) struct IdHasher(u64);
+
+impl Hasher for IdHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // `Oid` hashes its kind tag and then the hash bytes; keep the first
+        // 8 bytes of the longest write, the hash itself.
+        if let Some(head) = bytes.get(..8) {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(head);
+            self.0 = u64::from_le_bytes(b);
+        } else {
+            for &x in bytes {
+                self.0 = self.0.rotate_left(8) ^ u64::from(x);
+            }
+        }
+    }
+}
+
 /// Builds pages while the walk streams. Lives on the worker thread.
 #[derive(Default)]
 pub(crate) struct HistoryBuilder {
@@ -185,7 +212,7 @@ pub(crate) struct HistoryBuilder {
     last_checkpoint: usize,
     /// Everything laid out so far, to drop clock-skewed parents. Dropped with
     /// the builder once the walk ends.
-    seen: HashSet<Oid>,
+    seen: HashSet<Oid, BuildHasherDefault<IdHasher>>,
 }
 
 impl HistoryBuilder {
@@ -195,9 +222,9 @@ impl HistoryBuilder {
         b
     }
 
-    /// Add a commit. Returns a snapshot to publish when a page fills up.
-    /// Only the id and parents are kept; the caller keeps any text it wants.
-    pub fn push(&mut self, c: &CommitSummary) -> Option<HistorySnapshot> {
+    /// Add a commit, parents in git order. Returns a snapshot to publish
+    /// when a page fills up.
+    pub fn push(&mut self, id: Oid, parents: &[Oid]) -> Option<HistorySnapshot> {
         let page = &mut self.page;
         let i = page.len();
         let since = i - self.last_checkpoint;
@@ -208,17 +235,16 @@ impl HistoryBuilder {
             page.checkpoints.push((i as u32, self.layout.clone()));
             self.last_checkpoint = i;
         }
-        self.seen.insert(c.id);
-        let parents: Vec<Oid> = c
-            .parents
+        self.seen.insert(id);
+        let parents: Vec<Oid> = parents
             .iter()
             .copied()
             .filter(|p| !self.seen.contains(p))
             .collect();
-        let row = self.layout.push(c.id, &parents);
-        page.max_width = page.max_width.max(row.width);
-        page.hash_len = c.id.as_bytes().len();
-        page.ids.extend_from_slice(c.id.as_bytes());
+        let width = self.layout.push_width(id, &parents);
+        page.max_width = page.max_width.max(width);
+        page.hash_len = id.as_bytes().len();
+        page.ids.extend_from_slice(id.as_bytes());
         for p in &parents {
             page.parents.extend_from_slice(p.as_bytes());
         }
@@ -263,7 +289,6 @@ fn shrink(p: &mut HistoryPage) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ferris_core::{Signature, Time};
 
     fn oid(n: u32) -> Oid {
         let mut b = [0u8; 20];
@@ -272,27 +297,13 @@ mod tests {
         Oid::from_bytes_or_panic(&b)
     }
 
-    fn commit(id: u32, parents: &[u32]) -> CommitSummary {
-        let sig = Signature {
-            name: "A".into(),
-            email: "a@example.com".into(),
-            time: Time {
-                seconds: 0,
-                offset: 0,
-            },
-        };
-        CommitSummary {
-            id: oid(id),
-            parents: parents.iter().map(|&p| oid(p)).collect(),
-            author: sig.clone(),
-            committer: sig,
-            summary: String::new(),
-        }
+    fn commit(id: u32, parents: &[u32]) -> (Oid, Vec<Oid>) {
+        (oid(id), parents.iter().map(|&p| oid(p)).collect())
     }
 
     /// `width` branches side by side, each a long chain, newest first: every
     /// row carries `width` lanes, like linux.git's widest stretches.
-    fn wide(width: u32, depth: u32) -> Vec<CommitSummary> {
+    fn wide(width: u32, depth: u32) -> Vec<(Oid, Vec<Oid>)> {
         let id = |d: u32, b: u32| d * width + b + 1;
         let mut out = Vec::new();
         for d in 0..depth {
@@ -312,8 +323,8 @@ mod tests {
     fn checkpoints_on_wide_graphs_cost_a_few_bytes_per_row() {
         let commits = wide(1_000, 12); // 12,000 rows, 1,000 lanes
         let mut b = HistoryBuilder::new();
-        for c in &commits {
-            b.push(c);
+        for (id, parents) in &commits {
+            b.push(*id, parents);
         }
         let all = b.finish();
         assert_eq!(all.len(), commits.len());
@@ -324,9 +335,17 @@ mod tests {
             .map(|(_, g)| g.heap_bytes())
             .sum();
         let per_row = checkpoint_bytes / all.len();
-        // The cap (or the gap limit on very wide graphs), plus the copy each
-        // page starts with.
-        assert!(per_row <= 40, "{per_row} B/row");
+        // The byte cap, or on graphs this wide the gap limit (a copy every
+        // CHECKPOINT_MAX_GAP rows), plus the copy each page starts with.
+        let copy = all
+            .pages
+            .iter()
+            .flat_map(|p| &p.checkpoints)
+            .map(|(_, g)| g.heap_bytes())
+            .max()
+            .unwrap_or(0);
+        let bound = CHECKPOINT_BYTES_PER_ROW.max(copy / CHECKPOINT_MAX_GAP) + copy / PAGE_ROWS + 1;
+        assert!(per_row <= bound, "{per_row} B/row, bound {bound}");
         let first = &all.pages[0].checkpoints;
         assert!(first.len() < PAGE_ROWS / CHECKPOINT_EVERY, "spaced by size");
         // ...but a row never replays more than the cap.
@@ -355,9 +374,18 @@ mod tests {
     #[test]
     fn rows_keep_ids_and_parents_as_given() {
         let mut b = HistoryBuilder::new();
-        b.push(&commit(3, &[2, 1]));
-        b.push(&commit(2, &[1]));
-        b.push(&commit(1, &[]));
+        {
+            let (id, p) = commit(3, &[2, 1]);
+            b.push(id, &p);
+        }
+        {
+            let (id, p) = commit(2, &[1]);
+            b.push(id, &p);
+        }
+        {
+            let (id, p) = commit(1, &[]);
+            b.push(id, &p);
+        }
         let all = b.finish();
         let r = all.row(0).unwrap();
         assert_eq!((r.id, r.parents.to_vec()), (oid(3), vec![oid(2), oid(1)]));

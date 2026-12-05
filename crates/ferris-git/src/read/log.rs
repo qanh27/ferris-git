@@ -72,6 +72,38 @@ impl Repository {
             .collect()
     }
 
+    /// [`Self::walk_log`] without reading the commits: ids and parents only,
+    /// commit times coming from the commit-graph file when there is one.
+    /// The history list reads text on demand, so this is all its walk
+    /// needs: on linux.git it takes 0.7 s instead of 10.7 s.
+    pub fn walk_graph(
+        &self,
+        opts: &LogOptions,
+        mut visit: impl FnMut(Oid, &[Oid]) -> ControlFlow<()>,
+    ) -> Result<()> {
+        let repo = self.local();
+        let tips = self.tips(&repo, opts)?;
+        if tips.is_empty() {
+            return Ok(());
+        }
+        if opts.first_parent_only {
+            // Its own walk reads each commit anyway (gix can't sort it).
+            return first_parent_walk(&repo, tips, &mut |c| visit(c.id, &c.parents));
+        }
+        let walk = repo
+            .rev_walk(tips)
+            .sorting(Sorting::ByCommitTime(Default::default()))
+            .all()
+            .map_err(|e| other("rev-walk", e))?;
+        for info in walk {
+            let info = info.map_err(|e| other("rev-walk", e))?;
+            if visit(info.id, &info.parent_ids).is_break() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     fn tips(&self, repo: &gix::Repository, opts: &LogOptions) -> Result<Vec<Oid>> {
         let mut tips = Vec::new();
         if let Ok(id) = repo.head_id() {
@@ -81,14 +113,18 @@ impl Repository {
             return Ok(tips);
         }
         let platform = repo.references().map_err(|e| other("list refs", e))?;
+        // Ids in the commit-graph file are commits: no object read needed.
+        let graph = repo.commit_graph().ok();
         let mut add = |iter: gix::reference::iter::Iter<'_, '_>| {
             for mut r in iter.flatten() {
                 // Tags can point at trees or blobs; only commits start a walk.
                 if let Ok(id) = r.peel_to_id()
-                    // Header only: decoding ~1k tag targets cost ~380 ms on linux.git.
-                    && id
-                        .header()
-                        .is_ok_and(|h| h.kind() == gix::object::Kind::Commit)
+                    && (graph.as_ref().is_some_and(|g| g.lookup(id).is_some())
+                        // Header only: decoding ~1k tag targets cost ~380 ms
+                        // on linux.git.
+                        || id
+                            .header()
+                            .is_ok_and(|h| h.kind() == gix::object::Kind::Commit))
                 {
                     tips.push(id.detach());
                 }
@@ -203,6 +239,36 @@ mod smallvec_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn walk_graph_matches_walk_log() {
+        for fx in [
+            "linear",
+            "branches",
+            "criss-cross",
+            "octopus",
+            "remotes",
+            "orphan",
+        ] {
+            for first_parent_only in [false, true] {
+                let opts = LogOptions {
+                    first_parent_only,
+                    include_remotes: true,
+                    ..LogOptions::default()
+                };
+                let (fx, full) = collect(fx, opts.clone());
+                let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+                let mut graph = Vec::new();
+                repo.walk_graph(&opts, |id, parents| {
+                    graph.push((id, parents.to_vec()));
+                    ControlFlow::Continue(())
+                })
+                .unwrap();
+                let want: Vec<_> = full.iter().map(|c| (c.id, c.parents.to_vec())).collect();
+                assert_eq!(graph, want, "first_parent_only={first_parent_only}");
+            }
+        }
+    }
 
     #[test]
     fn summaries_read_the_asked_commits_and_skip_missing_ones() {

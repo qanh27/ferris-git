@@ -1,4 +1,4 @@
-//! History walk benchmark.
+//! History walk benchmark (ids and parents only, as the app walks).
 //!
 //! cargo run --release -p ferris-git --example walk_bench -- <repo> [page]
 //!
@@ -36,15 +36,14 @@ fn main() {
     let mut layout_time = std::time::Duration::ZERO;
     let mut max_width = 0u16;
     let no_layout = std::env::var_os("BENCH_NO_LAYOUT").is_some();
-    let result = repo.walk_log(&LogOptions::default(), |c| {
+    let result = repo.walk_graph(&LogOptions::default(), |id, parents| {
         count += 1;
         if count == 1 {
             first_row = Some(start.elapsed());
         }
         let t = Instant::now();
         if !no_layout {
-            let row = layout.push(c.id, &c.parents);
-            max_width = max_width.max(row.width);
+            max_width = max_width.max(layout.push_width(id, parents));
         }
         layout_time += t.elapsed();
         if count == page {

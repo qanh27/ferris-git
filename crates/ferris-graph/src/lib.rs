@@ -58,8 +58,26 @@ pub struct RowLayout {
 
 #[derive(Debug, Clone, Copy)]
 struct Lane {
+    /// The first bytes of `waiting_for`: every row compares its id with
+    /// every open lane, and comparing whole ids was most of the layout time
+    /// on wide graphs.
+    key: u64,
     waiting_for: Oid,
     color: ColorId,
+}
+
+impl Lane {
+    fn waits_for(&self, key: u64, id: &Oid) -> bool {
+        self.key == key && self.waiting_for == *id
+    }
+}
+
+fn key_of(id: &Oid) -> u64 {
+    let mut b = [0u8; 8];
+    for (d, s) in b.iter_mut().zip(id.as_bytes()) {
+        *d = *s;
+    }
+    u64::from_le_bytes(b)
 }
 
 /// Incremental layout state. One per history view; reset when the filter changes.
@@ -77,14 +95,29 @@ impl GraphLayout {
     /// Lay out the next commit. `parents` in git order (first parent first),
     /// without parents that were already laid out (clock skew).
     pub fn push(&mut self, id: Oid, parents: &[Oid]) -> RowLayout {
+        self.push_inner(id, parents, true)
+    }
+
+    /// [`Self::push`] for a row that won't be drawn: the same layout state,
+    /// and the row's width, without its pass-through edges (one per open
+    /// lane, so the bulk of the work on wide graphs).
+    pub fn push_width(&mut self, id: Oid, parents: &[Oid]) -> u16 {
+        self.push_inner(id, parents, false).width
+    }
+
+    fn push_inner(&mut self, id: Oid, parents: &[Oid], pass_edges: bool) -> RowLayout {
         let mut edges = Vec::new();
+        let key = key_of(&id);
+        // Every lane open above this row has an edge in it (In or Pass)
+        // starting in its column; trimmed, so the last one is open.
+        let open_above = self.lanes.len() as u16;
 
         // 1. Lanes waiting for this commit end in its node.
         let waiting: Vec<usize> = self
             .lanes
             .iter()
             .enumerate()
-            .filter_map(|(i, l)| l.filter(|l| l.waiting_for == id).map(|_| i))
+            .filter_map(|(i, l)| l.filter(|l| l.waits_for(key, &id)).map(|_| i))
             .collect();
 
         let (node, node_color) = match waiting.first() {
@@ -106,9 +139,11 @@ impl GraphLayout {
         }
 
         // 2. Everything else that is alive passes through.
-        for (i, lane) in self.lanes.iter().enumerate() {
-            if let Some(l) = lane {
-                edges.push(edge(EdgeKind::Pass, i, i, l.color));
+        if pass_edges {
+            for (i, lane) in self.lanes.iter().enumerate() {
+                if let Some(l) = lane {
+                    edges.push(edge(EdgeKind::Pass, i, i, l.color));
+                }
             }
         }
 
@@ -122,7 +157,7 @@ impl GraphLayout {
             let existing = self
                 .lanes
                 .iter()
-                .position(|l| l.is_some_and(|l| l.waiting_for == parent));
+                .position(|l| l.is_some_and(|l| l.waits_for(key_of(&parent), &parent)));
             match existing {
                 Some(j) => {
                     let color = self.lanes[j].map_or(node_color, |l| l.color);
@@ -144,7 +179,10 @@ impl GraphLayout {
             .map(|e| e.from.max(e.to) + 1)
             .max()
             .unwrap_or(0)
-            .max(node as u16 + 1);
+            .max(node as u16 + 1)
+            // Pass edges only move left (to the node or past a closed gap),
+            // so without them this is their widest point.
+            .max(open_above);
 
         RowLayout {
             node_lane: node as u16,
@@ -161,7 +199,7 @@ impl GraphLayout {
         let other = self
             .lanes
             .iter()
-            .position(|l| l.is_some_and(|l| l.waiting_for == parent));
+            .position(|l| l.is_some_and(|l| l.waits_for(key_of(&parent), &parent)));
         match other {
             Some(j) if j < node => {
                 // Bend into the lane on the left; the node's column is free.
@@ -209,7 +247,11 @@ impl GraphLayout {
         if i >= self.lanes.len() {
             self.lanes.resize(i + 1, None);
         }
-        self.lanes[i] = Some(Lane { waiting_for, color });
+        self.lanes[i] = Some(Lane {
+            key: key_of(&waiting_for),
+            waiting_for,
+            color,
+        });
     }
 
     fn new_color(&mut self) -> ColorId {
