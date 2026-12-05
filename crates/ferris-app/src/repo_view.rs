@@ -130,8 +130,13 @@ pub struct RepoView {
     stashes: Arc<Vec<StashInfo>>,
     /// Line ink of each local branch tip that is in the list.
     tip_inks: HashMap<Oid, usize>,
-    /// Sidebar folders the user closed.
-    closed: HashSet<String>,
+    /// Sidebar folders the user opened or closed.
+    toggled: HashSet<String>,
+    /// Scroll positions of the sidebar's refs, the error banner's details
+    /// and Recently discarded, which their scrollbars follow.
+    sidebar_scroll: ScrollHandle,
+    banner_scroll: ScrollHandle,
+    discarded_scroll: ScrollHandle,
     /// The history walk failed (cleared by a reload).
     history_error: Option<String>,
     /// Loading the selected commit's details or diff failed.
@@ -267,7 +272,10 @@ impl RepoView {
                 refs: Arc::default(),
                 stashes: Arc::default(),
                 tip_inks: HashMap::new(),
-                closed: HashSet::new(),
+                toggled: HashSet::new(),
+                sidebar_scroll: ScrollHandle::new(),
+                banner_scroll: ScrollHandle::new(),
+                discarded_scroll: ScrollHandle::new(),
                 history_error: None,
                 detail_error: None,
                 history: Arc::default(),
@@ -764,6 +772,8 @@ impl RepoView {
                             .id("banner-details-body")
                             .max_h(px(180.))
                             .overflow_y_scroll()
+                            .track_scroll(&self.banner_scroll)
+                            .child(crate::controls::scrollbar(t, &self.banner_scroll))
                             .p(px(14.))
                             .bg(t.panel)
                             .flex()
@@ -1797,7 +1807,7 @@ impl Render for RepoView {
         let screen = match self.screen {
             Screen::Discarded => {
                 let view = cx.entity().downgrade();
-                discarded::screen(&t, backups, move |backup, cx| {
+                discarded::screen(&t, &self.discarded_scroll, backups, move |backup, cx| {
                     view.update(cx, |this, _| this.service.restore(backup)).ok();
                 })
             }

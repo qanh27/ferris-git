@@ -79,8 +79,9 @@ pub struct Refs<'a> {
     pub head_branch: Option<&'a str>,
     /// Line ink index for a commit in the list, if it is loaded.
     pub ink_of: &'a dyn Fn(&Oid) -> Option<usize>,
-    /// Folder keys the user closed.
-    pub closed: &'a HashSet<String>,
+    /// Folder keys the user opened or closed, away from how they start
+    /// (see [`starts_open`]).
+    pub toggled: &'a HashSet<String>,
 }
 
 /// "2 ahead, 1 behind", "current" or "merged", in that priority.
@@ -101,13 +102,20 @@ fn note(r: &RefInfo, current: bool) -> Option<String> {
     r.merged.then(|| "merged".into())
 }
 
+/// Whether a folder is open before the user toggles it. Branch folders start
+/// closed, so a repo with many grouped branches shows a short list; remote
+/// folders start open.
+fn starts_open(key: &str) -> bool {
+    !key.starts_with("b/")
+}
+
 /// Fold `(name, ref)` pairs into folders by `/` prefix, appending rows.
 /// Names arrive sorted, so each folder's members are contiguous.
 fn fold<'r>(
     items: &[(&str, &'r RefInfo)],
     key: &str,
     depth: usize,
-    closed: &HashSet<String>,
+    toggled: &HashSet<String>,
     leaf: &dyn Fn(&str, &'r RefInfo, usize) -> Row,
     out: &mut Vec<Row>,
 ) {
@@ -125,7 +133,7 @@ fn fold<'r>(
                     .position(|(n, _)| n.split_once('/').map(|(f, _)| f) != Some(folder))
                     .map_or(items.len(), |p| i + p);
                 let child_key = format!("{key}/{folder}");
-                let open = !closed.contains(&child_key);
+                let open = starts_open(&child_key) != toggled.contains(&child_key);
                 out.push(Row::Folder {
                     key: child_key.clone(),
                     name: folder.to_owned(),
@@ -137,7 +145,7 @@ fn fold<'r>(
                         .iter()
                         .map(|(n, r)| (&n[folder.len() + 1..], *r))
                         .collect();
-                    fold(&inner, &child_key, depth + 1, closed, leaf, out);
+                    fold(&inner, &child_key, depth + 1, toggled, leaf, out);
                 }
                 i = end;
             }
@@ -165,7 +173,7 @@ pub fn rows(input: &Refs<'_>) -> Vec<Row> {
             note: note(r, current),
         }
     };
-    fold(&local, "b", 0, input.closed, &leaf_local, &mut out);
+    fold(&local, "b", 0, input.toggled, &leaf_local, &mut out);
 
     let remotes: Vec<&RefInfo> = input
         .refs
@@ -189,7 +197,7 @@ pub fn rows(input: &Refs<'_>) -> Vec<Row> {
             current: false,
             note: None,
         };
-        fold(&items, "r", 0, input.closed, &leaf, &mut out);
+        fold(&items, "r", 0, input.toggled, &leaf, &mut out);
     }
 
     let tags: Vec<&RefInfo> = input
@@ -302,13 +310,14 @@ mod tests {
             target: oid(9),
         }];
         let ink = |id: &Oid| (*id != oid(4)).then_some(1);
-        let closed = HashSet::new();
+        // Branch folders start closed; these two were opened.
+        let toggled: HashSet<String> = ["b/feature".to_owned(), "b/feature/ui".to_owned()].into();
         let out = rows(&Refs {
             refs: &refs,
             stashes: &stashes,
             head_branch: Some("dev"),
             ink_of: &ink,
-            closed: &closed,
+            toggled: &toggled,
         });
         assert_eq!(
             render(&out),
@@ -334,16 +343,15 @@ mod tests {
     }
 
     #[test]
-    fn closed_folders_hide_children_and_empty_sections_hide() {
+    fn branch_folders_start_closed_and_empty_sections_hide() {
         let refs = refs();
         let ink = |_: &Oid| Some(0);
-        let closed: HashSet<String> = ["b/feature".to_owned(), "r/origin".to_owned()].into();
         let out = rows(&Refs {
             refs: &refs[..4],
             stashes: &[],
             head_branch: None,
             ink_of: &ink,
-            closed: &closed,
+            toggled: &HashSet::new(),
         });
         assert_eq!(
             render(&out),

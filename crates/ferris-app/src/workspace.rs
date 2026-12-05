@@ -38,6 +38,8 @@ pub struct Workspace {
     active: usize,
     /// A "New tab" start page is open (and active).
     start_open: bool,
+    /// The start page's scroll position, which its scrollbar follows.
+    start_scroll: ScrollHandle,
     state: AppState,
     /// None: state is not saved (snapshot builds).
     state_path: Option<PathBuf>,
@@ -105,6 +107,7 @@ impl Workspace {
             repos: Vec::new(),
             active: 0,
             start_open: false,
+            start_scroll: ScrollHandle::new(),
             state_path,
             error: None,
             clone: None,
@@ -542,6 +545,8 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.start_scroll)
+            .child(crate::controls::scrollbar(t, &self.start_scroll))
             .flex()
             .flex_col()
             .items_center()

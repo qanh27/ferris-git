@@ -773,6 +773,7 @@ impl DiffView {
             .on_mouse_up(MouseButton::Left, cx.listener(stop))
             .on_mouse_up_out(MouseButton::Left, cx.listener(stop))
             .child(list)
+            .child(crate::controls::scrollbar(&t, &self.scroll))
     }
 }
 

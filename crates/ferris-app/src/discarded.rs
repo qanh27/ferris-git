@@ -32,6 +32,7 @@ pub fn for_repo(cx: &App, repo: &Path) -> Vec<Backup> {
 /// The screen. `restore` is called with the row's backup.
 pub fn screen(
     t: &Theme,
+    scroll: &ScrollHandle,
     backups: Vec<Backup>,
     restore: impl Fn(Backup, &mut App) + Clone + 'static,
 ) -> Div {
@@ -135,6 +136,7 @@ pub fn screen(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(scroll)
                 .flex()
                 .flex_col()
                 .when(empty, |d| {
@@ -144,6 +146,7 @@ pub fn screen(
                         ),
                     )
                 })
-                .children(rows),
+                .children(rows)
+                .child(crate::controls::scrollbar(t, scroll)),
         )
 }

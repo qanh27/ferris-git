@@ -222,6 +222,8 @@ impl EventEmitter<FileStatusEvent> for FileStatusView {}
 type Diffs = Rc<HashMap<PathBuf, Arc<FileDiff>>>;
 
 pub struct FileStatusView {
+    /// The resolve panel's scroll position, which its scrollbar follows.
+    resolve_scroll: ScrollHandle,
     /// The working tree, to read a conflicted file's markers.
     workdir: PathBuf,
     /// The shown conflicted file's clashes; `None` inside when it can't be
@@ -297,6 +299,7 @@ impl FileStatusView {
             unstaged_rows: Rc::default(),
             tree: false,
             closed: HashSet::new(),
+            resolve_scroll: ScrollHandle::new(),
             staged_diffs: Rc::default(),
             unstaged_diffs: Rc::default(),
             untracked_diffs: HashMap::new(),
@@ -1372,11 +1375,16 @@ impl Render for FileStatusView {
                                             .id("resolve-scroll")
                                             .size_full()
                                             .overflow_y_scroll()
+                                            .track_scroll(&self.resolve_scroll)
                                             .flex()
                                             .flex_col()
                                             .items_center()
                                             .py(px(24.))
-                                            .child(panel.my_auto()),
+                                            .child(panel.my_auto())
+                                            .child(crate::controls::scrollbar(
+                                                &t,
+                                                &self.resolve_scroll,
+                                            )),
                                     )
                                 })
                                 .when(self.loaded && !has_selection, |d| {

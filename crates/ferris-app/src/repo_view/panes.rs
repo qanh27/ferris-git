@@ -69,7 +69,7 @@ impl RepoView {
             stashes: &self.stashes,
             head_branch,
             ink_of: &ink_of,
-            closed: &self.closed,
+            toggled: &self.toggled,
         });
         // Once per draw, not per row: the sidebar redraws on every service
         // event, progress ticks included.
@@ -188,9 +188,11 @@ impl RepoView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
+                    .track_scroll(&self.sidebar_scroll)
                     .px(px(10.))
                     .pb(px(14.))
-                    .children(rows),
+                    .children(rows)
+                    .child(crate::controls::scrollbar(t, &self.sidebar_scroll)),
             )
     }
 
@@ -269,8 +271,8 @@ impl RepoView {
                 if e.modifiers().control {
                     return;
                 }
-                if !this.closed.remove(&key) {
-                    this.closed.insert(key.clone());
+                if !this.toggled.remove(&key) {
+                    this.toggled.insert(key.clone());
                 }
                 cx.notify();
             }))

@@ -1,7 +1,8 @@
-//! Small controls shared by the screens: buttons, the segmented control and
-//! checkboxes.
+//! Small controls shared by the screens: buttons, the segmented control,
+//! checkboxes and the scrollbar.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -220,6 +221,30 @@ pub fn option_row(
         .text_color(t.text)
         .child(mark)
         .child(label)
+}
+
+/// The vertical scrollbar every scrolling area shows. It is there whenever the
+/// area overflows, not only while scrolling, so the position in a long list
+/// can be read at a glance. It paints over the right edge of the bounds
+/// `handle` tracks, wherever it sits, so it can go inside the scrolling area
+/// itself.
+///
+/// It sits in a zero-size holder because the scrollbar element asks for its
+/// parent's full size: inside a padded scroll area that alone would overflow
+/// the area and show a thumb with nothing to scroll.
+#[track_caller]
+pub fn scrollbar<H: ScrollbarHandle + Clone>(t: &Theme, handle: &H) -> Div {
+    let (rest, hot) = (Hsla::from(t.faint), Hsla::from(t.muted));
+    div().absolute().top_0().left_0().size_0().child(
+        Scrollbar::vertical(handle)
+            .mode(ScrollbarMode::Always)
+            .styles(|s| {
+                s.track(|k| k.bg(transparent_black()).border_color(transparent_black()))
+                    .thumb(|k| k.bg(rest).width(px(6.)).inset(px(3.)).radius(px(3.)))
+                    .thumb_hover(|k| k.bg(hot).width(px(8.)).radius(px(4.)))
+                    .thumb_active(|k| k.bg(hot).width(px(8.)).radius(px(4.)))
+            }),
+    )
 }
 
 #[cfg(test)]

@@ -204,6 +204,8 @@ fn apply_text(
 }
 
 pub struct SettingsWindow {
+    /// The window's scroll position, which its scrollbar follows.
+    scroll: ScrollHandle,
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
@@ -321,6 +323,7 @@ impl SettingsWindow {
             bad_git: false,
             git_in_use: (s.git_path.clone(), git_in_use),
             git_check: Task::ready(()),
+            scroll: ScrollHandle::new(),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -807,6 +810,8 @@ impl Render for SettingsWindow {
             .on_action(|_: &CloseTab, window, _| window.remove_window())
             .size_full()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .child(crate::controls::scrollbar(&t, &self.scroll))
             .bg(t.bg)
             .font(fonts::ui(FontWeight::NORMAL))
             .text_size(px(13.))

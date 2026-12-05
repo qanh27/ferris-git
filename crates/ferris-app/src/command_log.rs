@@ -281,7 +281,8 @@ impl Render for CommandLogView {
                             .text_color(t.muted)
                             .child("No git commands yet")
                     })
-                    .children(rows),
+                    .children(rows)
+                    .child(crate::controls::scrollbar(&t, &self.scroll)),
             )
     }
 }

@@ -252,6 +252,7 @@ impl Render for VirtualList {
             }))
             .on_action(cx.listener(|this, _: &Activate, _, cx| this.activate(cx)))
             .child(rows)
+            .child(crate::controls::scrollbar(&t, &self.scroll))
     }
 }
 
