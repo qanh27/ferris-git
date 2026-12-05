@@ -59,6 +59,19 @@ impl Repository {
         Ok(())
     }
 
+    /// Summaries of `ids`, in order, skipping any that can't be read (the
+    /// history list reads row text on demand). Parents are as git stores them.
+    pub fn summaries(&self, ids: &[Oid]) -> Vec<CommitSummary> {
+        let repo = self.local();
+        ids.iter()
+            .filter_map(|&id| {
+                let commit = repo.find_commit(id).ok()?;
+                let parents = to_parents(commit.parent_ids().map(|p| p.detach()));
+                Some(summarize(id, parents, &commit))
+            })
+            .collect()
+    }
+
     fn tips(&self, repo: &gix::Repository, opts: &LogOptions) -> Result<Vec<Oid>> {
         let mut tips = Vec::new();
         if let Ok(id) = repo.head_id() {
@@ -190,6 +203,15 @@ mod smallvec_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn summaries_read_the_asked_commits_and_skip_missing_ones() {
+        let (fx, all) = collect("linear", LogOptions::default());
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let missing = Oid::from_bytes_or_panic(&[7; 20]);
+        let got = repo.summaries(&[all[1].id, missing, all[0].id]);
+        assert_eq!(got, vec![all[1].clone(), all[0].clone()]);
+    }
 
     fn collect(fx: &str, opts: LogOptions) -> (ferris_testutil::Fixture, Vec<CommitSummary>) {
         let fx = ferris_testutil::fixture(fx);

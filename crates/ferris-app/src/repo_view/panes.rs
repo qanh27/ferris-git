@@ -1116,10 +1116,10 @@ impl RepoView {
         let end = |id: Oid| details::End {
             id,
             subject: self
-                .history
-                .row_of(&id)
-                .and_then(|r| self.history.row(r))
-                .map(|r| r.summary.to_owned())
+                .service
+                .row_texts()
+                .get(&id)
+                .map(|t| t.summary.to_string())
                 .unwrap_or_default(),
         };
         Some((end(from), end(to)))

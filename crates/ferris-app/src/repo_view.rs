@@ -15,7 +15,7 @@ use ferris_core::{
 use ferris_graph::{ColorId, RowLayout};
 use ferris_service::{
     Discard, EventReceiver, GitEnv, GitOp, HistorySnapshot, LogOptions, LogScope, RepoService,
-    ResetMode, SequencerAction, StashRef,
+    ResetMode, RowText, RowTexts, SequencerAction, StashRef,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
@@ -260,7 +260,12 @@ impl RepoView {
             let mut asker = asker;
             asker.attach(|v: &mut Self| &mut v.asker, cx);
             let list = cx.new(|cx| {
-                VirtualList::new("history", history_rows(Rc::default()), cx).extendable()
+                VirtualList::new(
+                    "history",
+                    Rc::new(|_, _, _, _| div().into_any_element()),
+                    cx,
+                )
+                .extendable()
             });
             let selection =
                 cx.subscribe(
@@ -638,7 +643,7 @@ impl RepoView {
         let Some(row) = self.history.row(ix) else {
             return;
         };
-        let id = *row.id;
+        let id = row.id;
         let is_merge = row.parents.len() > 1;
         self.list.update(cx, |list, cx| list.select(ix, cx));
         // Menu actions go to the focused element; the list passes them up.
@@ -686,8 +691,9 @@ impl RepoView {
     /// "3f2a1c9 Fix the parser" for a commit in the loaded history.
     fn commit_label(&self, id: Oid) -> String {
         let short = id.to_hex_with_len(7).to_string();
-        match self.history.row_of(&id).and_then(|ix| self.history.row(ix)) {
-            Some(row) => format!("{short} {}", row.summary),
+        // Text is cached for rows near the screen, where these commits are.
+        match self.service.row_texts().get(&id) {
+            Some(text) => format!("{short} {}", text.summary),
             None => short,
         }
     }
@@ -1503,7 +1509,7 @@ impl RepoView {
     /// ⌘-click: compare the selected commit with the one at `row`.
     /// ⌘-clicking either of the two again ends it.
     fn compare_with(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(id) = self.history.row(row).map(|r| *r.id) else {
+        let Some(id) = self.history.row(row).map(|r| r.id) else {
             return;
         };
         let Some(selected) = self.selected else {
@@ -1553,7 +1559,7 @@ impl RepoView {
     }
 
     fn on_select(&mut self, row: usize, cx: &mut Context<Self>) {
-        let Some(id) = self.history.row(row).map(|r| *r.id) else {
+        let Some(id) = self.history.row(row).map(|r| r.id) else {
             return;
         };
         if self.selected != Some(id) {
@@ -2379,6 +2385,7 @@ impl RepoView {
                 self.file_status
                     .update(cx, |v, cx| v.set_diffs(&spec, &files, cx));
             }
+            Event::RowTextLoaded => self.list.update(cx, |_, cx| cx.notify()),
             Event::CommitLoaded(_) | Event::DiffLoaded { .. } => {}
             // Dev aid (snapshot builds): FERRIS_SNAPSHOT_HOLD_STATUS=1 never
             // takes the status, to show File Status loading.
@@ -2533,8 +2540,10 @@ impl RepoView {
             .and_then(|id| self.history.row_of(&id))
             .and_then(|row| self.history.layout(row..row + 1).pop())
             .map(|l| l.node_color);
+        let texts = self.service.row_texts();
         let data = Rc::new(Rows {
             history: self.history.clone(),
+            texts: texts.clone(),
             pills: pills(&self.refs, head_branch),
             head,
             current,
@@ -2564,19 +2573,20 @@ impl RepoView {
         let spoken = {
             let history = self.history.clone();
             Rc::new(move |ix| {
-                history
-                    .row(ix)
-                    .map(|r| {
-                        format!(
-                            "{}, {}, {}, {}",
-                            r.summary,
-                            r.author,
-                            relative_date(r.time, r.offset, now_secs()),
-                            r.id.to_hex_with_len(7)
-                        )
-                    })
-                    .unwrap_or_default()
-                    .into()
+                let Some(r) = history.row(ix) else {
+                    return SharedString::default();
+                };
+                let sha = r.id.to_hex_with_len(7);
+                match texts.get(&r.id) {
+                    Some(t) => format!(
+                        "{}, {}, {}, {sha}",
+                        t.summary,
+                        t.author,
+                        relative_date(t.time, t.offset, now_secs()),
+                    ),
+                    None => format!("Commit {sha}, loading"),
+                }
+                .into()
             }) as crate::widgets::virtual_list::RowLabel
         };
         self.list.update(cx, |list, cx| {

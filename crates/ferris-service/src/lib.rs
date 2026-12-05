@@ -9,6 +9,7 @@ mod clone;
 mod history;
 pub mod hosting;
 mod pool;
+mod row_text;
 pub mod ssh_keys;
 mod watcher;
 
@@ -29,6 +30,7 @@ use parking_lot::{Mutex, RwLock};
 pub use autofetch::AUTO_FETCH_EVERY;
 pub use clone::{CloneEvent, CloneJob, name_from_url};
 pub use history::{HistorySnapshot, PAGE_ROWS, RowView};
+pub use row_text::{RowText, RowTexts};
 // The app talks to the service only; these are the git-layer types it needs.
 pub use crossbeam_channel::Receiver as EventReceiver;
 pub use ferris_git::askpass;
@@ -53,6 +55,8 @@ pub enum Event {
     StatusChanged(Arc<Vec<StatusEntry>>),
     /// Details for a commit asked for with `load_commit`.
     CommitLoaded(Arc<CommitDetail>),
+    /// Row text asked for with [`RowTexts::request`] is in the cache.
+    RowTextLoaded,
     /// File diffs asked for with `load_diff`.
     DiffLoaded {
         spec: DiffSpec,
@@ -126,6 +130,8 @@ struct Inner {
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
     history_generation: AtomicU64,
+    /// Author, date and summary of history rows near the screen.
+    row_texts: Mutex<row_text::TextCache>,
     /// The filter of the latest history load, reused when the watcher reloads.
     history_opts: Mutex<LogOptions>,
     /// `None` until the first load.
@@ -174,6 +180,7 @@ impl RepoService {
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
+            row_texts: Mutex::default(),
             history_opts: Mutex::default(),
             status: RwLock::default(),
             status_latest: Latest::default(),
@@ -242,6 +249,13 @@ impl RepoService {
 
     pub fn history(&self) -> Arc<HistorySnapshot> {
         self.inner.history.read().clone()
+    }
+
+    /// The text of history rows, read on demand.
+    pub fn row_texts(&self) -> RowTexts {
+        RowTexts {
+            inner: self.inner.clone(),
+        }
     }
 
     pub fn reload_refs(&self) {
@@ -780,19 +794,35 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
     run(inner, "history", move |inner| {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
         let mut builder = HistoryBuilder::new();
+        // The walk reads every commit anyway: keep the first screens' text,
+        // so the list never shows placeholders on open.
+        let mut first = Vec::with_capacity(PREFILL_ROWS);
         inner.repo.walk_log(&opts, |commit| {
             if !current() {
                 return ControlFlow::Break(());
             }
-            if let Some(page) = builder.push(commit) {
+            let page = builder.push(&commit);
+            if first.len() < PREFILL_ROWS {
+                first.push(commit);
+                if first.len() == PREFILL_ROWS {
+                    inner.row_texts.lock().prefill(&first);
+                }
+            }
+            if let Some(page) = page {
                 inner.publish_history(generation, page);
             }
             ControlFlow::Continue(())
         })?;
+        if first.len() < PREFILL_ROWS {
+            inner.row_texts.lock().prefill(&first);
+        }
         inner.publish_history(generation, builder.finish());
         Ok(())
     });
 }
+
+/// Rows whose text the history walk keeps for the list's first screens.
+const PREFILL_ROWS: usize = 512;
 
 /// Run a read on the shared pool; an error or a panic becomes `Event::JobFailed`.
 fn run(
