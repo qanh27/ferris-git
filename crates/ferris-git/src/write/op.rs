@@ -421,7 +421,7 @@ pub fn rebase_todo(steps: &[RebaseStep], message_file: impl Fn(usize) -> PathBuf
         if step.action == RebaseAction::Reword {
             let file = shell_quote(&message_file(i).to_string_lossy());
             todo.push_str(&format!(
-                "exec git commit --amend --allow-empty --cleanup=strip -F {file}\n"
+                "exec git commit --amend --allow-empty --cleanup=whitespace -F {file}\n"
             ));
         }
     }
@@ -1284,7 +1284,20 @@ impl GitOp {
                         None,
                     )
                 }
-                PatchSource::WorkingCopy => (plain(&["diff", "--binary", "HEAD"]), None),
+                // Plain a/ b/ prefixes and real bytes, whatever the user's diff
+                // config says, so `git apply` takes the patch back.
+                PatchSource::WorkingCopy => (
+                    plain(&[
+                        "diff",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        "HEAD",
+                    ]),
+                    None,
+                ),
             },
             GitOp::ApplyPatchFile { file, to } => {
                 let base: &[&str] = match to {
@@ -3251,7 +3264,11 @@ done
                 base: base_id,
                 steps: vec![
                     step(RebaseAction::Pick, three, None),
-                    step(RebaseAction::Reword, one, Some("One's new message\n\nBody")),
+                    step(
+                        RebaseAction::Reword,
+                        one,
+                        Some("#42 One's new message\n\nBody"),
+                    ),
                     step(RebaseAction::Fixup, two, None),
                     step(RebaseAction::Drop, four, None),
                 ],
@@ -3261,7 +3278,7 @@ done
         .unwrap();
         assert_eq!(
             fx.git(&["log", "--format=%s", &format!("{base}..HEAD")]),
-            "One's new message\nthree.txt"
+            "#42 One's new message\nthree.txt"
         );
         assert_eq!(fx.git(&["log", "-1", "--format=%b"]), "Body");
         assert_eq!(
@@ -4501,6 +4518,10 @@ done
         let dir = ferris_testutil::TempDir::new().unwrap();
         let tip = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
         let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+        // Common user settings that change `git diff`'s output: patches
+        // must still apply.
+        fx.git(&["config", "diff.noprefix", "true"]);
+        fx.git(&["config", "diff.mnemonicPrefix", "true"]);
 
         // A commit as mail, applied back as a commit by `git am`.
         let mail = dir.path().join("commit.patch");

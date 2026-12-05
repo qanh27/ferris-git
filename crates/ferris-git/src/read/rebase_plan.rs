@@ -12,6 +12,7 @@ impl Repository {
     pub fn rebase_plan(&self, base: Oid) -> Result<Vec<RebaseCommit>> {
         let out = self.cli.run([
             "log",
+            "--no-show-signature",
             "--reverse",
             "--topo-order",
             "--date=raw",
