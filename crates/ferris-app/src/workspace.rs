@@ -963,6 +963,14 @@ impl Render for Workspace {
                     this.open_in(editor.launch(&path), failure, cx);
                 }
             }))
+            .on_action(cx.listener(|this, _: &actions::OpenRepoConfig, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).config_path();
+                    let editor = crate::settings::get(cx).tools.editor.clone();
+                    let failure = editor.failure();
+                    this.open_in(editor.launch(&path), failure, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenTerminal, _, cx| {
                 if let Some(repo) = this.active_repo() {
                     let path = repo.read(cx).path().to_path_buf();

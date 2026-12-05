@@ -23,7 +23,9 @@ use gpui_kit::*;
 
 use gpui_kit::base::input::{InputEvent, InputState};
 
-use crate::actions::{JumpToCommit, ShowFileStatus, ShowHistory, ToggleCommandLog};
+use crate::actions::{
+    JumpToCommit, ShowFileStatus, ShowHistory, ShowRepoSettings, ToggleCommandLog,
+};
 use crate::assets::icon;
 use crate::blame_view::{BlameEvent, BlameView};
 use crate::command_log::{CommandLogEvent, CommandLogView, details, details_text};
@@ -43,6 +45,7 @@ use crate::job_progress::{self, job_progress};
 use crate::op_banner;
 use crate::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
 use crate::rebase_dialog::{RebaseDialog, RebaseDialogEvent};
+use crate::repo_settings::{RepoSettingsEvent, RepoSettingsView};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::side_menu;
 use crate::sidebar::{self, Swatch};
@@ -85,6 +88,8 @@ pub enum Screen {
     Blame,
     /// Commits matching a message, author, id, path or content.
     Search,
+    /// Remotes, identity and the config file.
+    Settings,
 }
 
 pub struct RepoView {
@@ -110,6 +115,7 @@ pub struct RepoView {
     /// Focus the Jump field on the next render.
     jump_focus: bool,
     jumping: Task<()>,
+    repo_settings: Option<(Entity<RepoSettingsView>, Subscription)>,
     /// Focus the commit form's Summary when File Status shows.
     focus_commit: bool,
     /// The running fetch, pull or push, and git's latest progress report.
@@ -330,6 +336,7 @@ impl RepoView {
                 jump: None,
                 jump_focus: false,
                 jumping: Task::ready(()),
+                repo_settings: None,
                 dev_commanded: false,
                 focus_commit: false,
                 job: None,
@@ -427,7 +434,7 @@ impl RepoView {
             Screen::FileHistory => Some(self.file_history.read(cx).list_focus(cx)),
             Screen::Blame => Some(self.blame.read(cx).list_focus(cx)),
             // The field takes focus on show; see `render`.
-            Screen::Search => None,
+            Screen::Search | Screen::Settings => None,
         }
     }
 
@@ -1160,6 +1167,12 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `settings:` opens Repository Settings.
+        if command == "settings:" {
+            self.dev_commanded = true;
+            self.open_repo_settings(window, cx);
+            return;
+        }
         // `jump:<text>` jumps to a commit, as typed in the Jump field.
         if let Some(text) = command.strip_prefix("jump:") {
             self.dev_commanded = true;
@@ -1653,6 +1666,48 @@ impl RepoView {
         self.show_screen(Screen::Search, cx);
     }
 
+    /// Show Repository Settings, making the view the first time and
+    /// reading the settings again each time.
+    pub fn open_repo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.repo_settings {
+            Some((view, _)) => view.update(cx, |v, cx| v.reload(cx)),
+            None => {
+                let read = Arc::new(self.service.repo_settings_reader());
+                let view = cx.new(|cx| RepoSettingsView::new(read, window, cx));
+                let sub =
+                    cx.subscribe(
+                        &view,
+                        |this: &mut Self, _, e: &RepoSettingsEvent, cx| match e {
+                            RepoSettingsEvent::Run(op) => this.start(op.clone(), cx),
+                            RepoSettingsEvent::Remove(name) => {
+                                this.ask_remove_remote(name.clone(), cx)
+                            }
+                            RepoSettingsEvent::Failed(message) => this.fail(message.clone(), cx),
+                        },
+                    );
+                self.repo_settings = Some((view, sub));
+            }
+        }
+        self.show_screen(Screen::Settings, cx);
+    }
+
+    fn ask_remove_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Remove remote {name}?"),
+                "Its remote branches disappear from the sidebar. The remote repository itself is not touched.".to_owned(),
+                "Remove",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::RemoveRemote { name }), cx);
+    }
+
+    /// The repository's config file, for Open .git/config in Editor.
+    pub fn config_path(&self) -> PathBuf {
+        self.service.config_path()
+    }
+
     /// Where File history and Blame go back to: the screen they were
     /// opened from, not each other (Blame Previous Revision stays on Blame).
     fn remember_back(&mut self) {
@@ -1844,6 +1899,17 @@ impl RepoView {
             }
             Event::Restored(backup) => cx.emit(RepoViewEvent::Restored(backup)),
             Event::OpFinished(op) => {
+                if matches!(
+                    op,
+                    GitOp::AddRemote { .. }
+                        | GitOp::SetRemoteUrl { .. }
+                        | GitOp::RemoveRemote { .. }
+                        | GitOp::SetIdentity { .. }
+                ) && let Some((view, _)) = &self.repo_settings
+                {
+                    let added = matches!(op, GitOp::AddRemote { .. });
+                    view.update(cx, |v, cx| v.changed(added, cx));
+                }
                 // The next write after a reset ends the offer to undo it.
                 if !matches!(op, GitOp::Reset { .. }) {
                     self.last_reset = None;
@@ -2197,7 +2263,7 @@ impl Render for RepoView {
                     let focus = self.history_focus(cx);
                     window.focus(&focus, cx);
                 }
-                Screen::Discarded => self.show_pending = false,
+                Screen::Discarded | Screen::Settings => self.show_pending = false,
                 Screen::Search => {
                     self.show_pending = false;
                     if let Some((search, _)) = &self.search {
@@ -2246,6 +2312,12 @@ impl Render for RepoView {
                 .flex()
                 .flex_col()
                 .children(self.search.as_ref().map(|(v, _)| v.clone())),
+            Screen::Settings => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(self.repo_settings.as_ref().map(|(v, _)| v.clone())),
             Screen::History => div()
                 .flex_1()
                 .min_h_0()
@@ -2331,6 +2403,9 @@ impl Render for RepoView {
             )
             .on_action(cx.listener(|this, _: &ToggleCommandLog, _, cx| this.toggle_log(cx)))
             .on_action(cx.listener(|this, _: &JumpToCommit, _, cx| this.focus_jump(cx)))
+            .on_action(cx.listener(|this, _: &ShowRepoSettings, window, cx| {
+                this.open_repo_settings(window, cx)
+            }))
             .child(self.sidebar(&t, cx))
             .child(main)
             .children(op_dialog)

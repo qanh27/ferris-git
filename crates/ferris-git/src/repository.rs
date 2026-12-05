@@ -69,6 +69,11 @@ impl Repository {
         &self.git_dir
     }
 
+    /// The repository's config file (shared by its worktrees).
+    pub fn config_path(&self) -> PathBuf {
+        self.local().common_dir().join("config")
+    }
+
     pub fn is_bare(&self) -> bool {
         self.workdir.is_none()
     }

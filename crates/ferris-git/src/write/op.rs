@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use ferris_core::{
-    ApplyTarget, ExternalTool, GitError, Oid, Patch, RepoState, Result, ToolCommand,
+    ApplyTarget, ExternalTool, GitError, IdentityKey, Oid, Patch, RepoState, Result, ToolCommand,
 };
 
 use crate::cli::{CancelToken, Request};
@@ -131,6 +131,12 @@ pub enum GitOp {
     },
     RemoveRemote {
         name: String,
+    },
+    /// Set `user.name` or `user.email` in this repository's own config, or
+    /// with `None` remove it so the global one applies.
+    SetIdentity {
+        key: IdentityKey,
+        value: Option<String>,
     },
     /// Push `branch` to the same name on `remote`. `set_upstream` makes it
     /// track what it was pushed to; `tags` pushes every tag too. `force`
@@ -619,6 +625,15 @@ impl GitOp {
             GitOp::AddRemote { name, url } => format!("Add remote {name} ({url})"),
             GitOp::SetRemoteUrl { name, url } => format!("Point remote {name} at {url}"),
             GitOp::RemoveRemote { name } => format!("Remove remote {name}"),
+            GitOp::SetIdentity {
+                key,
+                value: Some(v),
+            } => {
+                format!("Set {} for this repository to {v}", key.config_key())
+            }
+            GitOp::SetIdentity { key, value: None } => {
+                format!("Use the global {} in this repository", key.config_key())
+            }
             GitOp::Push {
                 remote,
                 branch,
@@ -1039,6 +1054,17 @@ impl GitOp {
                 )
             }
             GitOp::Rebase { onto } => (plain(&["rebase", onto]), None),
+            GitOp::SetIdentity {
+                key,
+                value: Some(v),
+            } => (
+                plain(&["config", "--local", "--", key.config_key(), v]),
+                None,
+            ),
+            GitOp::SetIdentity { key, value: None } => (
+                plain(&["config", "--local", "--unset-all", key.config_key()]),
+                None,
+            ),
             // The todo and the editor are set up by `run_op`.
             GitOp::RebaseInteractive { base, .. } => {
                 (plain(&["rebase", "-i", &base.to_string()]), None)
@@ -1526,7 +1552,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use ferris_core::{ApplyTarget, ExternalTool, GitError, Oid, Patch, RepoState};
+    use ferris_core::{ApplyTarget, ExternalTool, GitError, IdentityKey, Oid, Patch, RepoState};
 
     use super::{
         BEFORE_REBASE_REF, CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode,
@@ -1738,6 +1764,14 @@ mod tests {
             },
             GitOp::Rebase {
                 onto: "main".into(),
+            },
+            GitOp::SetIdentity {
+                key: IdentityKey::Email,
+                value: Some("ada@example.com".into()),
+            },
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: None,
             },
             GitOp::RebaseInteractive {
                 base: Oid::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
@@ -3661,6 +3695,36 @@ done
     }
 
     #[test]
+    fn identity_is_set_and_cleared_per_repository() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let local = |k: &str| fx.git(&["config", "--local", "--default", "", "--get", k]);
+        run(
+            &repo,
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: Some("-Ada Lovelace".into()),
+            },
+        );
+        assert_eq!(
+            local("user.name"),
+            "-Ada Lovelace",
+            "a leading dash is a value"
+        );
+        let settings = repo.repo_settings().unwrap();
+        assert_eq!(settings.name.as_deref(), Some("-Ada Lovelace"));
+        run(
+            &repo,
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: None,
+            },
+        );
+        assert_eq!(local("user.name"), "");
+        assert_eq!(repo.repo_settings().unwrap().name, None);
+    }
+
+    #[test]
     fn remotes_are_added_repointed_and_removed() {
         let fx = ferris_testutil::fixture("linear");
         let repo = open(&fx);
@@ -3676,6 +3740,19 @@ done
             remotes(),
             "upstream\tgit@github.com:org/repo.git (fetch)\nupstream\tgit@github.com:org/repo.git (push)"
         );
+        // A dotted name too: the settings read splits the key correctly.
+        fx.git(&["remote", "add", "my.fork", "https://example.com/r.git"]);
+        assert_eq!(
+            repo.repo_settings().unwrap().remotes,
+            [
+                (
+                    "upstream".to_owned(),
+                    "git@github.com:org/repo.git".to_owned()
+                ),
+                ("my.fork".to_owned(), "https://example.com/r.git".to_owned()),
+            ]
+        );
+        fx.git(&["remote", "remove", "my.fork"]);
         run(
             &repo,
             GitOp::SetRemoteUrl {

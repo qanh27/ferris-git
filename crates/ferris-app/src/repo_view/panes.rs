@@ -193,6 +193,26 @@ impl RepoView {
                             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                                 this.open_search(window, cx)
                             })),
+                    )
+                    .child(
+                        nav_item(
+                            t,
+                            IconName::Settings,
+                            "Settings",
+                            self.screen == Screen::Settings,
+                        )
+                        .map(|row| {
+                            nav_button(
+                                t,
+                                "nav-settings",
+                                "Settings",
+                                row,
+                                self.screen == Screen::Settings,
+                            )
+                        })
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.open_repo_settings(window, cx),
+                        )),
                     ),
             )
             .child(

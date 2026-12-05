@@ -24,7 +24,7 @@ pub fn focus_ring(d: Stateful<Div>, t: &Theme) -> Stateful<Div> {
 /// without, it is a plain Tab stop. Callers set its colours.
 pub fn button(
     t: &Theme,
-    id: &'static str,
+    id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     focus: Option<&FocusHandle>,
 ) -> Stateful<Div> {

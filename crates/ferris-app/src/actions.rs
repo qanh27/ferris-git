@@ -30,6 +30,8 @@ actions!(
         ShowFileStatus,
         ShowHistory,
         JumpToCommit,
+        ShowRepoSettings,
+        OpenRepoConfig,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -422,6 +424,8 @@ pub fn menus() -> Vec<Menu> {
         ]),
         Menu::new("Repository").items(repo_menu_items().into_iter().chain([
             MenuItem::separator(),
+            MenuItem::action("Repository Settings…", ShowRepoSettings),
+            MenuItem::separator(),
             MenuItem::action("Open in Terminal", OpenTerminal),
             MenuItem::action("Open in Editor", OpenInEditor),
             MenuItem::action("Reveal in Finder", RevealInFinder),
@@ -476,6 +480,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-1", ShowFileStatus, None),
         KeyBinding::new("cmd-2", ShowHistory, None),
         KeyBinding::new("cmd-l", JumpToCommit, None),
+        KeyBinding::new("cmd-shift-,", ShowRepoSettings, None),
         // In the File Status lists; other lists ignore them.
         KeyBinding::new("space", ToggleStage, Some(LIST_CONTEXT)),
         KeyBinding::new("backspace", UnstageSelected, Some(LIST_CONTEXT)),

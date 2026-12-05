@@ -30,6 +30,36 @@ pub struct CommitSummary {
     pub summary: String,
 }
 
+/// The identity settings a repository can override.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IdentityKey {
+    Name,
+    Email,
+}
+
+impl IdentityKey {
+    pub fn config_key(self) -> &'static str {
+        match self {
+            IdentityKey::Name => "user.name",
+            IdentityKey::Email => "user.email",
+        }
+    }
+}
+
+/// What Repository Settings shows: remotes, and who commits here.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RepoSettings {
+    /// Name and fetch URL, in config order. URLs are as configured (they
+    /// may hold a token): redact before showing.
+    pub remotes: Vec<(String, String)>,
+    /// Set in this repository's own config.
+    pub name: Option<String>,
+    pub email: Option<String>,
+    /// What applies without them (global or system config).
+    pub inherited_name: Option<String>,
+    pub inherited_email: Option<String>,
+}
+
 /// A commit an interactive rebase would replay, with its whole message
 /// (to start a reword from).
 #[derive(Debug, Clone, PartialEq, Eq)]

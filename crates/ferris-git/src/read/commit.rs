@@ -1,4 +1,4 @@
-use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, Oid, Result};
+use ferris_core::{CommitDetail, CommitSummary, DiffSpec, FileChange, Oid, RepoSettings, Result};
 
 use crate::read::diff::describe;
 
@@ -14,6 +14,52 @@ impl Repository {
             return Err(crate::errors::classify(&out));
         }
         Ok(out.stdout_str().lines().map(str::to_owned).collect())
+    }
+
+    /// Repository Settings: the remotes with their URLs, and `user.name` /
+    /// `user.email` from this repository's config and from outside it.
+    pub fn repo_settings(&self) -> Result<RepoSettings> {
+        // Exit 1 means "not set"; anything else is a real failure.
+        let get = |args: &[&str]| -> Result<Vec<String>> {
+            let mut all = vec!["config", "-z"];
+            all.extend_from_slice(args);
+            let out = self.cli.run(all)?;
+            match out.exit_code {
+                Some(0) => Ok(out
+                    .stdout_str()
+                    .split('\0')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()),
+                Some(1) => Ok(Vec::new()),
+                _ => Err(crate::errors::classify(&out)),
+            }
+        };
+        let one = |scope: &str, key: &str| -> Result<Option<String>> {
+            Ok(get(&[scope, "--get", key])?.pop())
+        };
+        let inherited = |key: &str| -> Result<Option<String>> {
+            Ok(match one("--global", key)? {
+                Some(v) => Some(v),
+                None => one("--system", key)?,
+            })
+        };
+        // `-z --get-regexp` prints `key\nvalue` per entry.
+        let remotes = get(&["--local", "--get-regexp", r"^remote\..*\.url$"])?
+            .into_iter()
+            .filter_map(|entry| {
+                let (key, url) = entry.split_once('\n')?;
+                let name = key.strip_prefix("remote.")?.strip_suffix(".url")?;
+                Some((name.to_owned(), url.to_owned()))
+            })
+            .collect();
+        Ok(RepoSettings {
+            remotes,
+            name: one("--local", "user.name")?,
+            email: one("--local", "user.email")?,
+            inherited_name: inherited("user.name")?,
+            inherited_email: inherited("user.email")?,
+        })
     }
 
     /// HEAD's full message, to fill the editor when amending. `None` before

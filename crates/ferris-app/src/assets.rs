@@ -21,6 +21,7 @@ icon_assets!(pub(crate) AppIcons, [
     Clock,
     ArchiveRestore,
     Search,
+    Settings,
     Check,
     ChevronDown,
     ChevronRight,

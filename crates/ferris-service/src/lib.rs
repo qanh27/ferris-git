@@ -442,6 +442,19 @@ impl RepoService {
         });
     }
 
+    /// The repository's `.git/config`, to open in an editor.
+    pub fn config_path(&self) -> std::path::PathBuf {
+        self.inner.repo.config_path()
+    }
+
+    /// Reads Repository Settings from any thread.
+    pub fn repo_settings_reader(
+        &self,
+    ) -> impl Fn() -> Result<ferris_core::RepoSettings> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move || inner.repo.repo_settings()
+    }
+
     /// HEAD's message, to fill the editor when amending (a quick read, so it
     /// is answered directly).
     pub fn head_message(&self) -> Result<Option<String>> {
