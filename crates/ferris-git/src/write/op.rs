@@ -210,6 +210,12 @@ pub enum GitOp {
         path: PathBuf,
         source: Oid,
     },
+    /// Fetch objects a partial clone left on its promisor remote, by id
+    /// (what git runs itself when it needs one).
+    FetchObjects {
+        remote: String,
+        ids: Vec<Oid>,
+    },
 }
 
 /// Which change of a file the diff tool shows.
@@ -568,6 +574,10 @@ impl GitOp {
             GitOp::RestoreFile { path, source } => {
                 format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
             }
+            GitOp::FetchObjects { remote, ids } => match ids.len() {
+                1 => format!("Download 1 missing object from {remote}"),
+                n => format!("Download {n} missing objects from {remote}"),
+            },
             GitOp::Reset { target, mode } => {
                 let short = target.to_hex_with_len(7);
                 match mode {
@@ -618,6 +628,7 @@ impl GitOp {
         matches!(
             self,
             GitOp::Fetch { .. }
+                | GitOp::FetchObjects { .. }
                 | GitOp::Pull { .. }
                 | GitOp::Push { .. }
                 | GitOp::PushTag { .. }
@@ -910,6 +921,27 @@ impl GitOp {
                     None,
                 )
             }
+            // The ids go in on stdin. No negotiation: we know exactly what
+            // we want, and the filter keeps the fetch to those objects.
+            GitOp::FetchObjects { remote, ids } => (
+                plain(&[
+                    "-c",
+                    "fetch.negotiationAlgorithm=noop",
+                    "fetch",
+                    remote,
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--recurse-submodules=no",
+                    "--filter=blob:none",
+                    "--stdin",
+                ]),
+                Some(
+                    ids.iter()
+                        .map(|id| format!("{id}\n"))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+            ),
             GitOp::RestoreFile { path, source } => {
                 let source = format!("--source={source}");
                 (
@@ -1426,6 +1458,10 @@ mod tests {
             GitOp::RestoreFile {
                 path: "a.txt".into(),
                 source: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+            },
+            GitOp::FetchObjects {
+                remote: "origin".into(),
+                ids: vec![Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap()],
             },
             GitOp::Reset {
                 target: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
