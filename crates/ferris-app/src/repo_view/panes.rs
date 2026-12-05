@@ -1253,6 +1253,7 @@ impl RepoView {
                     },
                     self.files.clone(),
                     &self.linker(cx),
+                    &self.details_scroll,
                 ))
                 .child(div().flex_1().min_w_0().h_full().child(self.diff.clone()))
             })

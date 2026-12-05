@@ -195,6 +195,8 @@ pub struct RepoView {
     /// What `sidebar_rows` was built from.
     sidebar_key: Option<panes::SidebarKey>,
     banner_scroll: ScrollHandle,
+    /// The commit message and its details, when they are taller than the pane.
+    details_scroll: ScrollHandle,
     discarded_scroll: ScrollHandle,
     /// The history walk failed (cleared by a reload).
     history_error: Option<String>,
@@ -417,6 +419,7 @@ impl RepoView {
                 sidebar_row_focus: Vec::new(),
                 sidebar_key: None,
                 banner_scroll: ScrollHandle::new(),
+                details_scroll: ScrollHandle::new(),
                 discarded_scroll: ScrollHandle::new(),
                 history_error: None,
                 detail_error: None,
@@ -1579,6 +1582,8 @@ impl RepoView {
                 self.compare_files = None;
                 self.refresh_rows(cx);
             }
+            // Each commit's message starts at its top.
+            self.details_scroll.set_offset(point(px(0.), px(0.)));
             self.selected = Some(id);
             self.detail_error = None;
             self.diffs.clear();
