@@ -11,6 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use ferris_core::{Account, Hosting};
+
 use ferris_git::GitEnv;
 use ferris_git::credential::{Login, erase_login_in, store_login_in, stored_password_in};
 
@@ -196,9 +197,161 @@ pub fn forget_token(env: &GitEnv, home: &Path, account: &Account) -> Result<()> 
     .map_err(|e| HostingError::Keychain(e.to_string()))
 }
 
+/// A repository an account can clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteRepo {
+    /// `owner/name`.
+    pub name: String,
+    pub description: String,
+    pub private: bool,
+    pub https: String,
+    pub ssh: String,
+}
+
+/// At most this many pages of 100 are read.
+const MAX_PAGES: usize = 10;
+
+/// Every repository the account owns or is a member of, most recently
+/// updated first (up to 1000).
+pub fn repositories(account: &Account, token: &str) -> Result<Vec<RemoteRepo>> {
+    let hosting = account.hosting;
+    let mut repos = Vec::new();
+    match hosting {
+        Hosting::GitHub => {
+            for page in 1..=MAX_PAGES {
+                let url = format!(
+                    "{}/user/repos?per_page=100&sort=updated&page={page}",
+                    hosting.api()
+                );
+                let json = get_json(hosting, &url, &account.username, token)?;
+                let got = parse_github(&json).ok_or(HostingError::Unexpected(hosting.label()))?;
+                let last = got.len() < 100;
+                repos.extend(got);
+                if last {
+                    break;
+                }
+            }
+        }
+        Hosting::Bitbucket => {
+            let mut url = Some(format!(
+                "{}/repositories?role=member&pagelen=100&sort=-updated_on",
+                hosting.api()
+            ));
+            for _ in 0..MAX_PAGES {
+                let Some(next) = url.take() else { break };
+                let json = get_json(hosting, &next, &account.username, token)?;
+                let (got, more) =
+                    parse_bitbucket(&json).ok_or(HostingError::Unexpected(hosting.label()))?;
+                repos.extend(got);
+                // Only follow pages on the API, so the token goes nowhere else.
+                url = more.filter(|u| u.starts_with(&format!("{}/", hosting.api())));
+            }
+        }
+    }
+    Ok(repos)
+}
+
+fn text(v: &serde_json::Value, key: &str) -> String {
+    v.get(key).and_then(|s| s.as_str()).unwrap_or("").to_owned()
+}
+
+/// A GitHub repository list as JSON text, read as [`repositories`] does
+/// (dev snapshots feed one from a file).
+pub fn github_repos_from_json(text: &str) -> Option<Vec<RemoteRepo>> {
+    parse_github(&serde_json::from_str(text).ok()?)
+}
+
+fn parse_github(json: &serde_json::Value) -> Option<Vec<RemoteRepo>> {
+    json.as_array()?
+        .iter()
+        .map(|r| {
+            Some(RemoteRepo {
+                name: r.get("full_name")?.as_str()?.to_owned(),
+                description: text(r, "description"),
+                private: r.get("private").and_then(|p| p.as_bool()).unwrap_or(false),
+                https: text(r, "clone_url"),
+                ssh: text(r, "ssh_url"),
+            })
+        })
+        .collect()
+}
+
+/// A page's repositories and the next page's URL.
+fn parse_bitbucket(json: &serde_json::Value) -> Option<(Vec<RemoteRepo>, Option<String>)> {
+    let repos = json
+        .get("values")?
+        .as_array()?
+        .iter()
+        .map(|r| {
+            let clone = |kind: &str| {
+                r.pointer("/links/clone")
+                    .and_then(|c| c.as_array())
+                    .and_then(|c| {
+                        c.iter()
+                            .find(|l| l.get("name").and_then(|n| n.as_str()) == Some(kind))
+                    })
+                    .map(|l| text(l, "href"))
+                    .unwrap_or_default()
+            };
+            Some(RemoteRepo {
+                name: r.get("full_name")?.as_str()?.to_owned(),
+                description: text(r, "description"),
+                private: r
+                    .get("is_private")
+                    .and_then(|p| p.as_bool())
+                    .unwrap_or(false),
+                // Bitbucket puts the username in the URL; git asks for it
+                // anyway, and the Keychain login covers the host.
+                https: ferris_git::credential::split_user(&clone("https")).0,
+                ssh: clone("ssh"),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let next = json.get("next").and_then(|n| n.as_str()).map(str::to_owned);
+    Some((repos, next))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{HostingError, curl_config, read_response};
+    use super::{
+        HostingError, RemoteRepo, curl_config, parse_bitbucket, parse_github, read_response,
+    };
+
+    #[test]
+    fn repository_lists_are_read_from_both_services() {
+        let gh: serde_json::Value = serde_json::from_str(
+            r#"[{"full_name":"ada/engine","description":null,"private":true,
+                "clone_url":"https://github.com/ada/engine.git","ssh_url":"git@github.com:ada/engine.git"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            parse_github(&gh).unwrap(),
+            [RemoteRepo {
+                name: "ada/engine".into(),
+                description: String::new(),
+                private: true,
+                https: "https://github.com/ada/engine.git".into(),
+                ssh: "git@github.com:ada/engine.git".into(),
+            }]
+        );
+        let bb: serde_json::Value = serde_json::from_str(
+            r#"{"values":[{"full_name":"team/site","description":"Web","is_private":false,
+                "links":{"clone":[{"name":"https","href":"https://bo@bitbucket.org/team/site.git"},
+                                   {"name":"ssh","href":"git@bitbucket.org:team/site.git"}]}}],
+                "next":"https://api.bitbucket.org/2.0/repositories?page=2"}"#,
+        )
+        .unwrap();
+        let (repos, next) = parse_bitbucket(&bb).unwrap();
+        assert_eq!(repos[0].https, "https://bitbucket.org/team/site.git");
+        assert_eq!(repos[0].ssh, "git@bitbucket.org:team/site.git");
+        assert_eq!(repos[0].description, "Web");
+        assert_eq!(
+            next.as_deref(),
+            Some("https://api.bitbucket.org/2.0/repositories?page=2")
+        );
+        assert!(parse_github(&serde_json::json!({"message": "x"})).is_none());
+    }
+
     use ferris_core::Hosting;
 
     #[test]

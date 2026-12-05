@@ -30,6 +30,7 @@ mod merge_view;
 mod op_banner;
 mod op_dialog;
 mod rebase_dialog;
+mod repo_browser;
 mod repo_scan;
 mod repo_settings;
 mod repo_view;

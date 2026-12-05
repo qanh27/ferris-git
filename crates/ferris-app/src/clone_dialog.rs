@@ -16,6 +16,7 @@ use crate::commit_form::CommitForm;
 use crate::controls::check_mark;
 use crate::fonts;
 use crate::job_progress::job_progress;
+use crate::repo_browser::{RepoBrowser, RepoBrowserEvent};
 use crate::sign_in::Asker;
 use crate::theme::{self, metrics};
 
@@ -89,6 +90,8 @@ pub struct CloneDialog {
     /// Answers git's sign-in prompts while cloning.
     asker: Asker,
     askpass: Option<Askpass>,
+    /// A signed-in account's repositories, to pick one.
+    browser: Option<Entity<RepoBrowser>>,
     _subs: Vec<Subscription>,
 }
 
@@ -97,7 +100,7 @@ impl CloneDialog {
         let url = cx.new(|cx| InputState::new(window, cx).placeholder("https://… or git@…"));
         let into = cx.new(|cx| InputState::new(window, cx));
         let branch = cx.new(|cx| InputState::new(window, cx));
-        let subs = vec![
+        let mut subs = vec![
             cx.subscribe_in(
                 &url,
                 window,
@@ -125,11 +128,28 @@ impl CloneDialog {
                 }
             }),
         ];
+        let accounts = crate::settings::get(cx).accounts.clone();
+        let browser = (!accounts.is_empty()).then(|| {
+            let b = cx.new(|cx| RepoBrowser::new(accounts, window, cx));
+            subs.push(cx.subscribe_in(
+                &b,
+                window,
+                |this, _, RepoBrowserEvent::Picked(url): &RepoBrowserEvent, window, cx| {
+                    let url = url.clone();
+                    this.url.update(cx, |s, cx| s.set_value(url, window, cx));
+                    this.error = None;
+                    this.fill_into(window, cx);
+                    cx.notify();
+                },
+            ));
+            b
+        });
         let (mut asker, askpass) = Asker::start();
         asker.attach(|v: &mut Self| &mut v.asker, cx);
         Self {
             asker,
             askpass,
+            browser,
             url,
             into,
             branch,
@@ -376,7 +396,7 @@ impl Render for CloneDialog {
             .child(
                 div()
                     .id("clone-card")
-                    .w(px(480.))
+                    .w(px(if self.browser.is_some() { 560. } else { 480. }))
                     .p(px(20.))
                     .flex()
                     .flex_col()
@@ -393,6 +413,16 @@ impl Render for CloneDialog {
                             .text_color(t.text)
                             .child("Clone a repository"),
                     )
+                    .when_some(self.browser.clone(), |d, b| {
+                        d.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(label("Your repositories"))
+                                .child(b),
+                        )
+                    })
                     .child(
                         div()
                             .flex()

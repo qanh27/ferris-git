@@ -108,7 +108,7 @@ pub fn enter(
 pub fn segment(
     t: &Theme,
     id: impl Into<ElementId>,
-    label: &'static str,
+    label: impl Into<SharedString>,
     chosen: bool,
 ) -> Stateful<Div> {
     div()
@@ -132,7 +132,7 @@ pub fn segment(
                 .cursor_pointer()
                 .hover(|s| s.text_color(t.text))
         })
-        .child(label)
+        .child(label.into())
 }
 
 /// A labelled checkbox (the History filter bar).

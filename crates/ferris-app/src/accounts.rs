@@ -38,7 +38,7 @@ pub struct AccountsEditor {
 
 /// git, and the folder to run it in, for credential commands outside any
 /// repository.
-fn git_env(cx: &App) -> Result<(GitEnv, PathBuf), String> {
+pub fn git_env(cx: &App) -> Result<(GitEnv, PathBuf), String> {
     let env = GitEnv::detect_with(settings::get(cx).git_path.as_deref())
         .map_err(|e| format!("Couldn't find git: {e}"))?;
     let home = std::env::var_os("HOME")

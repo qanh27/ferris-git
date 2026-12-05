@@ -2054,6 +2054,7 @@ dependencies = [
  "ferris-testutil",
  "notify",
  "parking_lot 0.12.5",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]
