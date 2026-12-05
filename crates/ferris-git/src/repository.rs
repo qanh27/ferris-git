@@ -41,7 +41,27 @@ impl Repository {
         if !path.exists() {
             return Err(GitError::PathNotFound(path.to_path_buf()));
         }
-        let repo = gix::open(path).map_err(|_| GitError::NotARepository(path.to_path_buf()))?;
+        let repo = gix::open(path).map_err(|e| {
+            // Something that looks like a repository but can't be read
+            // (SHA-256, a broken config): say why, not that it isn't one.
+            if path.join(".git").exists() || path.join("HEAD").is_file() {
+                other(&format!("open {}", path.display()), e)
+            } else {
+                GitError::NotARepository(path.to_path_buf())
+            }
+        })?;
+        // Refs in a reftable can't be read yet: branches and history would
+        // come up empty without a word.
+        let storage = repo
+            .config_snapshot()
+            .string("extensions.refStorage")
+            .map(|s| s.to_string());
+        if storage.is_some_and(|s| s.eq_ignore_ascii_case("reftable")) {
+            return Err(other(
+                &format!("open {}", path.display()),
+                "this repository keeps its refs in a reftable, which ferris-git can't read yet",
+            ));
+        }
         let workdir = repo.workdir().map(Path::to_path_buf);
         let git_dir = repo.git_dir().to_path_buf();
         Ok(Self {
@@ -164,6 +184,31 @@ mod tests {
     fn missing_path_is_reported() {
         let err = Repository::open(Path::new("/definitely/not/here"), &env()).unwrap_err();
         assert!(matches!(err, GitError::PathNotFound(_)));
+    }
+
+    #[test]
+    fn repositories_we_cant_read_say_why() {
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let reftable = dir.path().join("reftable");
+        let sha256 = dir.path().join("sha256");
+        for (path, flag) in [
+            (&reftable, "--ref-format=reftable"),
+            (&sha256, "--object-format=sha256"),
+        ] {
+            let ok = std::process::Command::new("git")
+                .args(["init", "-q", flag])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success();
+            if !ok {
+                continue; // an older git without the format
+            }
+            let err = Repository::open(path, &GitEnv::detect().unwrap()).unwrap_err();
+            assert!(!matches!(err, GitError::NotARepository(_)), "{flag}: {err}");
+        }
+        let err = Repository::open(&reftable, &GitEnv::detect().unwrap()).unwrap_err();
+        assert!(err.to_string().contains("reftable"), "{err}");
     }
 
     #[test]

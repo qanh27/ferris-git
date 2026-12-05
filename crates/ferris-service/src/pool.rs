@@ -40,16 +40,20 @@ impl Pool {
     ) {
         let wrapped: Job = Box::new(move || {
             if let Err(panic) = catch_unwind(AssertUnwindSafe(job)) {
-                let message = panic
-                    .downcast_ref::<&str>()
-                    .map(|s| (*s).to_owned())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_owned());
-                on_panic(message);
+                on_panic(panic_message(panic.as_ref()));
             }
         });
         if self.tx.send(wrapped).is_err() {
             tracing::error!("worker pool is shut down; job dropped");
         }
     }
+}
+
+/// What a panic said, for the job failure it becomes.
+pub(crate) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_owned())
 }

@@ -125,6 +125,14 @@ fn auth_failure(stderr: &str) -> Option<(String, AuthProblem)> {
         if line.starts_with("fatal: Authentication failed for ") {
             return Some((quoted(line).unwrap_or_default(), AuthProblem::HttpsRejected));
         }
+        // fatal: unable to access 'https://host/repo.git/': The requested
+        // URL returned error: 403 (signed in, but this login has no access:
+        // a token without the scope, or the wrong saved account).
+        if line.starts_with("fatal: unable to access ")
+            && line.ends_with("The requested URL returned error: 403")
+        {
+            return Some((quoted(line).unwrap_or_default(), AuthProblem::HttpsRejected));
+        }
         // fatal: could not read Username for 'https://host': terminal prompts disabled
         if line.starts_with("fatal: could not read ") && line.contains(" for '") {
             return Some((
@@ -348,6 +356,18 @@ mod tests {
                 "fetch first",
                 out("push", sample!("push_fetch_first"), ""),
                 NonFastForward,
+            ),
+            (
+                "https 403",
+                out(
+                    "push",
+                    "remote: Permission to o/r.git denied to someone.\nfatal: unable to access 'https://github.com/o/r.git/': The requested URL returned error: 403\n",
+                    "",
+                ),
+                AuthFailed {
+                    remote: "https://github.com/o/r.git/".into(),
+                    problem: AuthProblem::HttpsRejected,
+                },
             ),
             (
                 "https bad password",

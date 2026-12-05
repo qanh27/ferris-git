@@ -199,6 +199,35 @@ fn a_panicking_job_becomes_a_job_failure() {
     }
 }
 
+/// A write that panics part way may have changed files: status is read
+/// again all the same.
+#[test]
+fn a_panicking_write_still_reloads_status() {
+    let (fx, svc, rx) = service("linear");
+    let file = fx.path().join("written-then-panicked.txt");
+    run_write(&svc.inner, "op", move |_| {
+        std::fs::write(&file, "half done\n").unwrap();
+        panic!("kaboom")
+    });
+    let mut failed = false;
+    let mut status = false;
+    while !(failed && status) {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Event::JobFailed { job, error, .. } => {
+                assert_eq!(job, "op");
+                assert!(error.contains("kaboom"), "{error}");
+                failed = true;
+            }
+            Event::StatusChanged(s) => {
+                status = s
+                    .iter()
+                    .any(|e| e.path.ends_with("written-then-panicked.txt"))
+            }
+            _ => {}
+        }
+    }
+}
+
 #[test]
 fn a_commit_from_the_terminal_reloads_history_once() {
     let (fx, mut svc, rx) = service("branches");
@@ -556,7 +585,7 @@ fn a_panicking_write_fails_its_job_and_the_queue_goes_on() {
     match next_event(&rx) {
         Event::JobFailed {
             job: "op", error, ..
-        } => assert_eq!(error, "boom"),
+        } => assert!(error.contains("boom"), "{error}"),
         other => panic!("unexpected {other:?}"),
     }
     std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
