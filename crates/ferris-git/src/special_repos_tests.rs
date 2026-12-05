@@ -332,3 +332,56 @@ fn signed_commits_read_cleanly_with_log_show_signature_on() {
     let messages: Vec<&str> = plan.iter().map(|c| c.message.trim()).collect();
     assert_eq!(messages, ["Signed 1", "Signed 2"]);
 }
+
+#[test]
+fn a_shallow_clone_reads_up_to_its_boundary() {
+    let fx = fixture("linear");
+    let dir = TempDir::new().unwrap();
+    let clone = dir.path().join("shallow");
+    let out = Command::new("git")
+        .args(["clone", "-q", "--depth", "2"])
+        .arg(format!("file://{}", fx.path().display()))
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let repo = open(&clone);
+    for first_parent_only in [false, true] {
+        let opts = crate::LogOptions {
+            first_parent_only,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        repo.walk_log(&opts, |c| {
+            seen.push(c);
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2, "first_parent_only {first_parent_only}");
+        assert!(seen[1].parents.is_empty(), "no line to a missing parent");
+    }
+    // The boundary commit shows as git shows it: everything added.
+    let boundary = ferris_core::Oid::from_hex(
+        Command::new("git")
+            .current_dir(&clone)
+            .args(["rev-parse", "HEAD~1"])
+            .output()
+            .unwrap()
+            .stdout
+            .trim_ascii(),
+    )
+    .unwrap();
+    let files = repo
+        .diff(
+            &ferris_core::DiffSpec::Commit(boundary),
+            &ferris_core::DiffOptions::default(),
+        )
+        .unwrap();
+    assert!(!files.is_empty());
+    assert!(
+        files
+            .iter()
+            .all(|f| f.status == ferris_core::ChangeKind::Added)
+    );
+    repo.commit(boundary).unwrap();
+}

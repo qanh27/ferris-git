@@ -109,6 +109,20 @@ pub(crate) fn find_commit(repo: &gix::Repository, id: Oid) -> Result<gix::Commit
     })
 }
 
+/// The parents git uses for `commit`: none at a shallow clone's boundary,
+/// whose recorded parents were never fetched.
+pub(crate) fn parent_ids(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Vec<Oid> {
+    let boundary = repo
+        .shallow_commits()
+        .ok()
+        .flatten()
+        .is_some_and(|b| b.iter().any(|c| *c == commit.id));
+    if boundary {
+        return Vec::new();
+    }
+    commit.parent_ids().map(|p| p.detach()).collect()
+}
+
 /// Map any gix error into our error type, keeping its message.
 pub(crate) fn other(context: &str, err: impl std::fmt::Display) -> GitError {
     GitError::Other {
