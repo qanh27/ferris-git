@@ -26,6 +26,12 @@ pub(super) struct Browser {
     /// Start renaming this group on the next render (just made by New Group).
     rename_next: Option<usize>,
     scanning: Option<Task<()>>,
+    /// Which listed repositories are missing, checked off the UI thread (a
+    /// folder on an unmounted network drive can take seconds to stat), and
+    /// the list it was checked for.
+    missing: std::collections::HashSet<PathBuf>,
+    checked_for: Vec<PathBuf>,
+    checking: Option<Task<()>>,
 }
 
 /// A bookmark being dragged to another group.
@@ -33,6 +39,13 @@ pub(super) struct Browser {
 struct DraggedRepo {
     path: PathBuf,
     name: SharedString,
+}
+
+impl Browser {
+    /// Check the listed folders again at the next draw.
+    pub(super) fn recheck_missing(&mut self) {
+        self.checked_for.clear();
+    }
 }
 
 impl Render for DraggedRepo {
@@ -109,6 +122,38 @@ impl Workspace {
             .as_ref()
             .map(|(f, _)| f.read(cx).value().to_string())
             .unwrap_or_default()
+    }
+
+    /// Check in the background which listed repositories are gone, when
+    /// the list changed since the last check. Rows show as present until
+    /// the answer arrives.
+    fn check_missing(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<PathBuf> = self
+            .state
+            .groups
+            .iter()
+            .flat_map(|g| g.repos.iter())
+            .chain(&self.state.recents)
+            .cloned()
+            .collect();
+        if paths == self.browser.checked_for {
+            return;
+        }
+        self.browser.checked_for = paths.clone();
+        let job = cx.background_executor().spawn(async move {
+            paths
+                .into_iter()
+                .filter(|p| !p.exists())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        self.browser.checking = Some(cx.spawn(async move |this, cx| {
+            let missing = job.await;
+            this.update(cx, |this, cx| {
+                this.browser.missing = missing;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     fn browser_changed(&mut self, cx: &mut Context<Self>) {
@@ -206,7 +251,7 @@ impl Workspace {
         trailing: Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let missing = !path.exists();
+        let missing = self.browser.missing.contains(path);
         let text = div()
             .flex_1()
             .min_w_0()
@@ -364,6 +409,7 @@ impl Workspace {
         if let Some(ix) = self.browser.rename_next.take() {
             self.start_rename(ix, window, cx);
         }
+        self.check_missing(cx);
         let query = self.filter_text(cx);
         let filtering = !query.trim().is_empty();
 

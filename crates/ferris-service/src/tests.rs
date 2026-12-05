@@ -547,6 +547,7 @@ fn a_failed_write_carries_its_log_entry() {
             job: "op",
             error,
             command,
+            ..
         } => (error, command.expect("the failed run")),
         other => panic!("unexpected {other:?}"),
     };
@@ -856,6 +857,38 @@ fn big_origin(fx: &ferris_testutil::Fixture) -> std::path::PathBuf {
     bare
 }
 
+/// Cancel reaches a network op still queued behind another write: it is
+/// cancelled when its turn comes, and the write ahead runs on.
+#[test]
+fn a_queued_fetch_can_be_cancelled() {
+    let (fx, svc, rx) = service("linear");
+    let _bare = big_origin(&fx);
+    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    run_write(&svc.inner, "op", move |_| {
+        let _ = wait.recv_timeout(WAIT);
+        Ok(())
+    });
+    let fetch = GitOp::Fetch {
+        remote: Some("origin".into()),
+        prune: false,
+    };
+    svc.run_op(fetch.clone());
+    svc.cancel_job();
+    release.send(()).unwrap();
+    loop {
+        match rx.recv_timeout(WAIT).unwrap() {
+            Event::OpCancelled(op) => {
+                assert_eq!(op, fetch);
+                break;
+            }
+            Event::OpFinished(_) => panic!("the cancelled fetch ran"),
+            Event::JobFailed { error, .. } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert!(fx.git(&["branch", "-r"]).is_empty(), "nothing fetched");
+}
+
 #[test]
 fn a_fetch_reports_progress_and_can_be_cancelled() {
     let (fx, svc, rx) = service("linear");
@@ -1029,6 +1062,7 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
         .find_map(|e| match e {
             Event::Conflicted {
                 job: "op",
+                op: Some(GitOp::Merge { .. }),
                 paths,
                 command,
             } => Some((paths.clone(), command.clone())),
@@ -1039,6 +1073,97 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
     assert!(command.expect("the git run").command_line.contains("merge"));
     assert!(!events.iter().any(|e| matches!(e, Event::JobFailed { .. })));
     assert_eq!(states(&events), [RepoState::Merging]);
+}
+
+/// A closing tab is kept while a write runs (its backups are still to
+/// come); once shut down, no auto-fetch starts.
+#[test]
+fn shut_down_reports_writes_still_running() {
+    let (_fx, svc, rx) = service("linear");
+    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    run_write(&svc.inner, "discard", move |_| {
+        let _ = wait.recv_timeout(WAIT);
+        Ok(())
+    });
+    svc.shut_down();
+    assert!(svc.is_writing());
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while svc.is_writing() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never ended"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    svc.set_auto_fetch(Some(Duration::from_secs(1)));
+    svc.auto_fetch_tick(Instant::now() + Duration::from_secs(3600));
+    assert!(
+        svc.inner
+            .writes_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+    );
+    assert!(
+        !drain(&rx, Duration::from_millis(300))
+            .iter()
+            .any(|e| matches!(
+                e,
+                Event::AutoFetched
+                    | Event::JobFailed {
+                        job: "auto-fetch",
+                        ..
+                    }
+            )),
+        "no auto-fetch after shut down"
+    );
+}
+
+/// Writes queue: a failure names its op, so the app can tell a failed
+/// push from the commit queued behind it.
+#[test]
+fn a_failed_op_is_named_in_its_failure() {
+    let (_fx, svc, rx) = service("linear");
+    let bad = GitOp::Merge {
+        branch: "no-such-branch".into(),
+        mode: MergeMode::Default,
+    };
+    svc.run_op(bad.clone());
+    match next_event(&rx) {
+        Event::JobFailed { job: "op", op, .. } => assert_eq!(op, Some(bad)),
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+/// Abort puts conflicted files back as they were before the merge: a fix
+/// made by hand is kept in Recently discarded first.
+#[test]
+fn abort_backs_up_conflict_fixes() {
+    let (fx, svc, rx) = service("conflict");
+    std::fs::write(fx.path().join("both_modified.txt"), "fixed by hand\n").unwrap();
+    svc.run_op(GitOp::Sequencer {
+        sequence: Sequence::Merge,
+        action: SequencerAction::Abort,
+    });
+    let events = drain(&rx, Duration::from_millis(2_000));
+    assert!(
+        events.iter().any(|e| matches!(e, Event::OpFinished(_))),
+        "{events:?}"
+    );
+    let backup = events
+        .iter()
+        .filter_map(|e| match e {
+            Event::Discarded(b) => Some(b),
+            _ => None,
+        })
+        .flatten()
+        .find(|b| b.path == std::path::Path::new("both_modified.txt"))
+        .expect("the fix was backed up");
+    assert_eq!(
+        fx.git(&["cat-file", "-p", &backup.blob.to_string()]),
+        "fixed by hand"
+    );
+    assert!(fx.git(&["status", "--porcelain"]).is_empty(), "aborted");
 }
 
 /// git names a rename/delete conflict's paths in free text, so they come

@@ -253,7 +253,10 @@ pub(crate) fn parse_porcelain_v2(out: &[u8]) -> Result<Vec<StatusEntry>> {
                     path: last(&f, 9)?,
                     index,
                     worktree,
-                    renamed_from: Some(path(from)),
+                    // A copy (`C`) is an addition, as gix reports it: its
+                    // source is unchanged, and unstaging the pair would
+                    // unstage the source's own changes too.
+                    renamed_from: (index == FileState::Renamed).then(|| path(from)),
                     conflict: None,
                 });
             }
@@ -435,6 +438,12 @@ u UU N... 100644 100644 100644 100644 aa bb cc c.txt\0\
         assert_eq!(
             s[2].renamed_from.as_deref(),
             Some(std::path::Path::new("old"))
+        );
+        let copy =
+            parse_porcelain_v2(b"2 C. N... 100644 100644 100644 aa aa C100 copy\0orig\0").unwrap();
+        assert_eq!(
+            (copy[0].index, copy[0].renamed_from.as_ref()),
+            (FileState::Added, None)
         );
         assert!(parse_porcelain_v2(b"1 ?? x\0").is_err());
     }

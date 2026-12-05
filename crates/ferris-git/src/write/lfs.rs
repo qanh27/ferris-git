@@ -19,7 +19,15 @@ pub const LFS_ATTRIBUTES: &str = "filter=lfs diff=lfs merge=lfs -text";
 /// separate attributes), so git-lfs writes them as `[[:space:]]`; a leading
 /// `#` would start a comment.
 pub fn escape_pattern(pattern: &str) -> String {
-    let escaped = pattern.trim().replace(' ', "[[:space:]]");
+    // Any blank (a tab too) would end the pattern in .gitattributes.
+    let escaped: String = pattern
+        .trim()
+        .chars()
+        .map(|c| match c {
+            c if c.is_whitespace() => "[[:space:]]".to_owned(),
+            c => c.to_string(),
+        })
+        .collect();
     match escaped.strip_prefix('#') {
         Some(rest) => format!("\\#{rest}"),
         None => escaped,
@@ -200,6 +208,7 @@ mod tests {
             "art/big[[:space:]]file.png"
         );
         assert_eq!(escape_pattern("#tag.bin"), "\\#tag.bin");
+        assert_eq!(escape_pattern("a\tb.png"), "a[[:space:]]b.png");
         for p in ["*.psd", "art/big file.png", "#tag.bin"] {
             assert_eq!(unescape_pattern(&escape_pattern(p)), p);
         }

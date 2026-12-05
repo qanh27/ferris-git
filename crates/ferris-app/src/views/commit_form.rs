@@ -36,6 +36,9 @@ pub struct CommitTarget {
     pub head_message: Option<String>,
     /// Why "Push after commit" can't be ticked; `None` when it can.
     pub push_unavailable: Option<&'static str>,
+    /// Why Amend can't be ticked (no commit yet, a merge in progress);
+    /// `None` when it can.
+    pub amend_unavailable: Option<&'static str>,
     /// The upstream (`origin/main`) when the last commit is already on it,
     /// so amending it rewrites pushed history.
     pub pushed_to: Option<String>,
@@ -233,7 +236,7 @@ impl CommitForm {
         cx.emit(CommitFormEvent::Commit {
             options: CommitOptions {
                 message: join_message(&summary, &body),
-                amend: self.amend,
+                amend: self.amend && self.target.amend_unavailable.is_none(),
                 sign_off: false,
                 no_verify: false,
             },
@@ -375,9 +378,13 @@ impl CommitForm {
                     )
             })
             .child(div().flex_1())
-            .child(checkbox(t, "amend", "Amend", self.amend, true).on_click(
-                cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_amend(window, cx)),
-            ))
+            .child(match self.target.amend_unavailable {
+                None => checkbox(t, "amend", "Amend", self.amend, true).on_click(
+                    cx.listener(|this, _: &ClickEvent, window, cx| this.toggle_amend(window, cx)),
+                ),
+                Some(why) => checkbox(t, "amend", "Amend", false, false)
+                    .tooltip(move |window, cx| Tooltip::new(why).build(window, cx)),
+            })
             .child(match self.target.push_unavailable {
                 None => checkbox(t, "push-after", "Push after commit", self.push_after, true)
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -666,6 +673,7 @@ mod tests {
                     staged: 2,
                     head_message: Some("Last one\n\nWith a body.\n".into()),
                     push_unavailable: None,
+                    amend_unavailable: None,
                     pushed_to: None,
                     template: None,
                 },

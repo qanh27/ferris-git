@@ -38,11 +38,17 @@ impl Repository {
             Some(Head::Detached { target }) => (Some(*target), None),
             _ => (None, None),
         };
+        // A remote's name may hold `/`: split remote refs by the real names.
+        let remotes: Vec<String> = repo.remote_names().iter().map(|n| n.to_string()).collect();
         let mut out = Vec::new();
         for r in iter {
             let Ok(mut r) = r else { continue };
             let full = r.name().as_bstr().to_string();
-            let Some(kind) = kind_of(&full) else { continue };
+            let Some(kind) = kind_of(&full, &remotes) else {
+                continue;
+            };
+            // A ref git can't follow (a dangling target) is skipped, as
+            // `git for-each-ref` skips it.
             let Ok(target) = r.peel_to_id() else { continue };
             let target = target.detach();
             let short_name = short_name(&full, &kind);
@@ -96,15 +102,17 @@ impl Repository {
     }
 }
 
-fn kind_of(full: &str) -> Option<RefKind> {
+fn kind_of(full: &str, remotes: &[String]) -> Option<RefKind> {
     if full.starts_with("refs/heads/") {
         Some(RefKind::LocalBranch)
     } else if let Some(rest) = full.strip_prefix("refs/remotes/") {
         if rest.ends_with("/HEAD") {
             return None; // origin/HEAD is an alias, not a branch
         }
-        let remote = rest.split('/').next().unwrap_or_default().to_owned();
-        Some(RefKind::RemoteBranch { remote })
+        let (remote, _) = ferris_core::split_remote_branch(rest, remotes)?;
+        Some(RefKind::RemoteBranch {
+            remote: remote.to_owned(),
+        })
     } else if full.starts_with("refs/tags/") {
         Some(RefKind::Tag)
     } else if full == "refs/stash" {
@@ -136,12 +144,26 @@ fn rank(kind: &RefKind) -> u8 {
 }
 
 fn upstream(repo: &gix::Repository, name: &gix::refs::FullNameRef, local: Oid) -> Option<Upstream> {
-    let tracking = repo
-        .branch_remote_tracking_ref_name(name, Direction::Fetch)?
-        .ok()?;
-    let tracking_name = tracking.as_bstr().to_string();
+    let tracking_name = match repo
+        .branch_remote_tracking_ref_name(name, Direction::Fetch)
+        .and_then(Result::ok)
+    {
+        Some(tracking) => tracking.as_bstr().to_string(),
+        // `branch.<name>.remote = .`: it tracks a local branch, which gix
+        // doesn't resolve. git shows ahead and behind for it all the same.
+        None => {
+            let short = name.shorten();
+            let config = repo.config_snapshot();
+            let remote = config.string(format!("branch.{short}.remote").as_str())?;
+            let merge = config.string(format!("branch.{short}.merge").as_str())?;
+            if remote.as_slice() != b"." || !merge.starts_with(b"refs/heads/") {
+                return None;
+            }
+            merge.to_string()
+        }
+    };
     let remote_id = repo
-        .find_reference(tracking.as_ref())
+        .find_reference(tracking_name.as_str())
         .ok()
         .and_then(|mut r| r.peel_to_id().ok())
         .map(|id| id.detach());
@@ -195,6 +217,49 @@ mod tests {
             theirs.sort();
             assert_eq!(ours, theirs, "fixture {name}");
         }
+    }
+
+    /// A branch tracking a local branch (`--set-upstream-to=main`) shows
+    /// ahead and behind as git does.
+    #[test]
+    fn a_local_upstream_is_counted() {
+        let fx = ferris_testutil::fixture("linear");
+        fx.git(&["branch", "loc", "HEAD~1"]);
+        fx.git(&["branch", "--set-upstream-to=main", "loc"]);
+        fx.git(&["checkout", "-q", "loc"]);
+        fx.git(&["commit", "-q", "--allow-empty", "-m", "local"]);
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let loc = repo
+            .refs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.short_name == "loc")
+            .unwrap();
+        let counts = fx.git(&["rev-list", "--left-right", "--count", "loc...main"]);
+        let up = loc.upstream.expect("an upstream");
+        assert_eq!(up.name, "refs/heads/main");
+        assert_eq!(format!("{}\t{}", up.ahead, up.behind), counts);
+    }
+
+    /// A remote named `team/x`: its branches belong to it, not to `team`.
+    #[test]
+    fn a_remote_name_with_a_slash_is_kept_whole() {
+        let fx = ferris_testutil::fixture("linear");
+        fx.git(&["remote", "add", "team/x", "https://example.invalid/x.git"]);
+        fx.git(&["update-ref", "refs/remotes/team/x/feat", "HEAD"]);
+        let repo = Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+        let feat = repo
+            .refs()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.short_name == "team/x/feat")
+            .unwrap();
+        assert_eq!(
+            feat.kind,
+            RefKind::RemoteBranch {
+                remote: "team/x".into()
+            }
+        );
     }
 
     #[test]

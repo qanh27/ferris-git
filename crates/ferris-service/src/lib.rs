@@ -93,6 +93,9 @@ pub enum Event {
     /// of `JobFailed`.
     Conflicted {
         job: &'static str,
+        /// The op that stopped, for a write that runs one. Writes queue, so
+        /// the op running isn't always the one the user last asked for.
+        op: Option<GitOp>,
         paths: Vec<std::path::PathBuf>,
         /// The git run that stopped.
         command: Option<CommandLogEntry>,
@@ -100,6 +103,8 @@ pub enum Event {
     /// A background job failed; `error` is shown in a banner with details.
     JobFailed {
         job: &'static str,
+        /// The op that failed, for a write that runs one.
+        op: Option<GitOp>,
         error: String,
         /// For a failed write: the git run that failed, as the command log
         /// has it, for the banner's details.
@@ -110,6 +115,14 @@ pub enum Event {
 pub struct RepoService {
     inner: Arc<Inner>,
     watcher: Option<watcher::Watcher>,
+}
+
+/// Dropping the service shuts it down; jobs already queued hold `Inner`
+/// and run, but send to no one.
+impl Drop for RepoService {
+    fn drop(&mut self) {
+        self.shut_down();
+    }
 }
 
 struct Inner {
@@ -148,10 +161,15 @@ struct Inner {
     refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
+    /// The user's last network op, from when it is asked for: Cancel stops
+    /// it even while it waits behind another write.
+    queued_cancel: Mutex<Option<CancelToken>>,
     /// Taken as Clean until read.
     state: Mutex<RepoState>,
     /// Writes queued or running; auto-fetch waits until there are none.
     writes_pending: AtomicUsize,
+    /// Shut down: no more auto-fetches.
+    closed: std::sync::atomic::AtomicBool,
     auto_fetch: Mutex<autofetch::AutoFetch>,
 }
 
@@ -188,7 +206,9 @@ impl RepoService {
             unstaged_diff_latest: Latest::default(),
             refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
+            closed: std::sync::atomic::AtomicBool::new(false),
             job_cancel: Mutex::new(None),
+            queued_cancel: Mutex::new(None),
             state: Mutex::new(RepoState::Clean),
             auto_fetch: Mutex::new(autofetch::AutoFetch::new(
                 Some(AUTO_FETCH_EVERY),
@@ -334,7 +354,13 @@ impl RepoService {
     /// failure sends `JobFailed` with the classified error.
     pub fn run_op(&self, op: GitOp) {
         tracing::info!("op: {}", op.command_line());
-        run_write(&self.inner, "op", move |inner| {
+        let named = op.clone();
+        let queued = op.is_network().then(|| {
+            let token = CancelToken::new();
+            *self.inner.queued_cancel.lock() = Some(token.clone());
+            token
+        });
+        run_write_for(&self.inner, "op", Some(named), move |inner| {
             // A reset backs up what it would lose and reports where it was.
             if let GitOp::Reset { target, mode } = op {
                 let record = inner.repo.reset_to(target, mode, &OpContext::default())?;
@@ -346,6 +372,22 @@ impl RepoService {
                 inner.send(Event::OpFinished(op));
                 return Ok(());
             }
+            // Abort puts every tracked file back as it was before the merge
+            // or rebase, conflict fixes included: keep them first.
+            if let GitOp::Sequencer {
+                action: SequencerAction::Abort,
+                ..
+            } = op
+            {
+                let backups = inner.repo.back_up_tracked_changes(
+                    Vec::new(),
+                    &op.description(),
+                    &OpContext::default(),
+                )?;
+                if !backups.is_empty() {
+                    inner.send(Event::Discarded(backups));
+                }
+            }
             if !op.is_network() {
                 return finish_op(inner, op, &OpContext::default());
             }
@@ -356,7 +398,13 @@ impl RepoService {
                 progress: Some(progress_sink(move |p| {
                     let _ = events.send(Event::Progress(reported.clone(), p));
                 })),
-                cancel: cancellable(inner),
+                cancel: match queued {
+                    Some(token) => {
+                        *inner.job_cancel.lock() = Some(token.clone());
+                        token
+                    }
+                    None => cancellable(inner),
+                },
             };
             finish_op(inner, op, &ctx)
         });
@@ -372,7 +420,11 @@ impl RepoService {
     /// Undo a reset: back to where the branch was, then the saved files
     /// written back (`Restored` for each). Sends `OpFinished`.
     pub fn undo_reset(&self, record: ResetRecord) {
-        run_write(&self.inner, "op", move |inner| {
+        let named = GitOp::Reset {
+            target: record.from,
+            mode: record.mode,
+        };
+        run_write_for(&self.inner, "op", Some(named), move |inner| {
             let ctx = OpContext::default();
             let op = GitOp::Reset {
                 target: record.from,
@@ -409,16 +461,36 @@ impl RepoService {
 
     /// Stop the running fetch, pull or push. Git is stopped and the
     /// repository is left as it was before the op's last step.
+    /// The repository is being closed: stop the work nobody will see. A
+    /// history walk still running ends at its next row, network ops are
+    /// cancelled and no auto-fetch starts. Local writes already queued
+    /// (a discard, a commit) still run: see [`Self::is_writing`].
+    pub fn shut_down(&self) {
+        self.inner.closed.store(true, Ordering::SeqCst);
+        self.inner.history_generation.fetch_add(1, Ordering::SeqCst);
+        self.cancel_job();
+    }
+
+    /// A write is queued or running. Its events (backups to keep among
+    /// them) are still to come.
+    pub fn is_writing(&self) -> bool {
+        self.inner.writes_pending.load(Ordering::SeqCst) > 0
+    }
+
+    /// Cancel the user's network op, queued or running, and whatever
+    /// network job runs now (an auto-fetch it waits behind, say).
     pub fn cancel_job(&self) {
-        if let Some(cancel) = self.inner.job_cancel.lock().as_ref() {
-            cancel.cancel();
+        for slot in [&self.inner.queued_cancel, &self.inner.job_cancel] {
+            if let Some(cancel) = slot.lock().as_ref() {
+                cancel.cancel();
+            }
         }
     }
 
     /// Run an op that checks out a branch. Local changes in the way come
     /// back as `CheckoutBlocked`; other failures as `JobFailed`.
     pub fn switch(&self, op: GitOp) {
-        run_write(&self.inner, "op", move |inner| {
+        run_write_for(&self.inner, "op", Some(op.clone()), move |inner| {
             match inner.repo.run_op(&op, &OpContext::default()) {
                 Ok(_) => inner.send(Event::OpFinished(op)),
                 Err(GitError::DirtyWorktree { paths }) => {
@@ -432,7 +504,7 @@ impl RepoService {
 
     /// Stash every local change, then run the checkout `op`.
     pub fn stash_then_switch(&self, op: GitOp) {
-        run_write(&self.inner, "op", move |inner| {
+        run_write_for(&self.inner, "op", Some(op.clone()), move |inner| {
             inner.repo.stash_then_switch(&op, &OpContext::default())?;
             inner.send(Event::OpFinished(op));
             Ok(())
@@ -447,6 +519,9 @@ impl RepoService {
     /// Called now and then by the app with the time; starts a fetch of every
     /// remote when one is due and no other write is queued or running.
     pub fn auto_fetch_tick(&self, now: Instant) {
+        if self.inner.closed.load(Ordering::SeqCst) {
+            return;
+        }
         let busy = self.inner.writes_pending.load(Ordering::SeqCst) > 0;
         if self.inner.auto_fetch.lock().due(now, busy) {
             let op = GitOp::Fetch {
@@ -542,6 +617,12 @@ impl RepoService {
     /// Every git command run for this repository, oldest first.
     pub fn command_log(&self) -> Vec<CommandLogEntry> {
         self.inner.repo.command_log()
+    }
+
+    /// Changes whenever a command is logged: compare it before copying the
+    /// log.
+    pub fn command_log_version(&self) -> u64 {
+        self.inner.repo.command_log_sink().recorded()
     }
 
     /// Records non-git commands (custom actions) in the command log, from
@@ -862,6 +943,16 @@ fn run_write(
     job: &'static str,
     f: impl FnOnce(&Inner) -> Result<()> + Send + 'static,
 ) {
+    run_write_for(inner, job, None, f);
+}
+
+/// [`run_write`] for a write running `op`, named in its failure events.
+fn run_write_for(
+    inner: &Arc<Inner>,
+    job: &'static str,
+    op: Option<GitOp>,
+    f: impl FnOnce(&Inner) -> Result<()> + Send + 'static,
+) {
     inner.writes_pending.fetch_add(1, Ordering::SeqCst);
     spawn(&inner.writes, inner, job, move |inner| {
         // Counted down however the job ends, panics included.
@@ -882,6 +973,7 @@ fn run_write(
             inner.send(match err {
                 GitError::Conflict { paths } => Event::Conflicted {
                     job,
+                    op: op.clone(),
                     paths: if paths.is_empty() {
                         conflicted_paths(inner)
                     } else {
@@ -891,6 +983,7 @@ fn run_write(
                 },
                 err => Event::JobFailed {
                     job,
+                    op: op.clone(),
                     error: err.to_string(),
                     command,
                 },
@@ -902,6 +995,7 @@ fn run_write(
         if let Err(err) = load_status(inner) {
             inner.send(Event::JobFailed {
                 job: "status",
+                op: None,
                 error: err.to_string(),
                 command: None,
             });
@@ -990,6 +1084,7 @@ fn spawn(
             if let Err(err) = f(&worker) {
                 worker.send(Event::JobFailed {
                     job,
+                    op: None,
                     error: err.to_string(),
                     command: None,
                 });
@@ -998,6 +1093,7 @@ fn spawn(
         move |error| {
             let _ = events.send(Event::JobFailed {
                 job,
+                op: None,
                 error,
                 command: None,
             });

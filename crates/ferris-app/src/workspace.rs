@@ -37,6 +37,9 @@ const NOT_YET: &str = "Not available in this version";
 
 pub struct Workspace {
     repos: Vec<Entity<RepoView>>,
+    /// Closed tabs whose writes are still running: kept, off screen, until
+    /// they finish, so their backups still reach Recently discarded.
+    closing: Vec<Entity<RepoView>>,
     active: usize,
     /// A "New tab" start page is open (and active).
     start_open: bool,
@@ -120,6 +123,7 @@ impl Workspace {
         cx.set_global(DiscardedFiles(state.discarded.clone()));
         let mut this = Self {
             repos: Vec::new(),
+            closing: Vec::new(),
             active: 0,
             start_open: false,
             start_scroll: ScrollHandle::new(),
@@ -228,15 +232,48 @@ impl Workspace {
     }
 
     fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // ⌘W with a dialog open closes nothing: Esc or the dialog's own
+        // buttons answer it first.
+        let busy = self.clone.is_some()
+            || (!self.start_open
+                && self
+                    .repos
+                    .get(self.active)
+                    .is_some_and(|r| r.read(cx).has_dialog()));
+        if busy {
+            return;
+        }
         if self.start_open {
             self.start_open = false;
         } else if self.active < self.repos.len() {
-            self.repos.remove(self.active);
+            let closed = self.repos.remove(self.active);
             self.active = self.active.min(self.repos.len().saturating_sub(1));
+            if closed.read(cx).close() {
+                self.keep_until_written(closed, cx);
+            }
         }
         self.persist(cx);
         self.focus_active(window, cx);
         cx.notify();
+    }
+
+    /// Hold a closed tab until its writes finish, then let it go.
+    fn keep_until_written(&mut self, repo: Entity<RepoView>, cx: &mut Context<Self>) {
+        const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+        self.closing.push(repo.clone());
+        cx.spawn(async move |this, cx| {
+            // Idle twice in a row: the last write's events have been sent
+            // before its count drops, and handled by the next poll.
+            let mut idle = 0;
+            while idle < 2 {
+                cx.background_executor().timer(POLL).await;
+                let writing = repo.read_with(cx, |r, _| r.is_writing());
+                idle = if writing { 0 } else { idle + 1 };
+            }
+            this.update(cx, |this, _| this.closing.retain(|r| r != &repo))
+                .ok();
+        })
+        .detach();
     }
 
     fn close_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -655,6 +692,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &CloneRepo, window, cx| this.open_clone(window, cx)))
             .on_action(cx.listener(|this, _: &NewTab, window, cx| {
                 this.start_open = true;
+                // Folders may have come or gone since it last showed.
+                this.browser.recheck_missing();
                 this.focus_active(window, cx);
                 cx.notify();
             }))

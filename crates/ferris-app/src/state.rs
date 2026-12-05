@@ -225,25 +225,34 @@ pub fn default_path() -> Option<PathBuf> {
 pub fn load(path: &Path) -> AppState {
     match std::fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
-            // Keep the file for recovery: the next save would overwrite it
-            // with defaults, losing bookmarks and the discarded-files index.
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let aside = path.with_extension(format!("json.bad-{secs}"));
-            match std::fs::rename(path, &aside) {
-                Ok(()) => tracing::warn!(
-                    "{} couldn't be read ({err}); kept it as {}",
-                    path.display(),
-                    aside.display()
-                ),
-                Err(e) => {
-                    tracing::warn!("{} couldn't be read ({err}) or moved ({e})", path.display())
-                }
-            }
+            set_aside(path, &err.to_string());
             AppState::default()
         }),
-        Err(_) => AppState::default(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => AppState::default(),
+        // There but unreadable (permissions, a disk error): set aside too,
+        // or the next save would replace it.
+        Err(err) => {
+            set_aside(path, &err.to_string());
+            AppState::default()
+        }
+    }
+}
+
+/// Keep a state file that couldn't be read for recovery: the next save
+/// would overwrite it with defaults, losing bookmarks and the
+/// discarded-files index.
+fn set_aside(path: &Path, why: &str) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let aside = path.with_extension(format!("json.bad-{secs}"));
+    match std::fs::rename(path, &aside) {
+        Ok(()) => tracing::warn!(
+            "{} couldn't be read ({why}); kept it as {}",
+            path.display(),
+            aside.display()
+        ),
+        Err(e) => tracing::warn!("{} couldn't be read ({why}) or moved ({e})", path.display()),
     }
 }
 
@@ -264,6 +273,33 @@ mod tests {
     use super::{AppState, MAX_DISCARDED, MAX_MESSAGES, MAX_RECENTS, load, matches, save};
     use ferris_core::{Backup, Oid};
     use std::path::PathBuf;
+
+    /// A read that fails for another reason than a missing file (here a
+    /// folder in its place; permissions or a disk error alike) sets it aside
+    /// too, so the next save can't replace it.
+    #[test]
+    fn a_state_file_that_cant_be_read_is_kept_aside() {
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let path = dir.path().join("state.json");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("inside"), "kept").unwrap();
+        assert_eq!(load(&path), AppState::default());
+        assert!(!path.exists(), "moved aside");
+        save(&path, &AppState::default()).unwrap();
+        let aside: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("state.json.bad-")
+            })
+            .collect();
+        assert_eq!(aside.len(), 1);
+        assert!(aside[0].path().join("inside").exists());
+        // A missing file is simply a first run.
+        assert_eq!(load(&dir.path().join("none.json")), AppState::default());
+    }
 
     #[test]
     fn an_unreadable_file_is_kept_aside_not_overwritten() {

@@ -62,11 +62,17 @@ pub enum Open {
 /// `full` is the row's short ref name; `locals` are the local branch names.
 /// The remote's local branch is its name without the remote (`origin/a/b`
 /// gives `a/b`).
-pub fn open_action(swatch: Swatch, full: &str, current: bool, locals: &[&str]) -> Option<Open> {
+pub fn open_action(
+    swatch: Swatch,
+    full: &str,
+    current: bool,
+    locals: &[&str],
+    remotes: &[String],
+) -> Option<Open> {
     match swatch {
         Swatch::Line(_) | Swatch::Missing if !current => Some(Open::Checkout(full.to_owned())),
         Swatch::Remote => {
-            let (_, local) = full.split_once('/')?;
+            let (_, local) = ferris_core::split_remote_branch(full, remotes)?;
             Some(if locals.contains(&local) {
                 Open::Checkout(local.to_owned())
             } else {
@@ -552,23 +558,23 @@ mod tests {
         use super::{Open, Swatch, open_action};
         let locals = ["main", "feature/a"];
         assert_eq!(
-            open_action(Swatch::Line(0), "feature/a", false, &locals),
+            open_action(Swatch::Line(0), "feature/a", false, &locals, &[]),
             Some(Open::Checkout("feature/a".into()))
         );
         assert_eq!(
-            open_action(Swatch::Line(0), "main", true, &locals),
+            open_action(Swatch::Line(0), "main", true, &locals, &[]),
             None,
             "current"
         );
         assert_eq!(
-            open_action(Swatch::Remote, "origin/feature/a", false, &locals),
+            open_action(Swatch::Remote, "origin/feature/a", false, &locals, &[]),
             Some(Open::Checkout("feature/a".into())),
             "a local branch of that name exists"
         );
         assert_eq!(
-            open_action(Swatch::Remote, "origin/feature/b", false, &locals),
+            open_action(Swatch::Remote, "origin/feature/b", false, &locals, &[]),
             Some(Open::Track("origin/feature/b".into()))
         );
-        assert_eq!(open_action(Swatch::Tag, "v1.0", false, &locals), None);
+        assert_eq!(open_action(Swatch::Tag, "v1.0", false, &locals, &[]), None);
     }
 }

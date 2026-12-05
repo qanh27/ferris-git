@@ -40,30 +40,16 @@ impl Repository {
         };
         let op = GitOp::Reset { target, mode };
         let backups = if mode == ResetMode::Hard {
-            let status = self.status()?;
-            let mut changed: Vec<PathBuf> = status
-                .iter()
-                .filter(|e| {
-                    e.worktree != FileState::Untracked
-                        && (e.index != FileState::Unmodified || e.worktree != FileState::Unmodified)
-                })
-                .map(|e| e.path.clone())
-                .collect();
             // Status leaves ignored files out, so compare the trees: a file
             // `target` tracks and the index doesn't is overwritten if it is
             // on disk (`back_up` skips the missing ones).
             let indexed = self.index_paths()?;
-            changed.extend(
-                self.tree_paths(target)?
-                    .into_iter()
-                    .filter(|p| !indexed.contains(p)),
-            );
-            changed.sort();
-            changed.dedup();
-            let staged = self.staged_apart(&changed)?;
-            let mut backups = self.back_up(&changed, &op.description(), ctx)?;
-            backups.extend(self.back_up_staged(&staged, &op.description())?);
-            backups
+            let overwritten: Vec<PathBuf> = self
+                .tree_paths(target)?
+                .into_iter()
+                .filter(|p| !indexed.contains(p))
+                .collect();
+            self.back_up_tracked_changes(overwritten, &op.description(), ctx)?
         } else {
             Vec::new()
         };
@@ -79,6 +65,33 @@ impl Repository {
 }
 
 impl Repository {
+    /// Back up every tracked file with staged or unstaged changes (conflicted
+    /// ones included), the staged version too when it differs from the file
+    /// on disk, plus `also`: what a hard reset or an abort would throw away.
+    pub fn back_up_tracked_changes(
+        &self,
+        also: Vec<PathBuf>,
+        reason: &str,
+        ctx: &OpContext,
+    ) -> Result<Vec<Backup>> {
+        let mut changed: Vec<PathBuf> = self
+            .status()?
+            .into_iter()
+            .filter(|e| {
+                e.worktree != FileState::Untracked
+                    && (e.index != FileState::Unmodified || e.worktree != FileState::Unmodified)
+            })
+            .map(|e| e.path)
+            .collect();
+        changed.extend(also);
+        changed.sort();
+        changed.dedup();
+        let staged = self.staged_apart(&changed)?;
+        let mut backups = self.back_up(&changed, reason, ctx)?;
+        backups.extend(self.back_up_staged(&staged, reason)?);
+        Ok(backups)
+    }
+
     /// Undo `record`: reset back to where the branch was. Refused when HEAD
     /// has moved since (another branch checked out, a commit made), as it
     /// would move the wrong branch or drop the new commits.

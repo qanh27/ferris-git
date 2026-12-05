@@ -229,7 +229,7 @@ fn evict<V>(spans: &mut HashMap<(Oid, PathBuf), V>, open: &[Option<Oid>]) {
 }
 
 pub struct DiffView {
-    file: Option<Arc<FileDiff>>,
+    pub(crate) file: Option<Arc<FileDiff>>,
     rows: Arc<Vec<Row>>,
     /// The user chose "Show anyway" for this large file.
     show_large: bool,

@@ -6,6 +6,7 @@ use super::*;
 /// What every sidebar row needs, worked out once per draw.
 struct SidebarShared {
     locals: Vec<String>,
+    remotes: Arc<Vec<String>>,
     push_to: Option<String>,
 }
 
@@ -244,6 +245,7 @@ impl RepoView {
         // event, progress ticks included.
         let shared = Rc::new(SidebarShared {
             locals: self.names_of(RefKind::LocalBranch),
+            remotes: self.service.remotes(),
             push_to: self.facts().push_remote().map(str::to_owned),
         });
         let refs_list = {
@@ -528,7 +530,7 @@ impl RepoView {
                 note,
             } => {
                 let locals: Vec<&str> = shared.locals.iter().map(String::as_str).collect();
-                let open = sidebar::open_action(swatch, &full, current, &locals);
+                let open = sidebar::open_action(swatch, &full, current, &locals, &shared.remotes);
                 let in_list = self.history.row_of(&target).is_some();
                 let mark = div().w(px(18.)).h(px(5.)).flex_none().rounded(px(2.));
                 let mark = match swatch {
@@ -880,6 +882,7 @@ impl RepoView {
             staged: 0,
             head_message: self.head_message.clone(),
             push_unavailable: toolbar::push_after_commit(&self.facts()).err(),
+            amend_unavailable: toolbar::amend_unavailable(&self.facts()),
             pushed_to: toolbar::head_is_pushed(&self.facts()),
             template: self.service.commit_template(),
         }
@@ -896,7 +899,11 @@ impl RepoView {
             Some(Head::Branch { name, .. }) => {
                 let tracking = match self.head_branch().and_then(|b| b.upstream.as_ref()) {
                     Some(up) => {
-                        let remote = up.name.trim_start_matches("refs/remotes/");
+                        let remote = up
+                            .name
+                            .strip_prefix("refs/remotes/")
+                            .or_else(|| up.name.strip_prefix("refs/heads/"))
+                            .unwrap_or(&up.name);
                         match (up.ahead, up.behind) {
                             (0, 0) => format!("Up to date with {remote}"),
                             (a, 0) => format!("{a} ahead of {remote}"),

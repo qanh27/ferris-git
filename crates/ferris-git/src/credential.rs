@@ -101,6 +101,17 @@ pub fn stored_password_in(
     }
     let mut words = helper.split_whitespace();
     let name = words.next().unwrap_or("osxkeychain");
+    // git runs a helper given as a path or a `!` shell command itself; we
+    // ask the helper directly, by name, so git can't prompt: only named
+    // helpers (`osxkeychain`, `store`) can be read this way.
+    if name.starts_with('!') || Path::new(name).is_absolute() {
+        return Err(GitError::Other {
+            command: "git credential get".to_owned(),
+            stderr: format!(
+                "the credential helper '{helper}' can't be read directly; only named helpers can"
+            ),
+        });
+    }
     let mut args = vec![format!("credential-{name}")];
     args.extend(words.map(str::to_owned));
     args.push("get".to_owned());

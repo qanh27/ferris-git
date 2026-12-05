@@ -221,6 +221,11 @@ pub(crate) fn unstaged(repo: &gix::Repository, limit: Option<&Path>) -> Result<V
                     new: Some(Side::disk(mode, on_disk)),
                 }
             }
+            // Only untracked files inside it: git status names it, but
+            // git diff shows nothing for it.
+            EntryStatus::Change(Change::SubmoduleModification(sub)) if only_untracked(&sub) => {
+                continue;
+            }
             EntryStatus::Change(Change::SubmoduleModification(_)) => Described {
                 old_path: Some(p.clone()),
                 new_path: Some(p),
@@ -282,4 +287,20 @@ fn untracked_file(
         old: None,
         new: Some(Side::disk(mode, on_disk)),
     }))
+}
+
+/// A submodule at the commit the index records whose only changes are
+/// untracked files.
+fn only_untracked(sub: &gix::submodule::Status) -> bool {
+    use gix::status::index_worktree::Item;
+    sub.checked_out_head_id == sub.index_id
+        && sub.changes.as_ref().is_some_and(|changes| {
+            changes.iter().all(|c| {
+                matches!(
+                    c,
+                    gix::status::Item::IndexWorktree(Item::DirectoryContents { entry, .. })
+                        if entry.status == gix::dir::entry::Status::Untracked
+                )
+            })
+        })
 }
