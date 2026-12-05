@@ -32,8 +32,8 @@ fn repo() -> Option<Repository> {
 /// Read the first `n` commits in display order; returns how many were read.
 fn walk(repo: &Repository, n: usize) -> Vec<(Oid, Vec<Oid>)> {
     let mut out = Vec::with_capacity(n);
-    let result = repo.walk_log(&LogOptions::default(), |c| {
-        out.push((c.id, c.parents.to_vec()));
+    let result = repo.walk_graph(&LogOptions::default(), |id, parents| {
+        out.push((id, parents.to_vec()));
         if out.len() >= n {
             ControlFlow::Break(())
         } else {

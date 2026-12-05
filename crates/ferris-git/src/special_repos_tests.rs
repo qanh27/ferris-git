@@ -359,6 +359,14 @@ fn a_shallow_clone_reads_up_to_its_boundary() {
         .unwrap();
         assert_eq!(seen.len(), 2, "first_parent_only {first_parent_only}");
         assert!(seen[1].parents.is_empty(), "no line to a missing parent");
+        let mut graph = Vec::new();
+        repo.walk_graph(&opts, |id, parents| {
+            graph.push((id, parents.to_vec()));
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        let want: Vec<_> = seen.iter().map(|c| (c.id, c.parents.to_vec())).collect();
+        assert_eq!(graph, want, "walk_graph stops at the boundary too");
     }
     // The boundary commit shows as git shows it: everything added.
     let boundary = ferris_core::Oid::from_hex(

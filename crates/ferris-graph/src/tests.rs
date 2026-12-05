@@ -242,6 +242,17 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(1000))]
 
     #[test]
+    fn push_width_matches_push(commits in arb_history()) {
+        let (mut full, mut quick) = (GraphLayout::new(), GraphLayout::new());
+        for (id, ps) in &commits {
+            let ps: Vec<Oid> = ps.iter().map(|&p| oid(p)).collect();
+            let row = full.push(oid(*id), &ps);
+            prop_assert_eq!(quick.push_width(oid(*id), &ps), row.width);
+            prop_assert_eq!(format!("{quick:?}"), format!("{full:?}"));
+        }
+    }
+
+    #[test]
     fn random_histories_satisfy_invariants(commits in arb_history()) {
         let rows = layout(&commits);
         check_invariants(&commits, &rows);
