@@ -547,6 +547,7 @@ fn a_failed_write_carries_its_log_entry() {
             job: "op",
             error,
             command,
+            ..
         } => (error, command.expect("the failed run")),
         other => panic!("unexpected {other:?}"),
     };
@@ -1061,6 +1062,7 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
         .find_map(|e| match e {
             Event::Conflicted {
                 job: "op",
+                op: Some(GitOp::Merge { .. }),
                 paths,
                 command,
             } => Some((paths.clone(), command.clone())),
@@ -1071,6 +1073,66 @@ fn a_write_that_stops_on_conflicts_says_which_files() {
     assert!(command.expect("the git run").command_line.contains("merge"));
     assert!(!events.iter().any(|e| matches!(e, Event::JobFailed { .. })));
     assert_eq!(states(&events), [RepoState::Merging]);
+}
+
+/// A closing tab is kept while a write runs (its backups are still to
+/// come); once shut down, no auto-fetch starts.
+#[test]
+fn shut_down_reports_writes_still_running() {
+    let (_fx, svc, rx) = service("linear");
+    let (release, wait) = crossbeam_channel::bounded::<()>(0);
+    run_write(&svc.inner, "discard", move |_| {
+        let _ = wait.recv_timeout(WAIT);
+        Ok(())
+    });
+    svc.shut_down();
+    assert!(svc.is_writing());
+    release.send(()).unwrap();
+    let deadline = std::time::Instant::now() + WAIT;
+    while svc.is_writing() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the write never ended"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    svc.set_auto_fetch(Some(Duration::from_secs(1)));
+    svc.auto_fetch_tick(Instant::now() + Duration::from_secs(3600));
+    assert!(
+        svc.inner
+            .writes_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+            == 0
+    );
+    assert!(
+        !drain(&rx, Duration::from_millis(300))
+            .iter()
+            .any(|e| matches!(
+                e,
+                Event::AutoFetched
+                    | Event::JobFailed {
+                        job: "auto-fetch",
+                        ..
+                    }
+            )),
+        "no auto-fetch after shut down"
+    );
+}
+
+/// Writes queue: a failure names its op, so the app can tell a failed
+/// push from the commit queued behind it.
+#[test]
+fn a_failed_op_is_named_in_its_failure() {
+    let (_fx, svc, rx) = service("linear");
+    let bad = GitOp::Merge {
+        branch: "no-such-branch".into(),
+        mode: MergeMode::Default,
+    };
+    svc.run_op(bad.clone());
+    match next_event(&rx) {
+        Event::JobFailed { job: "op", op, .. } => assert_eq!(op, Some(bad)),
+        other => panic!("unexpected {other:?}"),
+    }
 }
 
 /// Abort puts conflicted files back as they were before the merge: a fix

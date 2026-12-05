@@ -165,6 +165,9 @@ pub struct LogEntry {
 #[derive(Debug, Default)]
 pub struct CommandLog {
     entries: Mutex<VecDeque<LogEntry>>,
+    /// Entries ever recorded, so a reader can tell the log changed without
+    /// copying it (its length stops at the capacity).
+    recorded: std::sync::atomic::AtomicU64,
 }
 
 impl CommandLog {
@@ -174,6 +177,13 @@ impl CommandLog {
             entries.pop_front();
         }
         entries.push_back(entry);
+        self.recorded
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many entries were ever recorded: changes whenever one is.
+    pub fn recorded(&self) -> u64 {
+        self.recorded.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Record a command that isn't git (a custom action), so the log shows
@@ -732,6 +742,10 @@ mod tests {
         let log = git.log().entries();
         assert_eq!(log.len(), super::LOG_CAPACITY);
         assert!(log.iter().all(|e| e.command_line.ends_with("--version")));
+        // Full, the length stays put; the count still moves on each run.
+        assert_eq!(git.log().recorded(), 3 + super::LOG_CAPACITY as u64);
+        clone.run(["--version"]).unwrap();
+        assert_eq!(git.log().recorded(), 4 + super::LOG_CAPACITY as u64);
     }
 
     #[test]

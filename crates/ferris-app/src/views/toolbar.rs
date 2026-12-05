@@ -147,9 +147,31 @@ pub fn state(command: Command, facts: Option<&RepoFacts>) -> ToolState {
     }
 }
 
+/// Why Amend can't be ticked: git refuses to amend with no commit yet, or
+/// in the middle of a merge, cherry-pick or revert. (A rebase stopped to
+/// edit a commit is when amending is wanted.)
+pub fn amend_unavailable(facts: &RepoFacts) -> Option<&'static str> {
+    match (&facts.head, facts.state) {
+        (Some(Head::Unborn { .. }), _) => Some("No commit to amend yet"),
+        (_, RepoState::Merging) => Some("Can't amend during a merge"),
+        (_, RepoState::CherryPicking) => Some("Can't amend during a cherry-pick"),
+        (_, RepoState::Reverting) => Some("Can't amend during a revert"),
+        _ => None,
+    }
+}
+
+/// The branch a commit lands on: the current one, or the one an unborn
+/// HEAD names, which the first commit makes.
+fn commit_branch(facts: &RepoFacts) -> Option<&str> {
+    match &facts.head {
+        Some(Head::Branch { name, .. } | Head::Unborn { name }) => Some(name),
+        _ => None,
+    }
+}
+
 /// Whether "Push after commit" can be ticked, and why not.
 pub fn push_after_commit(facts: &RepoFacts) -> Result<(), &'static str> {
-    if facts.branch().is_none() {
+    if commit_branch(facts).is_none() {
         return Err("Check out a branch first");
     }
     if facts.remotes.is_empty() {
@@ -163,7 +185,7 @@ pub fn push_after_commit(facts: &RepoFacts) -> Result<(), &'static str> {
 pub fn push_after_commit_op(facts: &RepoFacts) -> Option<ferris_service::GitOp> {
     Some(ferris_service::GitOp::Push {
         remote: facts.push_remote()?.to_owned(),
-        branch: facts.branch()?.to_owned(),
+        branch: commit_branch(facts)?.to_owned(),
         set_upstream: facts.upstream.is_none(),
         tags: false,
         force: false,
@@ -361,5 +383,41 @@ mod tests {
         });
         assert_eq!(push_after_commit(&f), Err("Check out a branch first"));
         assert_eq!(push_after_commit_op(&f), None);
+        // A new repository's first commit makes its branch: it can be pushed.
+        f.head = Some(Head::Unborn {
+            name: "main".into(),
+        });
+        f.upstream = None;
+        assert_eq!(push_after_commit(&f), Ok(()));
+        assert!(matches!(
+            push_after_commit_op(&f),
+            Some(GitOp::Push { branch, set_upstream: true, .. }) if branch == "main"
+        ));
+    }
+
+    #[test]
+    fn amend_waits_for_a_commit_and_a_finished_merge() {
+        use super::amend_unavailable;
+        use ferris_core::RepoState;
+        let mut f = RepoFacts {
+            head: Some(Head::Unborn {
+                name: "main".into(),
+            }),
+            upstream: None,
+            remotes: vec![],
+            changes: 0,
+            state: RepoState::Clean,
+        };
+        assert_eq!(amend_unavailable(&f), Some("No commit to amend yet"));
+        f.head = Some(Head::Branch {
+            name: "main".into(),
+            target: Oid::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
+        });
+        assert_eq!(amend_unavailable(&f), None);
+        f.state = RepoState::Merging;
+        assert_eq!(amend_unavailable(&f), Some("Can't amend during a merge"));
+        // Stopped to edit a commit in a rebase: amending is the point.
+        f.state = RepoState::Rebasing { step: 1, total: 2 };
+        assert_eq!(amend_unavailable(&f), None);
     }
 }

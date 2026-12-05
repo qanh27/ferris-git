@@ -882,6 +882,7 @@ impl RepoView {
             staged: 0,
             head_message: self.head_message.clone(),
             push_unavailable: toolbar::push_after_commit(&self.facts()).err(),
+            amend_unavailable: toolbar::amend_unavailable(&self.facts()),
             pushed_to: toolbar::head_is_pushed(&self.facts()),
             template: self.service.commit_template(),
         }

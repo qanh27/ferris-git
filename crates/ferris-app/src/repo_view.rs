@@ -95,6 +95,18 @@ pub enum Screen {
 }
 
 impl RepoView {
+    /// The tab is closing: stop its background work. Returns whether writes
+    /// are still to finish, whose events (backups to keep) must be heard.
+    pub fn close(&self) -> bool {
+        self.service.shut_down();
+        self.is_writing()
+    }
+
+    /// A write is queued or running; its events are still to come.
+    pub fn is_writing(&self) -> bool {
+        self.service.is_writing()
+    }
+
     /// A dialog is open over this tab: closing the tab under it would
     /// drop what it is asking (a discard to confirm, a sign-in).
     pub fn has_dialog(&self) -> bool {
@@ -157,6 +169,8 @@ pub struct RepoView {
     banner: Option<Banner>,
     /// The command log drawer, when open.
     log: Option<(Entity<CommandLogView>, Subscription)>,
+    /// The command log's version the open drawer shows.
+    log_version: Option<u64>,
     /// Who commits here, read when the tab opens and on refresh.
     identity: Option<(String, String)>,
     /// The last commit's message, for Amend; read when refs change.
@@ -400,6 +414,7 @@ impl RepoView {
                 asker,
                 dev_prompted: false,
                 log: None,
+                log_version: None,
                 identity: service.identity(),
                 head_message: service.head_message().ok().flatten(),
                 _file_status_events: file_status_events,
@@ -609,13 +624,20 @@ impl RepoView {
                 cx.notify();
             });
             self.log = Some((view, sub));
+            self.log_version = None;
             self.refresh_log(cx);
         }
         cx.notify();
     }
 
     fn refresh_log(&mut self, cx: &mut Context<Self>) {
-        if let Some((view, _)) = &self.log {
+        // Called after every service event, progress ticks included: copy
+        // the log (up to 500 runs) only when something was logged.
+        let version = self.service.command_log_version();
+        if let Some((view, _)) = &self.log
+            && self.log_version != Some(version)
+        {
+            self.log_version = Some(version);
             let entries = self.service.command_log();
             view.update(cx, |v, cx| v.set_entries(entries, cx));
         }
@@ -1507,6 +1529,25 @@ impl RepoView {
 
     /// Run an op from the toolbar; a network op shows in the status bar
     /// until it ends.
+    /// A write failed or stopped on conflicts. Writes queue, so it may not
+    /// be the one last asked for: only what waited on that op is undone (a
+    /// commit queued behind a failed push keeps its form and its push).
+    /// With no op named, the running job and any commit are taken to be it.
+    fn op_failed(&mut self, op: Option<&GitOp>, cx: &mut Context<Self>) {
+        if op.is_none() || op == self.job.as_ref().map(|(running, _)| running) {
+            self.job = None;
+        }
+        if op.is_none_or(GitOp::is_network) {
+            self.asker.dismiss();
+            self.asker.forget_login();
+        }
+        if op.is_none_or(|op| matches!(op, GitOp::Commit(_))) {
+            // A failed commit pushes nothing.
+            self.push_after_commit = false;
+            self.file_status.update(cx, |v, cx| v.commit_failed(cx));
+        }
+    }
+
     fn start(&mut self, op: GitOp, cx: &mut Context<Self>) {
         if op.is_network() {
             self.job = Some((op.clone(), None));
@@ -2507,16 +2548,13 @@ impl RepoView {
             Event::CheckoutBlocked { op, paths } => self.ask_stash_checkout(op, &paths, cx),
             Event::Conflicted {
                 job,
+                op,
                 paths,
                 command,
             } => {
                 tracing::info!("{job} stopped on {} conflicts", paths.len());
                 if job == "op" {
-                    self.job = None;
-                    self.push_after_commit = false;
-                    self.asker.dismiss();
-                    self.asker.forget_login();
-                    self.file_status.update(cx, |v, cx| v.commit_failed(cx));
+                    self.op_failed(op.as_ref(), cx);
                 }
                 self.banner = Some(Banner {
                     message: conflict_message(paths.len()),
@@ -2527,18 +2565,13 @@ impl RepoView {
             }
             Event::JobFailed {
                 job,
+                op,
                 error,
                 command,
             } => {
                 tracing::error!("{job} failed: {error}");
-                // Writes run one at a time, so a failed op while a network
-                // job shows is that job.
                 if job == "op" {
-                    self.job = None;
-                    // A failed commit pushes nothing.
-                    self.push_after_commit = false;
-                    self.asker.dismiss();
-                    self.asker.forget_login();
+                    self.op_failed(op.as_ref(), cx);
                 }
                 match job {
                     "history" => self.history_error = Some(error),
@@ -2551,9 +2584,6 @@ impl RepoView {
                     "commit" | "diff" => self.detail_error = Some(error),
                     // Writes and the status and refs loads go in the banner.
                     _ => {
-                        if job == "op" {
-                            self.file_status.update(cx, |v, cx| v.commit_failed(cx));
-                        }
                         // Dev aid (snapshot builds): FERRIS_SNAPSHOT_DETAILS=1
                         // opens the details and the log at that run.
                         let show = cfg!(feature = "snapshot")
