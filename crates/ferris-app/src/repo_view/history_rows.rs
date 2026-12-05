@@ -178,6 +178,7 @@ pub(super) fn history_rows(data: Rc<Rows>) -> RowRenderer {
                 None => cell(AUTHOR_W, t.muted).child(placeholder(&t, relative(0.6))),
             })
             .child(match &text {
+                Some(text) if !text.readable => cell(DATE_W, t.muted),
                 Some(text) => {
                     cell(DATE_W, t.muted).child(relative_date(text.time, text.offset, now_secs()))
                 }

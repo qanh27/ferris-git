@@ -793,6 +793,7 @@ fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
     };
     run(inner, "history", move |inner| {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
+        inner.row_texts.lock().retry_failed();
         let mut builder = HistoryBuilder::new();
         // The walk reads every commit anyway: keep the first screens' text,
         // so the list never shows placeholders on open.

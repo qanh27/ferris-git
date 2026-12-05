@@ -12,17 +12,73 @@ struct SidebarShared {
 /// What the sidebar's rows are built from. The lists are compared by
 /// pointer (the service sends a new `Arc` when one changes); building the
 /// rows costs ~2 ms with 5,000 refs, too much for every redraw.
-#[derive(PartialEq)]
 pub(super) struct SidebarKey {
-    lists: [usize; 5],
+    /// Held, so a freed list's address can't be reused by a new one and
+    /// compare equal.
+    refs: Arc<Vec<RefInfo>>,
+    stashes: Arc<Vec<StashInfo>>,
+    submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
+    worktrees: Arc<Vec<ferris_core::WorktreeInfo>>,
+    lfs_locks: Arc<Vec<ferris_core::LfsLock>>,
     head: Option<Head>,
     tip_inks: HashMap<Oid, usize>,
     toggled: HashSet<String>,
 }
 
+impl SidebarKey {
+    fn of(v: &RepoView) -> Self {
+        Self {
+            refs: v.refs.clone(),
+            stashes: v.stashes.clone(),
+            submodules: v.submodules.clone(),
+            worktrees: v.worktrees.clone(),
+            lfs_locks: v.lfs_locks.clone(),
+            head: v.head.clone(),
+            tip_inks: v.tip_inks.clone(),
+            toggled: v.toggled.clone(),
+        }
+    }
+
+    /// Compared in place: cloning the inks and folders each redraw is waste.
+    fn matches(&self, v: &RepoView) -> bool {
+        Arc::ptr_eq(&self.refs, &v.refs)
+            && Arc::ptr_eq(&self.stashes, &v.stashes)
+            && Arc::ptr_eq(&self.submodules, &v.submodules)
+            && Arc::ptr_eq(&self.worktrees, &v.worktrees)
+            && Arc::ptr_eq(&self.lfs_locks, &v.lfs_locks)
+            && self.head == v.head
+            && self.tip_inks == v.tip_inks
+            && self.toggled == v.toggled
+    }
+}
+
 /// Rows that are Tab stops: the ones drawn by `sidebar_row`'s `interactive`.
 fn tab_stop(row: &sidebar::Row) -> bool {
     !matches!(row, sidebar::Row::Section(_) | sidebar::Row::Stash { .. })
+}
+
+/// What a sidebar row stands for, whatever its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RowKey<'a> {
+    Section(&'static str),
+    Folder(&'a str),
+    Ref(&'a str),
+    Stash(usize, &'a str),
+    Path(&'a std::path::Path),
+    Lock(&'a str),
+}
+
+fn row_key(row: &sidebar::Row) -> RowKey<'_> {
+    use sidebar::Row;
+    match row {
+        Row::Section(s) => RowKey::Section(s),
+        Row::Folder { key, .. } => RowKey::Folder(key),
+        Row::Ref { full, .. } => RowKey::Ref(full),
+        Row::Stash { index, message } => RowKey::Stash(*index, message),
+        Row::Submodule { path, .. } => RowKey::Path(path),
+        Row::Worktree(w) => RowKey::Path(&w.path),
+        Row::LfsLock(l) => RowKey::Lock(&l.id),
+    }
 }
 
 /// The rows of `old` to replace so it becomes `new`: everything between
@@ -95,17 +151,39 @@ impl RepoView {
         if rows == *self.sidebar_rows {
             return;
         }
-        let (old, new) = changed_span(&self.sidebar_rows, &rows);
+        // Rows are matched by what they show, not how: a branch becoming
+        // current or changing colour is redrawn in place. Splicing it would
+        // move the list to the splice when the view is inside it, and drop
+        // its focus handle.
+        let (old, new) = {
+            let old_keys: Vec<RowKey<'_>> = self.sidebar_rows.iter().map(row_key).collect();
+            let new_keys: Vec<RowKey<'_>> = rows.iter().map(row_key).collect();
+            changed_span(&old_keys, &new_keys)
+        };
+        let mut reusable: HashMap<RowKey<'_>, FocusHandle> = self.sidebar_rows[old.clone()]
+            .iter()
+            .zip(&self.sidebar_row_focus[old.clone()])
+            .filter_map(|(row, f)| Some((row_key(row), f.clone()?)))
+            .collect();
         let handles: Vec<Option<FocusHandle>> = rows[new]
             .iter()
-            .map(|row| tab_stop(row).then(|| cx.focus_handle().tab_index(0).tab_stop(true)))
+            .map(|row| {
+                tab_stop(row).then(|| {
+                    reusable
+                        .remove(&row_key(row))
+                        .unwrap_or_else(|| cx.focus_handle().tab_index(0).tab_stop(true))
+                })
+            })
             .collect();
-        self.sidebar_list
-            .splice_focusable(old.clone(), handles.iter().cloned());
-        // Rows not drawn yet count as a row high (headings are a little
-        // taller), so the scrollbar is sized for the whole list; measured
-        // rows keep their real height.
-        let _ = self.sidebar_list.clone().with_uniform_item_height(px(26.));
+        drop(reusable);
+        if !(old.is_empty() && handles.is_empty()) {
+            self.sidebar_list
+                .splice_focusable(old.clone(), handles.iter().cloned());
+            // Rows not drawn yet count as a row high (headings are a little
+            // taller), so the scrollbar is sized for the whole list; measured
+            // rows keep their real height.
+            let _ = self.sidebar_list.clone().with_uniform_item_height(px(26.));
+        }
         self.sidebar_row_focus.splice(old, handles);
         self.sidebar_rows = Rc::new(rows);
     }
@@ -136,21 +214,10 @@ impl RepoView {
 
     /// Build the rows again only when what they show changed.
     fn refresh_sidebar_rows(&mut self, cx: &mut Context<Self>) {
-        let key = SidebarKey {
-            lists: [
-                Arc::as_ptr(&self.refs) as usize,
-                Arc::as_ptr(&self.stashes) as usize,
-                Arc::as_ptr(&self.submodules) as usize,
-                Arc::as_ptr(&self.worktrees) as usize,
-                Arc::as_ptr(&self.lfs_locks) as usize,
-            ],
-            head: self.head.clone(),
-            tip_inks: self.tip_inks.clone(),
-            toggled: self.toggled.clone(),
-        };
-        if self.sidebar_key.as_ref() == Some(&key) {
+        if self.sidebar_key.as_ref().is_some_and(|k| k.matches(self)) {
             return;
         }
+        let key = SidebarKey::of(self);
         let head_branch = match &self.head {
             Some(Head::Branch { name, .. }) => Some(name.as_str()),
             _ => None,
@@ -1116,9 +1183,7 @@ impl RepoView {
         let end = |id: Oid| details::End {
             id,
             subject: self
-                .service
-                .row_texts()
-                .get(&id)
+                .row_text(id)
                 .map(|t| t.summary.to_string())
                 .unwrap_or_default(),
         };
@@ -1196,7 +1261,52 @@ impl RepoView {
 
 #[cfg(test)]
 mod tests {
-    use super::changed_span;
+    use super::{changed_span, row_key};
+    use crate::views::sidebar::{Row, Swatch};
+    use ferris_core::Oid;
+
+    fn branch(full: &str, current: bool, ink: usize) -> Row {
+        Row::Ref {
+            name: full.into(),
+            full: full.into(),
+            target: Oid::from_bytes_or_panic(&[1; 20]),
+            depth: 0,
+            swatch: Swatch::Line(ink),
+            current,
+            note: None,
+        }
+    }
+
+    fn keys(rows: &[Row]) -> Vec<super::RowKey<'_>> {
+        rows.iter().map(row_key).collect()
+    }
+
+    #[test]
+    fn rows_changed_in_place_are_not_spliced() {
+        // Checking out `b` far down the list flips `current` on two rows and
+        // recolours one: nothing is added or removed, so the list (and its
+        // scroll position and focus) is left alone.
+        let old = [
+            branch("a", true, 0),
+            branch("m", false, 1),
+            branch("b", false, 2),
+        ];
+        let new = [
+            branch("a", false, 0),
+            branch("m", false, 3),
+            branch("b", true, 2),
+        ];
+        let (o, n) = changed_span(&keys(&old), &keys(&new));
+        assert!(o.is_empty() && n.is_empty(), "{o:?} {n:?}");
+        // A new branch is a real change.
+        let added = [
+            branch("a", true, 0),
+            branch("c", false, 4),
+            branch("m", false, 1),
+            branch("b", false, 2),
+        ];
+        assert_eq!(changed_span(&keys(&old), &keys(&added)), (1..1, 1..2));
+    }
 
     #[test]
     fn only_the_changed_rows_are_spliced() {

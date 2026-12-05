@@ -692,10 +692,21 @@ impl RepoView {
     fn commit_label(&self, id: Oid) -> String {
         let short = id.to_hex_with_len(7).to_string();
         // Text is cached for rows near the screen, where these commits are.
-        match self.service.row_texts().get(&id) {
+        match self.row_text(id) {
             Some(text) => format!("{short} {}", text.summary),
             None => short,
         }
+    }
+
+    /// A commit's row text, asking for it when it isn't cached (it is
+    /// evicted after ~8,000 other rows); `RowTextLoaded` follows.
+    fn row_text(&self, id: Oid) -> Option<RowText> {
+        let texts = self.service.row_texts();
+        let text = texts.get(&id);
+        if text.is_none() {
+            texts.request([id]);
+        }
+        text
     }
 
     fn current_branch(&self) -> Option<String> {
@@ -2385,7 +2396,11 @@ impl RepoView {
                 self.file_status
                     .update(cx, |v, cx| v.set_diffs(&spec, &files, cx));
             }
-            Event::RowTextLoaded => self.list.update(cx, |_, cx| cx.notify()),
+            Event::RowTextLoaded => {
+                self.list.update(cx, |_, cx| cx.notify());
+                // Compare ends read row text too.
+                cx.notify();
+            }
             Event::CommitLoaded(_) | Event::DiffLoaded { .. } => {}
             // Dev aid (snapshot builds): FERRIS_SNAPSHOT_HOLD_STATUS=1 never
             // takes the status, to show File Status loading.

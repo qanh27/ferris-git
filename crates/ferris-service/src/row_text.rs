@@ -24,6 +24,8 @@ pub struct RowText {
     /// The author's UTC offset in seconds, so dates read as they do in git.
     pub offset: i32,
     pub summary: Arc<str>,
+    /// False for a commit that couldn't be read: no author or date to show.
+    pub readable: bool,
 }
 
 impl RowText {
@@ -33,6 +35,7 @@ impl RowText {
             time: c.author.time.seconds,
             offset: c.author.time.offset,
             summary: c.summary.as_str().into(),
+            readable: true,
         }
     }
 
@@ -43,6 +46,7 @@ impl RowText {
             time: 0,
             offset: 0,
             summary: "Couldn't read this commit".into(),
+            readable: false,
         }
     }
 }
@@ -54,6 +58,9 @@ pub(crate) struct TextCache {
     order: VecDeque<Oid>,
     /// Asked for and being read.
     pending: HashSet<Oid>,
+    /// Cached as unreadable; read again after the next history load, in case
+    /// the failure passed.
+    failed: HashSet<Oid>,
 }
 
 impl TextCache {
@@ -73,6 +80,13 @@ impl TextCache {
         ids.into_iter()
             .filter(|id| !self.texts.contains_key(id) && self.pending.insert(*id))
             .collect()
+    }
+
+    /// A history load started: let unreadable commits be tried again.
+    pub(crate) fn retry_failed(&mut self) {
+        for id in std::mem::take(&mut self.failed) {
+            self.texts.remove(&id);
+        }
     }
 
     /// Text the history walk read anyway, so the first screen never waits.
@@ -126,6 +140,7 @@ impl RowTexts {
                 for id in ids.iter().filter(|id| !got.contains(*id)) {
                     tracing::warn!("couldn't read commit {id} for the history list");
                     cache.insert(*id, RowText::unreadable());
+                    cache.failed.insert(*id);
                 }
             }
             inner.send(Event::RowTextLoaded);
@@ -148,6 +163,7 @@ mod tests {
             time: 1,
             offset: 0,
             summary: s.into(),
+            readable: true,
         }
     }
 

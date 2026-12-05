@@ -1172,6 +1172,7 @@ fn row_text_is_read_on_demand_once() {
         "Couldn't read this commit",
         "an unreadable commit doesn't leave its row waiting"
     );
+    assert!(!texts.get(&missing).unwrap().readable);
     assert!(
         std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(300)).ok())
             .all(|e| !matches!(e, Event::RowTextLoaded)),

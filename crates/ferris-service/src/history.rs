@@ -23,6 +23,9 @@ const CHECKPOINT_EVERY: usize = 256;
 /// most this many bytes per row it covers (968 lanes on linux.git would
 /// otherwise cost ~110 bytes per commit).
 const CHECKPOINT_BYTES_PER_ROW: usize = 8;
+/// ... but never further apart than this: drawing a row replays every row
+/// since its checkpoint, on the UI thread.
+const CHECKPOINT_MAX_GAP: usize = 1_024;
 
 /// One commit as the list knows it without reading it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -198,8 +201,9 @@ impl HistoryBuilder {
         let page = &mut self.page;
         let i = page.len();
         let since = i - self.last_checkpoint;
-        let due = since >= CHECKPOINT_EVERY
-            && since * CHECKPOINT_BYTES_PER_ROW >= self.layout.heap_bytes();
+        let due = since >= CHECKPOINT_MAX_GAP
+            || (since >= CHECKPOINT_EVERY
+                && since * CHECKPOINT_BYTES_PER_ROW >= self.layout.heap_bytes());
         if i == 0 || due {
             page.checkpoints.push((i as u32, self.layout.clone()));
             self.last_checkpoint = i;
@@ -306,7 +310,7 @@ mod tests {
 
     #[test]
     fn checkpoints_on_wide_graphs_cost_a_few_bytes_per_row() {
-        let commits = wide(400, 30); // 12,000 rows, 400 lanes
+        let commits = wide(1_000, 12); // 12,000 rows, 1,000 lanes
         let mut b = HistoryBuilder::new();
         for c in &commits {
             b.push(c);
@@ -319,11 +323,18 @@ mod tests {
             .flat_map(|p| &p.checkpoints)
             .map(|(_, g)| g.heap_bytes())
             .sum();
-        // The cap, plus the copy every page starts with.
         let per_row = checkpoint_bytes / all.len();
-        assert!(per_row <= CHECKPOINT_BYTES_PER_ROW + 4, "{per_row} B/row");
+        // The cap (or the gap limit on very wide graphs), plus the copy each
+        // page starts with.
+        assert!(per_row <= 40, "{per_row} B/row");
         let first = &all.pages[0].checkpoints;
         assert!(first.len() < PAGE_ROWS / CHECKPOINT_EVERY, "spaced by size");
+        // ...but a row never replays more than the cap.
+        for p in &all.pages {
+            let mut at: Vec<usize> = p.checkpoints.iter().map(|(r, _)| *r as usize).collect();
+            at.push(p.len());
+            assert!(at.windows(2).all(|w| w[1] - w[0] <= CHECKPOINT_MAX_GAP));
+        }
 
         // Replaying from the sparser checkpoints still matches one pass.
         let mut g = GraphLayout::new();
