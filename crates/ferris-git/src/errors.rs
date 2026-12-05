@@ -15,6 +15,9 @@ pub fn classify(out: &Output) -> GitError {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let lines = || stderr.lines().chain(stdout.lines());
 
+    if stderr.contains("'lfs' is not a git command") {
+        return GitError::LfsNotInstalled;
+    }
     if let Some((remote, problem)) = auth_failure(stderr) {
         return GitError::AuthFailed { remote, problem };
     }

@@ -21,6 +21,11 @@ pub enum Discard {
     /// Selected lines or hunks, from `ferris_diff::build_patch` on the
     /// unstaged diff with `Rule::KeepUnselectedNew`.
     Lines(Patch),
+    /// One file, index and working tree, back to how it is in a commit
+    /// (Reset to Commit / Reset to Parent Commit on a commit's file).
+    FromCommit { path: PathBuf, source: Oid },
+    /// A conflicted file replaced by the built-in merge's result, staged.
+    Resolved { path: PathBuf, content: String },
 }
 
 impl Discard {
@@ -42,6 +47,14 @@ impl Discard {
             Discard::Lines(patch) => vec![GitOp::ApplyPatch {
                 patch: patch.clone(),
                 target: ApplyTarget::WorktreeReverse,
+            }],
+            Discard::FromCommit { path, source } => vec![GitOp::RestoreFile {
+                path: path.clone(),
+                source: *source,
+            }],
+            Discard::Resolved { path, content } => vec![GitOp::WriteResolved {
+                path: path.clone(),
+                content: content.clone(),
             }],
         }
     }
@@ -65,6 +78,9 @@ impl Repository {
             let paths: Vec<PathBuf> = match op {
                 GitOp::Discard { paths } | GitOp::DeleteUntracked { paths } => paths.clone(),
                 GitOp::ApplyPatch { patch, .. } => vec![patch.path.clone()],
+                GitOp::RestoreFile { path, .. } | GitOp::WriteResolved { path, .. } => {
+                    vec![path.clone()]
+                }
                 _ => Vec::new(),
             };
             backups.extend(self.back_up(&paths, &op.description(), ctx)?);
@@ -161,7 +177,7 @@ impl Repository {
         Ok(previous)
     }
 
-    fn require_workdir(&self) -> Result<&Path> {
+    pub(crate) fn require_workdir(&self) -> Result<&Path> {
         self.workdir()
             .ok_or_else(|| other("discard", "a bare repository has no working tree"))
     }
@@ -325,6 +341,128 @@ mod tests {
         );
         assert_eq!(repo.blob(previous.blob).unwrap(), b"later edit\n");
         assert_eq!(previous.reason, "Before restoring n.txt");
+    }
+
+    #[test]
+    fn the_built_in_merge_saves_stages_and_keeps_the_conflicted_file() {
+        use ferris_diff::merge::{Take, merged_text, parse_merge};
+        let fx = ferris_testutil::fixture("conflict");
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        let path = PathBuf::from("both_modified.txt");
+        let before = std::fs::read_to_string(fx.path().join(&path)).unwrap();
+
+        let text = repo.conflict_merge(&path).unwrap();
+        let regions = parse_merge(&text).unwrap();
+        let conflicts = regions
+            .iter()
+            .filter(|r| matches!(r, ferris_core::MergeRegion::Conflict { .. }))
+            .count();
+        assert!(conflicts > 0, "{text}");
+        // Taking theirs everywhere is what git's own --theirs gives.
+        let content = merged_text(&regions, &vec![Some(Take::Theirs); conflicts]);
+        let theirs = fx.git(&["show", ":3:both_modified.txt"]);
+        assert_eq!(content.trim_end(), theirs);
+
+        let backups = repo
+            .discard(
+                &Discard::Resolved {
+                    path: path.clone(),
+                    content: content.clone(),
+                },
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join(&path)).unwrap(),
+            content
+        );
+        assert_eq!(
+            fx.git(&[
+                "diff",
+                "--name-only",
+                "--diff-filter=U",
+                "--",
+                "both_modified.txt"
+            ]),
+            "",
+            "no longer conflicted"
+        );
+        assert_eq!(
+            fx.git(&["status", "--porcelain", "--", "both_modified.txt"]),
+            "M  both_modified.txt"
+        );
+        // Recovery: the conflicted file, markers and all, comes back.
+        assert_eq!(backups.len(), 1);
+        repo.restore(&backups[0], &OpContext::default()).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join(&path)).unwrap(),
+            before
+        );
+
+        // A side that deleted the file has nothing to merge line by line.
+        let deleted = fx.git(&["diff", "--name-only", "--diff-filter=U"]);
+        if let Some(other) = deleted.lines().find(|l| l.contains("deleted")) {
+            assert!(repo.conflict_merge(std::path::Path::new(other)).is_err());
+        }
+    }
+
+    #[test]
+    fn a_file_goes_back_to_a_commit_and_the_old_version_is_kept() {
+        let fx = ferris_testutil::fixture("linear");
+        let commit = |name: &str, body: &str| {
+            std::fs::write(fx.path().join(name), body).unwrap();
+            fx.git(&["add", name]);
+            fx.git(&["commit", "-q", "-m", body]);
+            fx.git(&["rev-parse", "HEAD"])
+        };
+        let oid = |hex: String| ferris_core::Oid::from_hex(hex.as_bytes()).unwrap();
+        let v1 = oid(commit("f.txt", "v1\n"));
+        commit("f.txt", "v2\n");
+        let added = oid(commit("new.txt", "new\n"));
+        std::fs::write(fx.path().join("f.txt"), "local edit\n").unwrap();
+        fx.git(&["add", "f.txt"]);
+        std::fs::write(fx.path().join("f.txt"), "local edit, unstaged\n").unwrap();
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+
+        // Reset to Commit: index and working tree both as in v1.
+        let what = Discard::FromCommit {
+            path: "f.txt".into(),
+            source: v1,
+        };
+        let backups = repo.discard(&what, &ctx).unwrap();
+        assert_eq!(fx.git(&["show", ":f.txt"]), "v1", "index");
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("f.txt")).unwrap(),
+            "v1\n"
+        );
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            backups[0].reason,
+            format!("Reset f.txt to {}", v1.to_hex_with_len(7))
+        );
+        // Recovery: the edit comes back from Recently discarded.
+        repo.restore(&backups[0], &ctx).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("f.txt")).unwrap(),
+            "local edit, unstaged\n"
+        );
+
+        // Reset to Parent Commit on a file that commit added removes it.
+        let parent = oid(fx.git(&["rev-parse", &format!("{added}^")]));
+        repo.discard(
+            &Discard::FromCommit {
+                path: "new.txt".into(),
+                source: parent,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert!(!fx.path().join("new.txt").exists());
+        assert_eq!(
+            fx.git(&["status", "--porcelain", "--", "new.txt"]),
+            "D  new.txt"
+        );
     }
 
     #[test]

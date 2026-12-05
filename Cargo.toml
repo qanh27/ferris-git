@@ -41,6 +41,7 @@ parking_lot = "0.12"
 notify = "9"
 directories = "6"
 tracing = "0.1"
+regex = "1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }

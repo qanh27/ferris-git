@@ -1,41 +1,26 @@
 //! ferris-git desktop app entry point.
 
-mod about_window;
 mod actions;
 mod assets;
-mod clone_dialog;
-mod command_log;
-mod commit_form;
-mod commit_menu;
-mod confirm;
-mod controls;
-mod details;
-mod diff_view;
-mod discarded;
+mod dialogs;
 mod external;
-mod file_status;
 mod fonts;
 mod format;
-mod graph;
-mod highlight;
-mod job_progress;
+mod issue_links;
 mod logs;
-mod op_banner;
-mod op_dialog;
+mod menus;
+mod repo_scan;
 mod repo_view;
 mod resolve;
 mod settings;
-mod settings_window;
-mod side_menu;
-mod sidebar;
-mod sign_in;
 #[cfg(feature = "snapshot")]
 mod snapshot;
 mod state;
 #[allow(dead_code)] // State-tag and diff tokens are used from M1-18/19.
 mod theme;
-mod toolbar;
-mod virtual_list;
+mod views;
+mod widgets;
+mod windows;
 mod workspace;
 
 use gpui_kit::*;
@@ -60,7 +45,11 @@ fn main() {
         gpui_kit::init(cx);
         settings::init(cx);
         actions::bind_keys(cx);
-        cx.set_menus(actions::menus());
+        cx.set_menus(actions::menus(&settings::get(cx).custom_actions));
+        cx.observe_global::<settings::Settings>(|cx| {
+            cx.set_menus(actions::menus(&settings::get(cx).custom_actions))
+        })
+        .detach();
         if let Err(err) = fonts::load(cx) {
             eprintln!("failed to load bundled fonts: {err:#}");
         }
@@ -119,7 +108,7 @@ fn main() {
         .detach();
         #[cfg(feature = "snapshot")]
         if snapshot::settings_screen() {
-            settings_window::open(cx);
+            windows::settings_window::open(cx);
         }
         // Snapshot runs stay in the background so they never take the keyboard.
         if !(cfg!(feature = "snapshot") && std::env::var_os("FERRIS_SNAPSHOT").is_some()) {

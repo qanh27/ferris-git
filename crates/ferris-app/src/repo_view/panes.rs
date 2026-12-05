@@ -27,7 +27,7 @@ fn nav_button(
     row: Div,
     current: bool,
 ) -> Stateful<Div> {
-    crate::controls::focus_ring(row.id(id), t)
+    crate::widgets::controls::focus_ring(row.id(id), t)
         .role(Role::Button)
         .aria_label(label)
         .aria_selected(current)
@@ -67,6 +67,9 @@ impl RepoView {
         let rows = sidebar::rows(&sidebar::Refs {
             refs: &self.refs,
             stashes: &self.stashes,
+            submodules: &self.submodules,
+            worktrees: &self.worktrees,
+            lfs_locks: &self.lfs_locks,
             head_branch,
             ink_of: &ink_of,
             toggled: &self.toggled,
@@ -179,7 +182,41 @@ impl RepoView {
                             |this, _: &ClickEvent, _, cx| this.show_screen(Screen::Discarded, cx),
                         ))
                     })
-                    .child(nav_item(t, IconName::Search, "Search", false)),
+                    .child(
+                        nav_item(t, IconName::Search, "Search", self.screen == Screen::Search)
+                            .map(|row| {
+                                nav_button(
+                                    t,
+                                    "nav-search",
+                                    "Search",
+                                    row,
+                                    self.screen == Screen::Search,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_search(window, cx)
+                            })),
+                    )
+                    .child(
+                        nav_item(
+                            t,
+                            IconName::Settings,
+                            "Settings",
+                            self.screen == Screen::Settings,
+                        )
+                        .map(|row| {
+                            nav_button(
+                                t,
+                                "nav-settings",
+                                "Settings",
+                                row,
+                                self.screen == Screen::Settings,
+                            )
+                        })
+                        .on_click(cx.listener(
+                            |this, _: &ClickEvent, window, cx| this.open_repo_settings(window, cx),
+                        )),
+                    ),
             )
             .child(
                 div()
@@ -192,7 +229,7 @@ impl RepoView {
                     .px(px(10.))
                     .pb(px(14.))
                     .children(rows)
-                    .child(crate::controls::scrollbar(t, &self.sidebar_scroll)),
+                    .child(crate::widgets::controls::scrollbar(t, &self.sidebar_scroll)),
             )
     }
 
@@ -393,10 +430,133 @@ impl RepoView {
                     .child(message),
             )
             .into_any_element(),
+            sidebar::Row::Worktree(w) => {
+                let open = w.path.clone();
+                let can_open = !w.is_current && !w.prunable;
+                let note = sidebar::worktree_note(&w);
+                let name = w.path.file_name().map_or_else(
+                    || w.path.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                let missing = w.prunable;
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-worktree".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::Worktree(w),
+                )
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 && can_open && !event.modifiers().control {
+                        window.dispatch_action(
+                            Box::new(crate::actions::OpenInNewTab { path: open.clone() }),
+                            cx,
+                        );
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(if missing { t.faint } else { t.text })
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(note),
+                )
+                .into_any_element()
+            }
+            sidebar::Row::LfsLock(lock) => {
+                let note = sidebar::lock_note(&lock);
+                let path = lock.path.display().to_string();
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-lfs-lock".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::LfsLock(lock),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text)
+                        .child(path),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(note),
+                )
+                .into_any_element()
+            }
+            sidebar::Row::Submodule { path, state } => {
+                let open = path.clone();
+                let fresh = state == ferris_core::SubmoduleState::NotInitialized;
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-submodule".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::Submodule {
+                        path: path.clone(),
+                        state,
+                    },
+                )
+                .on_click(cx.listener(move |_, event: &ClickEvent, window, cx| {
+                    if event.click_count() >= 2 && !fresh && !event.modifiers().control {
+                        window.dispatch_action(
+                            Box::new(crate::actions::OpenInNewTab { path: open.clone() }),
+                            cx,
+                        );
+                    }
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .font(fonts::mono())
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(if fresh { t.faint } else { t.text })
+                        .child(path.display().to_string()),
+                )
+                .when_some(state.note(), |d, note| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(type_scale::SMALL_SIZE))
+                            .text_color(if state == ferris_core::SubmoduleState::Conflicted {
+                                t.del_fg
+                            } else {
+                                t.faint
+                            })
+                            .child(note),
+                    )
+                })
+                .into_any_element()
+            }
         }
     }
 
-    pub(super) fn filter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn filter_bar(
+        &mut self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let jump = self.jump_input(window, cx);
+        let style = crate::views::commit_form::CommitForm::style(t);
+        jump.update(cx, |s, _| s.set_editor_style(style));
+        let jump_focused = jump.read(cx).focus_handle(cx).is_focused(window);
         let o = self.opts.clone();
         let all = o.scope == LogScope::AllBranches;
         let with = |f: fn(&mut LogOptions)| {
@@ -461,6 +621,21 @@ impl RepoView {
                 )
                 .on_click(with(|o| o.first_parent_only = !o.first_parent_only)),
             )
+            .child(div().flex_1())
+            .child(
+                crate::views::commit_form::CommitForm::field(t, jump_focused)
+                    .w(px(300.))
+                    .flex_none()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(gpui_kit::base::input::Input::new(&jump)),
+                    ),
+            )
     }
 
     pub(super) fn column_header(&self, t: &Theme) -> impl IntoElement {
@@ -513,6 +688,7 @@ impl RepoView {
             head_message: self.head_message.clone(),
             push_unavailable: toolbar::push_after_commit(&self.facts()).err(),
             pushed_to: toolbar::head_is_pushed(&self.facts()),
+            template: self.service.commit_template(),
         }
     }
 
@@ -885,6 +1061,7 @@ impl RepoView {
                         .ok();
                     },
                     self.files.clone(),
+                    &self.linker(cx),
                 ))
                 .child(div().flex_1().min_w_0().h_full().child(self.diff.clone()))
             })

@@ -3,7 +3,7 @@
 
 use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem, actions};
 
-use crate::toolbar::Command;
+use crate::views::toolbar::Command;
 
 actions!(
     ferris,
@@ -29,6 +29,17 @@ actions!(
         CloseTab,
         ShowFileStatus,
         ShowHistory,
+        JumpToCommit,
+        ShowRepoSettings,
+        OpenRepoConfig,
+        AddSubmodule,
+        AddWorktree,
+        PruneWorktrees,
+        GitFlow,
+        PullLfs,
+        PushLfs,
+        CreateChangesPatch,
+        ApplyPatchFile,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -180,6 +191,207 @@ pub struct CopyMessage {
     pub id: String,
 }
 
+// File context menu actions (`file_menu`): they name the file, relative to
+// the repository, and what to do with it.
+
+/// Open a file of the working tree in the editor.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct OpenFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Show a file of the working tree in Finder.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RevealFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Open a file's change in the external diff tool.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct DiffToolFile {
+    pub path: std::path::PathBuf,
+    pub change: ferris_service::ToolChange,
+}
+
+/// Show the commits that changed a file (File history).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct LogFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Show who last changed each line of a file (Blame), at a commit's id, or
+/// the working tree's version when `rev` is empty.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct BlameFile {
+    pub path: std::path::PathBuf,
+    pub rev: String,
+}
+
+/// Ask, then rebase the current branch onto `onto` (a branch name or a
+/// commit id).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RebaseOnto {
+    pub onto: String,
+}
+
+/// Open the interactive rebase dialog for the commits after `id`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RebaseInteractively {
+    pub id: String,
+}
+
+/// Select a commit in History.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ShowCommit {
+    pub id: String,
+}
+
+/// Ask, then put a file back to how it is in commit `source`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ResetFile {
+    pub path: std::path::PathBuf,
+    pub source: String,
+}
+
+/// Stage one file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct StageFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Unstage one file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct UnstageFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Ask, then discard one file's unstaged changes (delete it when untracked).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct DiscardFile {
+    pub path: std::path::PathBuf,
+    pub untracked: bool,
+}
+
+/// Ask, then take a file out of the index, keeping it on disk.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct StopTrackingFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Run a custom action by name, on a commit and a file when given.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RunCustomAction {
+    pub name: String,
+    pub sha: Option<String>,
+    pub file: Option<std::path::PathBuf>,
+}
+
+/// Save a commit's files as a .zip or .tar.gz.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ArchiveCommit {
+    pub id: String,
+}
+
+/// Save a commit as a patch file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct CreateCommitPatch {
+    pub id: String,
+}
+
+/// Open the Track with LFS dialog for a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct TrackLfsFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Take or give back an LFS lock on a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct LockFile {
+    pub path: std::path::PathBuf,
+    pub lock: bool,
+}
+
+/// Ask, then break someone else's LFS lock on a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ForceUnlockFile {
+    pub path: std::path::PathBuf,
+    pub owner: String,
+}
+
+/// Ask, then remove a linked work tree.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RemoveWorktree {
+    pub path: std::path::PathBuf,
+}
+
+/// Open a repository folder in its own tab: a submodule (relative to the
+/// repository) or a work tree (absolute).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct OpenInNewTab {
+    pub path: std::path::PathBuf,
+}
+
+/// Check a submodule out at its recorded commit; `init` clones it first.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct UpdateSubmodule {
+    pub path: std::path::PathBuf,
+    pub init: bool,
+}
+
+/// Copy a submodule's URL from .gitmodules into this repository's config.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct SyncSubmodule {
+    pub path: std::path::PathBuf,
+}
+
+/// Open the Ignore dialog for a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct IgnoreFile {
+    pub path: std::path::PathBuf,
+    /// In the index: ignoring it also stops tracking it.
+    pub tracked: bool,
+}
+
+/// Resolve a conflicted file with one side, in git's terms (the menu has
+/// already turned Mine / Theirs into it).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ResolveFile {
+    pub path: std::path::PathBuf,
+    pub side: ferris_service::ConflictSide,
+}
+
+/// Open a conflicted file in the merge tool.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct MergeToolFile {
+    pub path: std::path::PathBuf,
+}
+
 // List navigation, handled by `VirtualList` when it has focus.
 actions!(
     list,
@@ -270,7 +482,8 @@ pub fn repo_command(command: Command) -> &'static RepoCommand {
 }
 
 /// The menu bar: the app menu and Repository, built from the same table.
-pub fn menus() -> Vec<Menu> {
+/// The menu bar; the Repository menu lists `custom` actions.
+pub fn menus(custom: &[crate::windows::custom_actions::CustomAction]) -> Vec<Menu> {
     vec![
         Menu::new("ferris-git").items([
             MenuItem::action("About ferris-git", About),
@@ -289,16 +502,35 @@ pub fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             MenuItem::action("File Status", ShowFileStatus),
             MenuItem::action("History", ShowHistory),
+            MenuItem::action("Jump to Commit…", JumpToCommit),
             MenuItem::separator(),
             MenuItem::action("Command Log", ToggleCommandLog),
             MenuItem::action("Refresh", Refresh),
         ]),
-        Menu::new("Repository").items(repo_menu_items().into_iter().chain([
-            MenuItem::separator(),
-            MenuItem::action("Open in Terminal", OpenTerminal),
-            MenuItem::action("Open in Editor", OpenInEditor),
-            MenuItem::action("Reveal in Finder", RevealInFinder),
-        ])),
+        Menu::new("Repository").items(
+            repo_menu_items()
+                .into_iter()
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action("Create Patch from Changes…", CreateChangesPatch),
+                    MenuItem::action("Apply Patch…", ApplyPatchFile),
+                    MenuItem::separator(),
+                    MenuItem::action("Git Flow…", GitFlow),
+                ])
+                .chain(custom_actions_menu(custom))
+                .chain([
+                    MenuItem::action("Add Submodule…", AddSubmodule),
+                    MenuItem::action("Add Worktree…", AddWorktree),
+                    MenuItem::action("Forget Missing Worktrees", PruneWorktrees),
+                    MenuItem::action("Download LFS Files", PullLfs),
+                    MenuItem::action("Upload LFS Files", PushLfs),
+                    MenuItem::action("Repository Settings…", ShowRepoSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Open in Terminal", OpenTerminal),
+                    MenuItem::action("Open in Editor", OpenInEditor),
+                    MenuItem::action("Reveal in Finder", RevealInFinder),
+                ]),
+        ),
         Menu::new("Help").items([MenuItem::action("Reveal Logs", RevealLogs)]),
     ]
 }
@@ -348,6 +580,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-c", ToggleCommandLog, None),
         KeyBinding::new("cmd-1", ShowFileStatus, None),
         KeyBinding::new("cmd-2", ShowHistory, None),
+        KeyBinding::new("cmd-l", JumpToCommit, None),
+        KeyBinding::new("cmd-shift-,", ShowRepoSettings, None),
         // In the File Status lists; other lists ignore them.
         KeyBinding::new("space", ToggleStage, Some(LIST_CONTEXT)),
         KeyBinding::new("backspace", UnstageSelected, Some(LIST_CONTEXT)),
@@ -373,9 +607,31 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("enter", Activate, Some(LIST_CONTEXT)),
     ]);
     cx.on_action(|_: &Quit, cx| cx.quit());
-    cx.on_action(|_: &OpenSettings, cx| crate::settings_window::open(cx));
-    cx.on_action(|_: &About, cx| crate::about_window::open(cx));
+    cx.on_action(|_: &OpenSettings, cx| crate::windows::settings_window::open(cx));
+    cx.on_action(|_: &About, cx| crate::windows::about_window::open(cx));
     cx.on_action(|_: &RevealLogs, _| crate::logs::reveal());
+}
+
+/// "Custom Actions", a submenu of every action run on the repository;
+/// none until one is added in Settings.
+fn custom_actions_menu(
+    custom: &[crate::windows::custom_actions::CustomAction],
+) -> Option<MenuItem> {
+    if custom.is_empty() {
+        return None;
+    }
+    Some(MenuItem::submenu(Menu::new("Custom Actions").items(
+        custom.iter().map(|a| {
+            MenuItem::action(
+                a.name.clone(),
+                RunCustomAction {
+                    name: a.name.clone(),
+                    sha: None,
+                    file: None,
+                },
+            )
+        }),
+    )))
 }
 
 #[cfg(test)]
@@ -433,6 +689,7 @@ mod tests {
             record!(
                 ShowFileStatus,
                 ShowHistory,
+                JumpToCommit,
                 Refresh,
                 ToggleCommandLog,
                 OpenRepo,
@@ -462,6 +719,7 @@ mod tests {
         for (keys, action) in [
             ("cmd-1", ShowFileStatus.name()),
             ("cmd-2", ShowHistory.name()),
+            ("cmd-l", JumpToCommit.name()),
             ("cmd-r", Refresh.name()),
             ("cmd-shift-c", ToggleCommandLog.name()),
             ("cmd-o", OpenRepo.name()),
@@ -492,7 +750,7 @@ mod tests {
     #[test]
     fn every_app_action_is_in_a_menu() {
         let mut in_menus = Vec::new();
-        for menu in menus() {
+        for menu in menus(&[]) {
             menu_actions(&menu.items, &mut in_menus);
         }
         let contextual = [

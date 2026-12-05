@@ -1,10 +1,11 @@
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use ferris_core::{
-    ApplyTarget, ExternalTool, GitError, Oid, Patch, RepoState, Result, ToolCommand,
+    ApplyTarget, ExternalTool, FlowKind, GitError, IdentityKey, Oid, Patch, RepoState, Result,
+    ToolCommand,
 };
 
 use crate::cli::{CancelToken, Request};
@@ -132,6 +133,108 @@ pub enum GitOp {
     RemoveRemote {
         name: String,
     },
+    /// Write a patch file (`dest`, absolute).
+    CreatePatch {
+        source: PatchSource,
+        dest: PathBuf,
+    },
+    /// A new work tree at `path` (absolute) on `branch`: the branch is made
+    /// from HEAD when `new_branch`, else an existing one is checked out
+    /// there.
+    WorktreeAdd {
+        path: PathBuf,
+        branch: String,
+        new_branch: bool,
+    },
+    /// Remove a linked work tree. Git refuses when it has changes or is
+    /// locked, so nothing uncommitted is lost.
+    WorktreeRemove {
+        path: PathBuf,
+    },
+    /// Forget work trees whose folders are gone.
+    WorktreePrune,
+    /// Save `commit`'s files as an archive (`dest`, absolute); the format
+    /// comes from its extension: .zip, .tar.gz (.tgz) or .tar.
+    Archive {
+        commit: Oid,
+        dest: PathBuf,
+    },
+    /// Apply a patch file (`file`, absolute).
+    ApplyPatchFile {
+        file: PathBuf,
+        to: PatchDestination,
+    },
+    /// Set up git-flow on these branches; the development branch is made
+    /// from production when missing, then checked out.
+    FlowInit {
+        production: String,
+        development: String,
+    },
+    /// Start a flow branch (`feature/login`) from `base`, and check it out.
+    FlowStart {
+        kind: FlowKind,
+        branch: String,
+        base: String,
+    },
+    /// Finish a flow branch as git-flow does: merge it into production and
+    /// tag it (releases and hotfixes), merge it into development, delete it.
+    FlowFinish {
+        kind: FlowKind,
+        branch: String,
+        production: String,
+        development: String,
+        tag: Option<String>,
+    },
+    /// Send files matching `pattern` through LFS (a line in the top-level
+    /// .gitattributes), or stop.
+    LfsTrack {
+        pattern: String,
+    },
+    LfsUntrack {
+        pattern: String,
+    },
+    /// Download the LFS files the checkout needs.
+    LfsPull,
+    /// Upload every local LFS file `remote` lacks.
+    LfsPush {
+        remote: String,
+    },
+    LfsLock {
+        path: PathBuf,
+    },
+    /// `force` breaks someone else's lock.
+    LfsUnlock {
+        path: PathBuf,
+        force: bool,
+    },
+    /// Clone `url` into `path` as a new submodule, staged.
+    SubmoduleAdd {
+        url: String,
+        path: PathBuf,
+    },
+    /// Check submodules out at their recorded commits, cloning (`init`)
+    /// those not yet here. No paths: every submodule.
+    SubmoduleUpdate {
+        paths: Vec<PathBuf>,
+        init: bool,
+    },
+    /// Copy submodule URLs from .gitmodules into this repository's config.
+    SubmoduleSync {
+        paths: Vec<PathBuf>,
+    },
+    /// Write `content` to a conflicted file and stage it (the built-in
+    /// merge's Save). Goes through `Discard::Resolved`, which backs the
+    /// file up first.
+    WriteResolved {
+        path: PathBuf,
+        content: String,
+    },
+    /// Set `user.name` or `user.email` in this repository's own config, or
+    /// with `None` remove it so the global one applies.
+    SetIdentity {
+        key: IdentityKey,
+        value: Option<String>,
+    },
     /// Push `branch` to the same name on `remote`. `set_upstream` makes it
     /// track what it was pushed to; `tags` pushes every tag too. `force`
     /// overwrites the remote branch only if it is still where this
@@ -195,16 +298,141 @@ pub enum GitOp {
         path: PathBuf,
         tool: ExternalTool,
     },
-    /// Open a file's unstaged change (or, with `staged`, its staged change)
-    /// in the diff tool and wait for it to close. Changes nothing.
+    /// Open a file's change in the diff tool and wait for it to close.
+    /// Changes nothing.
     DiffTool {
         path: PathBuf,
-        staged: bool,
+        change: ToolChange,
         tool: ExternalTool,
+    },
+    /// Put one file in the index and working tree back to how it is in
+    /// `source` (`restore --staged --worktree`), removing it when `source`
+    /// doesn't have it. Run through `Discard::FromCommit`, which backs the
+    /// file up first.
+    RestoreFile {
+        path: PathBuf,
+        source: Oid,
+    },
+    /// Replay the current branch's commits on top of `onto` (a branch, tag
+    /// or commit id). Conflicts stop it part way; the operation banner
+    /// continues, skips or aborts it.
+    Rebase {
+        onto: String,
+    },
+    /// `git rebase -i <base>` with these steps for the commits after it.
+    /// A backup ref (`BEFORE_REBASE_REF`) keeps where the branch was.
+    RebaseInteractive {
+        base: Oid,
+        steps: Vec<RebaseStep>,
+    },
+    /// Add `pattern` to the repository's top-level `.gitignore` (once), then
+    /// take `untrack` out of the index so the pattern applies to them.
+    Ignore {
+        pattern: String,
+        untrack: Vec<PathBuf>,
+    },
+    /// Fetch objects a partial clone left on its promisor remote, by id
+    /// (what git runs itself when it needs one).
+    FetchObjects {
+        remote: String,
+        ids: Vec<Oid>,
     },
 }
 
+/// Which change of a file the diff tool shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChange {
+    /// Working tree against the index.
+    Unstaged,
+    /// Index against HEAD.
+    Staged,
+    /// What a commit did to it, against its first parent.
+    Commit(Oid),
+}
+
 /// One side of a conflict, in git's words: `Ours` is HEAD's version,
+/// Where the branch was before the last interactive rebase.
+pub const BEFORE_REBASE_REF: &str = "refs/ferris/before-rebase";
+
+/// What an interactive rebase does with one commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    /// Pick it with the step's new message.
+    Reword,
+    /// Fold into the commit before, joining the messages.
+    Squash,
+    /// Fold into the commit before, keeping that one's message.
+    Fixup,
+    /// Pick it, then stop so it can be amended.
+    Edit,
+    Drop,
+}
+
+impl RebaseAction {
+    pub const ALL: [RebaseAction; 6] = [
+        RebaseAction::Pick,
+        RebaseAction::Reword,
+        RebaseAction::Squash,
+        RebaseAction::Fixup,
+        RebaseAction::Edit,
+        RebaseAction::Drop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "Pick",
+            RebaseAction::Reword => "Reword",
+            RebaseAction::Squash => "Squash",
+            RebaseAction::Fixup => "Fixup",
+            RebaseAction::Edit => "Edit",
+            RebaseAction::Drop => "Drop",
+        }
+    }
+
+    /// Folds into the commit before it.
+    pub fn folds(self) -> bool {
+        matches!(self, RebaseAction::Squash | RebaseAction::Fixup)
+    }
+}
+
+/// One line of an interactive rebase, in the order they are replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseStep {
+    pub action: RebaseAction,
+    pub id: Oid,
+    /// The new message, for `Reword`.
+    pub message: Option<String>,
+}
+
+/// The todo file for `steps`. Rewords pick, then amend with a message file
+/// (`message_file(i)`), so git never needs an editor.
+pub fn rebase_todo(steps: &[RebaseStep], message_file: impl Fn(usize) -> PathBuf) -> String {
+    let mut todo = String::new();
+    for (i, step) in steps.iter().enumerate() {
+        let word = match step.action {
+            RebaseAction::Pick | RebaseAction::Reword => "pick",
+            RebaseAction::Squash => "squash",
+            RebaseAction::Fixup => "fixup",
+            RebaseAction::Edit => "edit",
+            RebaseAction::Drop => "drop",
+        };
+        todo.push_str(&format!("{word} {}\n", step.id));
+        if step.action == RebaseAction::Reword {
+            let file = shell_quote(&message_file(i).to_string_lossy());
+            todo.push_str(&format!(
+                "exec git commit --amend --allow-empty --cleanup=strip -F {file}\n"
+            ));
+        }
+    }
+    todo
+}
+
+/// `s` in single quotes for `sh`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// `Theirs` the one coming in. (During a rebase, HEAD is the branch being
 /// rebased onto, so `Ours` is theirs to the person rebasing.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -494,6 +722,103 @@ impl GitOp {
             GitOp::AddRemote { name, url } => format!("Add remote {name} ({url})"),
             GitOp::SetRemoteUrl { name, url } => format!("Point remote {name} at {url}"),
             GitOp::RemoveRemote { name } => format!("Remove remote {name}"),
+            GitOp::SetIdentity {
+                key,
+                value: Some(v),
+            } => {
+                format!("Set {} for this repository to {v}", key.config_key())
+            }
+            GitOp::SetIdentity { key, value: None } => {
+                format!("Use the global {} in this repository", key.config_key())
+            }
+            GitOp::WriteResolved { path, .. } => {
+                format!("Save the merged {} and stage it", path.display())
+            }
+            GitOp::SubmoduleAdd { url, path } => {
+                format!("Add submodule {} from {url}", path.display())
+            }
+            GitOp::CreatePatch { source, dest } => {
+                let what = match source {
+                    PatchSource::Commits { count: 1, tip } => {
+                        format!("commit {}", tip.to_hex_with_len(7))
+                    }
+                    PatchSource::Commits { count, tip } => {
+                        format!("{count} commits up to {}", tip.to_hex_with_len(7))
+                    }
+                    PatchSource::WorkingCopy => "the uncommitted changes".to_owned(),
+                };
+                format!("Save {what} as a patch in {}", dest.display())
+            }
+            GitOp::ApplyPatchFile { file, to } => {
+                let name = file.file_name().map_or_else(
+                    || file.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
+                );
+                match to {
+                    PatchDestination::WorkingCopy => format!("Apply {name} to the working copy"),
+                    PatchDestination::Staged => format!("Apply {name} and stage it"),
+                    PatchDestination::Commits => format!("Apply {name} as commits"),
+                }
+            }
+            GitOp::FlowInit {
+                production,
+                development,
+            } => format!("Set up git-flow: releases on {production}, development on {development}"),
+            GitOp::FlowStart { branch, base, .. } => format!("Start {branch} from {base}"),
+            GitOp::FlowFinish {
+                kind,
+                branch,
+                production,
+                development,
+                tag,
+            } => match (kind.releases(), tag) {
+                (false, _) => format!("Finish {branch}: merge it into {development} and delete it"),
+                (true, Some(tag)) => format!(
+                    "Finish {branch}: merge it into {production} and {development}, tag it {tag}, and delete it"
+                ),
+                (true, None) => format!(
+                    "Finish {branch}: merge it into {production} and {development}, and delete it"
+                ),
+            },
+            GitOp::WorktreeAdd {
+                path,
+                branch,
+                new_branch,
+            } => format!(
+                "Add a work tree at {} on {}{branch}",
+                path.display(),
+                if *new_branch { "a new branch " } else { "" }
+            ),
+            GitOp::WorktreeRemove { path } => format!("Remove the work tree at {}", path.display()),
+            GitOp::WorktreePrune => "Forget work trees whose folders are gone".to_owned(),
+            GitOp::Archive { commit, dest } => format!(
+                "Save {}'s files as {}",
+                commit.to_hex_with_len(7),
+                dest.file_name().map_or_else(
+                    || dest.display().to_string(),
+                    |n| n.to_string_lossy().into_owned()
+                )
+            ),
+            GitOp::LfsTrack { pattern } => format!("Track {pattern} with LFS"),
+            GitOp::LfsUntrack { pattern } => format!("Stop tracking {pattern} with LFS"),
+            GitOp::LfsPull => "Download LFS files".to_owned(),
+            GitOp::LfsPush { remote } => format!("Upload LFS files to {remote}"),
+            GitOp::LfsLock { path } => format!("Lock {}", path.display()),
+            GitOp::LfsUnlock { path, force: false } => format!("Unlock {}", path.display()),
+            GitOp::LfsUnlock { path, force: true } => {
+                format!("Break the lock on {}", path.display())
+            }
+            GitOp::SubmoduleUpdate { paths, init } => {
+                let which = submodule_names(paths);
+                if *init {
+                    format!("Initialize and update {which}")
+                } else {
+                    format!("Update {which} to the recorded commit")
+                }
+            }
+            GitOp::SubmoduleSync { paths } => {
+                format!("Sync the URL of {}", submodule_names(paths))
+            }
             GitOp::Push {
                 remote,
                 branch,
@@ -546,6 +871,29 @@ impl GitOp {
             GitOp::DiffTool { path, .. } => {
                 format!("Open {} in the diff tool", path.display())
             }
+            GitOp::RestoreFile { path, source } => {
+                format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
+            }
+            GitOp::Rebase { onto } => format!("Rebase onto {onto}"),
+            GitOp::RebaseInteractive { base, steps } => format!(
+                "Rebase {} interactively onto {}",
+                match steps.len() {
+                    1 => "1 commit".to_owned(),
+                    n => format!("{n} commits"),
+                },
+                base.to_hex_with_len(7)
+            ),
+            GitOp::Ignore { pattern, untrack } if untrack.is_empty() => {
+                format!("Ignore {pattern}")
+            }
+            GitOp::Ignore { pattern, untrack } => format!(
+                "Ignore {pattern} and stop tracking {}",
+                targets(untrack, "nothing")
+            ),
+            GitOp::FetchObjects { remote, ids } => match ids.len() {
+                1 => format!("Download 1 missing object from {remote}"),
+                n => format!("Download {n} missing objects from {remote}"),
+            },
             GitOp::Reset { target, mode } => {
                 let short = target.to_hex_with_len(7);
                 match mode {
@@ -596,10 +944,17 @@ impl GitOp {
         matches!(
             self,
             GitOp::Fetch { .. }
+                | GitOp::FetchObjects { .. }
                 | GitOp::Pull { .. }
                 | GitOp::Push { .. }
                 | GitOp::PushTag { .. }
                 | GitOp::DeleteRemoteTag { .. }
+                | GitOp::SubmoduleAdd { .. }
+                | GitOp::SubmoduleUpdate { .. }
+                | GitOp::LfsPull
+                | GitOp::LfsPush { .. }
+                | GitOp::LfsLock { .. }
+                | GitOp::LfsUnlock { .. }
         )
     }
 
@@ -655,9 +1010,28 @@ impl GitOp {
             GitOp::Fetch {
                 remote: Some(remote),
                 ..
-            } => vec![remote],
+            }
+            | GitOp::LfsPush { remote } => vec![remote],
             GitOp::Push { remote, branch, .. } => vec![remote, branch],
             GitOp::Merge { branch, .. } => vec![branch],
+            GitOp::Rebase { onto } => vec![onto],
+            GitOp::WorktreeAdd { branch, .. } => vec![branch],
+            GitOp::FlowInit {
+                production,
+                development,
+            } => vec![production, development],
+            GitOp::FlowStart { branch, base, .. } => vec![branch, base],
+            GitOp::FlowFinish {
+                branch,
+                production,
+                development,
+                tag,
+                ..
+            } => [branch, production, development]
+                .into_iter()
+                .map(String::as_str)
+                .chain(tag.as_deref())
+                .collect(),
             _ => Vec::new(),
         };
         names
@@ -871,15 +1245,201 @@ impl GitOp {
                 tool_args("mergetool", tool.merge_command(), &[], path),
                 None,
             ),
-            GitOp::DiffTool { path, staged, tool } => (
-                tool_args(
-                    "difftool",
-                    tool.diff_command(),
-                    if *staged { &["--cached"] } else { &[] },
-                    path,
-                ),
+            GitOp::DiffTool { path, change, tool } => {
+                // `<id>^!` is the commit against its parents: the first
+                // parent's side, for the file's change in it.
+                let range = match change {
+                    ToolChange::Commit(id) => format!("{id}^!"),
+                    _ => String::new(),
+                };
+                let extra: &[&str] = match change {
+                    ToolChange::Unstaged => &[],
+                    ToolChange::Staged => &["--cached"],
+                    ToolChange::Commit(_) => &[range.as_str()],
+                };
+                (
+                    tool_args("difftool", tool.diff_command(), extra, path),
+                    None,
+                )
+            }
+            GitOp::Rebase { onto } => (plain(&["rebase", onto]), None),
+            GitOp::SetIdentity {
+                key,
+                value: Some(v),
+            } => (
+                plain(&["config", "--local", "--", key.config_key(), v]),
                 None,
             ),
+            GitOp::SetIdentity { key, value: None } => (
+                plain(&["config", "--local", "--unset-all", key.config_key()]),
+                None,
+            ),
+            // `run_op` writes the output to `dest`.
+            GitOp::CreatePatch { source, .. } => match source {
+                PatchSource::Commits { tip, count } => {
+                    let count = format!("-{count}");
+                    let tip = tip.to_string();
+                    (
+                        plain(&["format-patch", "--stdout", "--binary", &count, &tip]),
+                        None,
+                    )
+                }
+                PatchSource::WorkingCopy => (plain(&["diff", "--binary", "HEAD"]), None),
+            },
+            GitOp::ApplyPatchFile { file, to } => {
+                let base: &[&str] = match to {
+                    PatchDestination::WorkingCopy => &["apply"],
+                    PatchDestination::Staged => &["apply", "--index"],
+                    PatchDestination::Commits => &["am", "--3way"],
+                };
+                let mut args: Vec<OsString> = base.iter().map(OsString::from).collect();
+                args.push("--".into());
+                args.push(file.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::WorktreeAdd {
+                path,
+                branch,
+                new_branch,
+            } => {
+                let mut args: Vec<OsString> = vec!["worktree".into(), "add".into()];
+                if *new_branch {
+                    args.extend(["-b".into(), branch.into(), "--".into(), path.into()]);
+                } else {
+                    args.extend(["--".into(), path.into(), branch.into()]);
+                }
+                (args, None)
+            }
+            GitOp::WorktreeRemove { path } => {
+                let mut args: Vec<OsString> =
+                    ["worktree", "remove", "--"].map(OsString::from).into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::WorktreePrune => (plain(&["worktree", "prune"]), None),
+            GitOp::Archive { commit, dest } => {
+                let (format, folder) = archive_format(dest).unwrap_or(("zip", String::new()));
+                let mut args: Vec<OsString> = vec![
+                    "archive".into(),
+                    format!("--format={format}").into(),
+                    format!("--prefix={folder}/").into(),
+                    "-o".into(),
+                    dest.as_os_str().to_owned(),
+                    commit.to_string().into(),
+                ];
+                if folder.is_empty() {
+                    args.remove(2);
+                }
+                (args, None)
+            }
+            GitOp::FlowStart { branch, base, .. } => {
+                (plain(&["checkout", "-b", branch, base]), None)
+            }
+            // Several commands, which `run_op` runs in turn (and
+            // `command_line` lists); this is the first.
+            GitOp::FlowInit { production, .. } => (
+                plain(&["config", "--local", "gitflow.branch.master", production]),
+                None,
+            ),
+            GitOp::FlowFinish {
+                kind,
+                production,
+                development,
+                ..
+            } => {
+                let into = if kind.releases() {
+                    production
+                } else {
+                    development
+                };
+                (plain(&["checkout", into]), None)
+            }
+            // Written by `run_op` itself, as `git lfs track` would.
+            GitOp::LfsTrack { pattern } => (plain(&["lfs", "track", "--", pattern]), None),
+            GitOp::LfsUntrack { pattern } => (plain(&["lfs", "untrack", "--", pattern]), None),
+            GitOp::LfsPull => (plain(&["lfs", "pull"]), None),
+            GitOp::LfsPush { remote } => (plain(&["lfs", "push", "--all", remote]), None),
+            GitOp::LfsLock { path } => {
+                let mut args: Vec<OsString> = ["lfs", "lock", "--"].map(OsString::from).into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::LfsUnlock { path, force } => {
+                let mut args: Vec<OsString> = vec!["lfs".into(), "unlock".into()];
+                if *force {
+                    args.push("--force".into());
+                }
+                args.push("--".into());
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::SubmoduleAdd { url, path } => {
+                let mut args: Vec<OsString> =
+                    ["submodule", "add", "--progress", "--", url.as_str()]
+                        .map(OsString::from)
+                        .into();
+                args.push(path.as_os_str().to_owned());
+                (args, None)
+            }
+            GitOp::SubmoduleUpdate { paths, init } => {
+                let mut args: Vec<OsString> = vec!["submodule".into(), "update".into()];
+                args.push("--progress".into());
+                if *init {
+                    args.push("--init".into());
+                }
+                args.push("--".into());
+                args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+                (args, None)
+            }
+            GitOp::SubmoduleSync { paths } => {
+                let mut args: Vec<OsString> =
+                    ["submodule", "sync", "--"].map(OsString::from).into();
+                args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+                (args, None)
+            }
+            // The file is written by `run_op`; git only stages it.
+            GitOp::WriteResolved { path, .. } => {
+                (with_paths(&["add"], std::slice::from_ref(path)), None)
+            }
+            // The todo and the editor are set up by `run_op`.
+            GitOp::RebaseInteractive { base, .. } => {
+                (plain(&["rebase", "-i", &base.to_string()]), None)
+            }
+            // Written by `run_op` itself; git only untracks.
+            GitOp::Ignore { untrack, .. } => {
+                (with_paths(&["rm", "--cached", "-r", "-q"], untrack), None)
+            }
+            // The ids go in on stdin. No negotiation: we know exactly what
+            // we want, and the filter keeps the fetch to those objects.
+            GitOp::FetchObjects { remote, ids } => (
+                plain(&[
+                    "-c",
+                    "fetch.negotiationAlgorithm=noop",
+                    "fetch",
+                    remote,
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    "--recurse-submodules=no",
+                    "--filter=blob:none",
+                    "--stdin",
+                ]),
+                Some(
+                    ids.iter()
+                        .map(|id| format!("{id}\n"))
+                        .collect::<String>()
+                        .into_bytes(),
+                ),
+            ),
+            GitOp::RestoreFile { path, source } => {
+                let source = format!("--source={source}");
+                (
+                    with_paths(
+                        &["restore", &source, "--staged", "--worktree"],
+                        std::slice::from_ref(path),
+                    ),
+                    None,
+                )
+            }
             GitOp::Reset { target, mode } => {
                 let flag = match mode {
                     ResetMode::Soft => "--soft",
@@ -924,7 +1484,55 @@ impl GitOp {
 
     /// The command line it runs, as the command log shows it.
     pub fn command_line(&self) -> String {
-        crate::cli::command_line(&self.invocation().0)
+        match self {
+            GitOp::WriteResolved { path, .. } => format!(
+                "write {}; {}",
+                path.display(),
+                crate::cli::command_line(&self.invocation().0)
+            ),
+            GitOp::LfsTrack { pattern } => {
+                format!("append {pattern} to .gitattributes for LFS")
+            }
+            GitOp::FlowInit {
+                production,
+                development,
+            } => format!(
+                "git config gitflow.branch.master {production}; git config gitflow.branch.develop {development}; git branch {development} {production} (if missing); git checkout {development}"
+            ),
+            GitOp::FlowFinish {
+                kind,
+                branch,
+                production,
+                development,
+                tag,
+            } => crate::write::flow::steps_line(&crate::write::flow::finish_steps(
+                *kind,
+                branch,
+                production,
+                development,
+                tag.as_deref(),
+            )),
+            GitOp::CreatePatch { dest, .. } => format!(
+                "{} > {}",
+                crate::cli::command_line(&self.invocation().0),
+                dest.display()
+            ),
+            GitOp::LfsUntrack { pattern } => {
+                format!("remove {pattern} from .gitattributes")
+            }
+            GitOp::Ignore { pattern, untrack } => {
+                let append = format!("append {pattern} to .gitignore");
+                if untrack.is_empty() {
+                    append
+                } else {
+                    format!(
+                        "{append}; {}",
+                        crate::cli::command_line(&self.invocation().0)
+                    )
+                }
+            }
+            _ => crate::cli::command_line(&self.invocation().0),
+        }
     }
 }
 
@@ -954,6 +1562,34 @@ fn tool_args(
     base.extend(extra);
     args.extend(with_paths(&base, std::slice::from_ref(path)));
     args
+}
+
+/// What a patch file is made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PatchSource {
+    /// The `count` commits ending at `tip`, as mail `git am` can apply.
+    Commits { tip: Oid, count: usize },
+    /// Staged and unstaged changes to tracked files, against HEAD.
+    WorkingCopy,
+}
+
+/// Where a patch file goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PatchDestination {
+    WorkingCopy,
+    /// The working copy and the index.
+    Staged,
+    /// As commits, with `git am` (it needs mail from `format-patch`).
+    Commits,
+}
+
+/// "vendor/lib", "2 submodules" or "every submodule".
+fn submodule_names(paths: &[PathBuf]) -> String {
+    match paths {
+        [] => "every submodule".to_owned(),
+        [one] => format!("submodule {}", one.display()),
+        many => format!("{} submodules", many.len()),
+    }
 }
 
 fn with_paths(base: &[&str], paths: &[PathBuf]) -> Vec<OsString> {
@@ -1053,6 +1689,72 @@ impl Repository {
         if let GitOp::TakeSide { paths, side } = op {
             return self.take_side(paths, *side, ctx);
         }
+        if let GitOp::Ignore { pattern, untrack } = op {
+            return self.ignore(pattern, untrack, ctx);
+        }
+        if let GitOp::CreatePatch { dest, .. } = op {
+            return self.create_patch(op, dest, ctx);
+        }
+        if let GitOp::Archive { dest, .. } = op {
+            let problem = if !dest.is_absolute() {
+                Some("the archive's path must be absolute".to_owned())
+            } else if archive_format(dest).is_none() {
+                Some("save it as .zip, .tar.gz or .tar".to_owned())
+            } else {
+                None
+            };
+            if let Some(stderr) = problem {
+                return Err(GitError::Other {
+                    command: op.command_line(),
+                    stderr,
+                });
+            }
+        }
+        if let GitOp::ApplyPatchFile { file, .. } = op
+            && !file.is_absolute()
+        {
+            return Err(GitError::Other {
+                command: op.command_line(),
+                stderr: "the patch file's path must be absolute".to_owned(),
+            });
+        }
+        if let GitOp::FlowInit {
+            production,
+            development,
+        } = op
+        {
+            return self.flow_init(op, production, development, ctx);
+        }
+        if let GitOp::FlowFinish {
+            kind,
+            branch,
+            production,
+            development,
+            tag,
+        } = op
+        {
+            let steps = crate::write::flow::finish_steps(
+                *kind,
+                branch,
+                production,
+                development,
+                tag.as_deref(),
+            );
+            return self.flow_finish(op, &steps, ctx);
+        }
+        if let GitOp::LfsTrack { pattern } | GitOp::LfsUntrack { pattern } = op {
+            return self.lfs_track(op, pattern, matches!(op, GitOp::LfsTrack { .. }));
+        }
+        if let GitOp::WriteResolved { path, content } = op {
+            let workdir = self.require_workdir()?;
+            std::fs::write(workdir.join(path), content).map_err(|e| GitError::Other {
+                command: op.command_line(),
+                stderr: format!("couldn't write {}: {e}", path.display()),
+            })?;
+        }
+        if let GitOp::RebaseInteractive { steps, .. } = op {
+            return self.rebase_interactive(op, steps, ctx);
+        }
         // `fetch --all` runs a child fetch per remote and does not pass
         // `--progress` on, so it would report nothing: fetch each in turn.
         if let GitOp::Fetch {
@@ -1099,6 +1801,165 @@ impl Repository {
     /// Each file takes `side`'s version and is staged, or is removed when
     /// that side has none. A path that isn't conflicted is refused before
     /// anything changes.
+    /// `GitOp::RebaseInteractive`: back up HEAD, write the todo and the
+    /// reword messages into the git dir, and have git's sequence editor
+    /// copy the todo in place of the one it made.
+    fn rebase_interactive(
+        &self,
+        op: &GitOp,
+        steps: &[RebaseStep],
+        ctx: &OpContext,
+    ) -> Result<OpOutcome> {
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        if steps.is_empty() {
+            return Err(fail("no commits to rebase".to_owned()));
+        }
+        if steps.first().is_some_and(|s| s.action.folds()) {
+            return Err(fail(
+                "the first commit can't be squashed: there is nothing before it to fold into"
+                    .to_owned(),
+            ));
+        }
+        if steps.iter().any(|s| {
+            s.action == RebaseAction::Reword
+                && s.message.as_deref().is_none_or(|m| m.trim().is_empty())
+        }) {
+            return Err(fail("a reworded commit needs a message".to_owned()));
+        }
+        let dir = self.git_dir().join("ferris-rebase");
+        // Left from a finished rebase; an `exec` may still need them until
+        // then, so they are cleared here rather than after.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+        let message_file = |i: usize| dir.join(format!("message-{i}"));
+        for (i, step) in steps.iter().enumerate() {
+            if let Some(message) = step
+                .message
+                .as_ref()
+                .filter(|_| step.action == RebaseAction::Reword)
+            {
+                std::fs::write(message_file(i), message)
+                    .map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+            }
+        }
+        let todo = dir.join("todo");
+        std::fs::write(&todo, rebase_todo(steps, message_file))
+            .map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+
+        let backup = self.cli.run_with(
+            Request::new([
+                "update-ref",
+                "-m",
+                "ferris-git: before interactive rebase",
+                BEFORE_REBASE_REF,
+                "HEAD",
+            ])
+            .cancel(&ctx.cancel),
+        )?;
+        if !backup.success() {
+            return Err(classify(&backup));
+        }
+        let (args, _) = op.invocation();
+        let editor = format!("cp {}", shell_quote(&todo.to_string_lossy()));
+        let out = self.cli.run_with(
+            Request::new(args)
+                .cancel(&ctx.cancel)
+                .env("GIT_SEQUENCE_EDITOR", editor),
+        )?;
+        if !out.success() {
+            return Err(classify(&out));
+        }
+        Ok(OpOutcome {
+            stdout: out.stdout_str(),
+            command_line: out.command_line,
+            stderr: out.stderr,
+            duration: out.duration,
+        })
+    }
+
+    /// `GitOp::Ignore`: the line goes in first, so a failed untrack leaves
+    /// the file ignored-but-tracked (still safe) rather than untracked and
+    /// about to be committed as deleted without the ignore.
+    fn ignore(&self, pattern: &str, untrack: &[PathBuf], ctx: &OpContext) -> Result<OpOutcome> {
+        let started = std::time::Instant::now();
+        let op = GitOp::Ignore {
+            pattern: pattern.to_owned(),
+            untrack: untrack.to_vec(),
+        };
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        let pattern = pattern.trim();
+        if pattern.is_empty() || pattern.contains('\n') {
+            return Err(fail("the pattern must be one line".to_owned()));
+        }
+        let workdir = self
+            .workdir()
+            .ok_or_else(|| fail("a bare repository has no working tree".to_owned()))?;
+        let file = workdir.join(".gitignore");
+        let mut text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(fail(format!("couldn't read .gitignore: {e}"))),
+        };
+        if !text.lines().any(|line| line.trim_end() == pattern) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(pattern);
+            text.push('\n');
+            std::fs::write(&file, text)
+                .map_err(|e| fail(format!("couldn't write .gitignore: {e}")))?;
+        }
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        if !untrack.is_empty() {
+            let (args, _) = op.invocation();
+            let out = self.cli.run_with(Request::new(args).cancel(&ctx.cancel))?;
+            if !out.success() {
+                return Err(classify(&out));
+            }
+            stdout = out.stdout_str();
+            stderr = out.stderr;
+        }
+        Ok(OpOutcome {
+            command_line: op.command_line(),
+            stdout,
+            stderr,
+            duration: started.elapsed(),
+        })
+    }
+
+    fn create_patch(&self, op: &GitOp, dest: &Path, ctx: &OpContext) -> Result<OpOutcome> {
+        let started = std::time::Instant::now();
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        if !dest.is_absolute() {
+            return Err(fail("the patch file's path must be absolute".to_owned()));
+        }
+        let (args, _) = op.invocation();
+        let out = self.cli.run_with(Request::new(args).cancel(&ctx.cancel))?;
+        if !out.success() {
+            return Err(classify(&out));
+        }
+        if out.stdout.is_empty() {
+            return Err(fail("there are no changes to put in a patch".to_owned()));
+        }
+        std::fs::write(dest, &out.stdout)
+            .map_err(|e| fail(format!("couldn't write {}: {e}", dest.display())))?;
+        Ok(OpOutcome {
+            command_line: op.command_line(),
+            stdout: String::new(),
+            stderr: out.stderr,
+            duration: started.elapsed(),
+        })
+    }
+
     fn take_side(
         &self,
         paths: &[PathBuf],
@@ -1172,17 +2033,38 @@ impl Repository {
     }
 }
 
+/// `git archive`'s format for `dest`'s extension, and the folder the files
+/// go in (the file's name without it); `None` for another extension.
+fn archive_format(dest: &Path) -> Option<(&'static str, String)> {
+    let name = dest.file_name()?.to_str()?;
+    let lower = name.to_ascii_lowercase();
+    let (format, ext) = [
+        ("tar.gz", ".tar.gz"),
+        ("tgz", ".tgz"),
+        ("zip", ".zip"),
+        ("tar", ".tar"),
+    ]
+    .into_iter()
+    .find(|(_, ext)| lower.ends_with(ext))?;
+    let folder = name[..name.len() - ext.len()].to_owned();
+    Some((format, folder))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
 
-    use ferris_core::{ApplyTarget, ExternalTool, GitError, Oid, Patch, RepoState};
+    use ferris_core::{
+        ApplyTarget, ExternalTool, FlowConfig, FlowKind, GitError, IdentityKey, Oid, Patch,
+        RepoState,
+    };
 
     use super::{
-        CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode, ResetMode, Sequence,
-        SequencerAction, StashRef,
+        BEFORE_REBASE_REF, CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode,
+        RebaseAction, RebaseStep, ResetMode, Sequence, SequencerAction, StashRef, ToolChange,
     };
+    use super::{PatchDestination, PatchSource};
     use crate::{GitEnv, Repository};
 
     fn apply(target: ApplyTarget) -> GitOp {
@@ -1380,8 +2262,135 @@ mod tests {
             },
             GitOp::DiffTool {
                 path: "a.txt".into(),
-                staged: true,
+                change: ToolChange::Staged,
                 tool: ExternalTool::VsCode,
+            },
+            GitOp::RestoreFile {
+                path: "a.txt".into(),
+                source: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+            },
+            GitOp::Rebase {
+                onto: "main".into(),
+            },
+            GitOp::SetIdentity {
+                key: IdentityKey::Email,
+                value: Some("ada@example.com".into()),
+            },
+            GitOp::WriteResolved {
+                path: "src/a.rs".into(),
+                content: "x\n".into(),
+            },
+            GitOp::CreatePatch {
+                source: PatchSource::Commits {
+                    tip: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+                    count: 1,
+                },
+                dest: "/tmp/fix.patch".into(),
+            },
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: "/tmp/wip.patch".into(),
+            },
+            GitOp::ApplyPatchFile {
+                file: "/tmp/fix.patch".into(),
+                to: PatchDestination::Commits,
+            },
+            GitOp::ApplyPatchFile {
+                file: "/tmp/wip.patch".into(),
+                to: PatchDestination::Staged,
+            },
+            GitOp::WorktreeAdd {
+                path: "/src/app-topic".into(),
+                branch: "topic".into(),
+                new_branch: true,
+            },
+            GitOp::WorktreeAdd {
+                path: "/src/app-old".into(),
+                branch: "old".into(),
+                new_branch: false,
+            },
+            GitOp::WorktreeRemove {
+                path: "/src/app-old".into(),
+            },
+            GitOp::WorktreePrune,
+            GitOp::Archive {
+                commit: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+                dest: "/tmp/proj-1.0.tar.gz".into(),
+            },
+            GitOp::FlowInit {
+                production: "main".into(),
+                development: "develop".into(),
+            },
+            GitOp::FlowStart {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                base: "develop".into(),
+            },
+            GitOp::FlowFinish {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                production: "main".into(),
+                development: "develop".into(),
+                tag: None,
+            },
+            GitOp::FlowFinish {
+                kind: FlowKind::Hotfix,
+                branch: "hotfix/1.0.1".into(),
+                production: "main".into(),
+                development: "develop".into(),
+                tag: Some("v1.0.1".into()),
+            },
+            GitOp::LfsTrack {
+                pattern: "*.psd".into(),
+            },
+            GitOp::LfsUntrack {
+                pattern: "*.psd".into(),
+            },
+            GitOp::LfsPull,
+            GitOp::LfsPush {
+                remote: "origin".into(),
+            },
+            GitOp::LfsLock {
+                path: "art/hero.psd".into(),
+            },
+            GitOp::LfsUnlock {
+                path: "art/hero.psd".into(),
+                force: true,
+            },
+            GitOp::SubmoduleAdd {
+                url: "https://github.com/org/lib.git".into(),
+                path: "vendor/lib".into(),
+            },
+            GitOp::SubmoduleUpdate {
+                paths: vec![],
+                init: true,
+            },
+            GitOp::SubmoduleUpdate {
+                paths: vec!["vendor/lib".into()],
+                init: false,
+            },
+            GitOp::SubmoduleSync {
+                paths: vec!["a".into(), "b".into()],
+            },
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: None,
+            },
+            GitOp::RebaseInteractive {
+                base: Oid::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
+                steps: vec![],
+            },
+            GitOp::Ignore {
+                pattern: "*.log".into(),
+                untrack: vec![],
+            },
+            GitOp::Ignore {
+                pattern: "/build/".into(),
+                untrack: vec!["build/out.o".into()],
+            },
+            GitOp::FetchObjects {
+                remote: "origin".into(),
+                ids: vec![Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap()],
             },
             GitOp::Reset {
                 target: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
@@ -1627,7 +2636,7 @@ done
         for (tool, want) in cases {
             let op = GitOp::DiffTool {
                 path: "file1.txt".into(),
-                staged: false,
+                change: ToolChange::Unstaged,
                 tool: tool.clone(),
             };
             repo.run_op(&op, &OpContext::default()).unwrap();
@@ -1636,13 +2645,34 @@ done
         // Staged changes compare HEAD with the index.
         let op = GitOp::DiffTool {
             path: "file1.txt".into(),
-            staged: true,
+            change: ToolChange::Staged,
             tool: ExternalTool::VsCode,
         };
         repo.run_op(&op, &OpContext::default()).unwrap();
         assert_eq!(
             calls(&bin),
             "tool code\narg --wait\narg --diff\nfile content 1\nfile staged"
+        );
+        // A commit's change: its first parent's version against its own.
+        let before_text = fx.git(&["show", "HEAD:file2.txt"]);
+        std::fs::write(fx.path().join("file2.txt"), "changed\n").unwrap();
+        fx.git(&["commit", "-q", "-m", "change file2", "--", "file2.txt"]);
+        let id = fx.git(&["rev-parse", "HEAD"]);
+        assert!(!before_text.is_empty());
+        let first_line = |rev: String| {
+            let text = fx.git(&["show", &format!("{rev}:file2.txt")]);
+            text.lines().next().unwrap_or_default().to_owned()
+        };
+        let (before, after) = (first_line(format!("{id}^")), first_line(id.clone()));
+        let op = GitOp::DiffTool {
+            path: "file2.txt".into(),
+            change: ToolChange::Commit(Oid::from_hex(id.as_bytes()).unwrap()),
+            tool: ExternalTool::VsCode,
+        };
+        repo.run_op(&op, &OpContext::default()).unwrap();
+        assert_eq!(
+            calls(&bin),
+            format!("tool code\narg --wait\narg --diff\nfile {before}\nfile {after}")
         );
         assert_eq!(
             fx.git(&["status", "--porcelain"]),
@@ -2131,6 +3161,211 @@ done
         )
         .unwrap();
         assert_eq!(rev(&fx, "from-second"), rev(&fx, "HEAD~1"));
+    }
+
+    #[test]
+    fn rebase_onto_replays_commits_and_abort_restores() {
+        let fx = ferris_testutil::fixture("linear");
+        let main = fx.git(&["branch", "--show-current"]);
+        let commit = |file: &str, body: &str| {
+            std::fs::write(fx.path().join(file), body).unwrap();
+            fx.git(&["add", file]);
+            fx.git(&["commit", "-qm", file]);
+        };
+        fx.git(&["checkout", "-qb", "topic"]);
+        commit("topic.txt", "topic\n");
+        fx.git(&["checkout", "-q", &main]);
+        commit("main.txt", "main\n");
+        fx.git(&["checkout", "-q", "topic"]);
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+
+        repo.run_op(&GitOp::Rebase { onto: main.clone() }, &ctx)
+            .unwrap();
+        assert_eq!(
+            fx.git(&["rev-parse", "HEAD~1"]),
+            fx.git(&["rev-parse", &main])
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%s"]), "topic.txt");
+
+        // A conflict stops it part way, as a conflict; abort goes back.
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        fx.git(&["checkout", "-q", &main]);
+        commit("topic.txt", "main's version\n");
+        fx.git(&["checkout", "-q", "topic"]);
+        let err = repo
+            .run_op(&GitOp::Rebase { onto: main.clone() }, &ctx)
+            .unwrap_err();
+        assert!(matches!(err, GitError::Conflict { .. }), "{err:?}");
+        assert_eq!(Sequence::of(repo.state().unwrap()), Some(Sequence::Rebase));
+        repo.run_op(
+            &GitOp::Sequencer {
+                sequence: Sequence::Rebase,
+                action: SequencerAction::Abort,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before, "abort restores");
+
+        // A name that would be read as an option is refused.
+        assert!(
+            repo.run_op(
+                &GitOp::Rebase {
+                    onto: "--root".into()
+                },
+                &ctx
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn interactive_rebase_reorders_rewords_folds_and_can_be_undone() {
+        let fx = ferris_testutil::fixture("linear");
+        let base = fx.git(&["rev-parse", "HEAD"]);
+        let commit = |file: &str| {
+            std::fs::write(fx.path().join(file), format!("{file}\n")).unwrap();
+            fx.git(&["add", file]);
+            fx.git(&["commit", "-qm", file]);
+            Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap()
+        };
+        let (one, two, three, four) = (
+            commit("one.txt"),
+            commit("two.txt"),
+            commit("three.txt"),
+            commit("four.txt"),
+        );
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+        let step = |action, id, message: Option<&str>| RebaseStep {
+            action,
+            id,
+            message: message.map(str::to_owned),
+        };
+        let base_id = Oid::from_hex(base.as_bytes()).unwrap();
+        // A message with a quote and a # line, to check the file is taken as is.
+        repo.run_op(
+            &GitOp::RebaseInteractive {
+                base: base_id,
+                steps: vec![
+                    step(RebaseAction::Pick, three, None),
+                    step(RebaseAction::Reword, one, Some("One's new message\n\nBody")),
+                    step(RebaseAction::Fixup, two, None),
+                    step(RebaseAction::Drop, four, None),
+                ],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fx.git(&["log", "--format=%s", &format!("{base}..HEAD")]),
+            "One's new message\nthree.txt"
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%b"]), "Body");
+        assert_eq!(
+            fx.git(&["show", "--format=", "--name-only", "HEAD"]),
+            "one.txt\ntwo.txt",
+            "two folded into one"
+        );
+        assert!(!fx.path().join("four.txt").exists(), "dropped");
+        assert_eq!(Sequence::of(repo.state().unwrap()), None);
+
+        // The backup ref keeps where it was; resetting to it undoes it all.
+        assert_eq!(fx.git(&["rev-parse", BEFORE_REBASE_REF]), before);
+        fx.git(&["reset", "-q", "--hard", BEFORE_REBASE_REF]);
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+
+        // Edit stops part way; abort goes back.
+        repo.run_op(
+            &GitOp::RebaseInteractive {
+                base: base_id,
+                steps: vec![
+                    step(RebaseAction::Edit, one, None),
+                    step(RebaseAction::Pick, two, None),
+                ],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(Sequence::of(repo.state().unwrap()), Some(Sequence::Rebase));
+        repo.run_op(
+            &GitOp::Sequencer {
+                sequence: Sequence::Rebase,
+                action: SequencerAction::Abort,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+
+        // Plans git would refuse are refused before it starts.
+        for steps in [
+            vec![step(RebaseAction::Squash, one, None)],
+            vec![step(RebaseAction::Reword, one, Some("  "))],
+            vec![],
+        ] {
+            let op = GitOp::RebaseInteractive {
+                base: base_id,
+                steps,
+            };
+            assert!(repo.run_op(&op, &ctx).is_err(), "{op:?}");
+        }
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+    }
+
+    #[test]
+    fn ignore_appends_once_and_untracks_a_tracked_file() {
+        let fx = ferris_testutil::fixture("linear");
+        // No final newline: the pattern must still go on its own line.
+        std::fs::write(fx.path().join(".gitignore"), "target").unwrap();
+        std::fs::write(fx.path().join("debug.log"), "x\n").unwrap();
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+        let ignore = |pattern: &str, untrack: Vec<PathBuf>| {
+            repo.run_op(
+                &GitOp::Ignore {
+                    pattern: pattern.into(),
+                    untrack,
+                },
+                &ctx,
+            )
+            .unwrap()
+        };
+        ignore("*.log", vec![]);
+        ignore("*.log", vec![]);
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join(".gitignore")).unwrap(),
+            "target\n*.log\n",
+            "added once, on its own line"
+        );
+        assert_eq!(fx.git(&["check-ignore", "debug.log"]), "debug.log");
+
+        // A tracked file: ignored and out of the index, still on disk.
+        let out = ignore("/file1.txt", vec!["file1.txt".into()]);
+        assert!(
+            out.command_line
+                .starts_with("append /file1.txt to .gitignore; git")
+        );
+        assert_eq!(fx.git(&["ls-files", "--", "file1.txt"]), "");
+        assert!(fx.path().join("file1.txt").exists());
+        assert_eq!(
+            fx.git(&["status", "--porcelain", "--", "file1.txt"]),
+            "D  file1.txt"
+        );
+        // Recovery: put it back in the index and take the line out.
+        fx.git(&["reset", "-q", "--", "file1.txt"]);
+        assert_eq!(fx.git(&["status", "--porcelain", "--", "file1.txt"]), "");
+
+        let bad = repo.run_op(
+            &GitOp::Ignore {
+                pattern: "a\nb".into(),
+                untrack: vec![],
+            },
+            &ctx,
+        );
+        assert!(bad.is_err(), "one line only");
     }
 
     #[test]
@@ -3063,6 +4298,462 @@ done
     }
 
     #[test]
+    fn git_flow_starts_and_finishes_branches_as_git_flow_does() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let main = fx.git(&["branch", "--show-current"]);
+        assert_eq!(repo.flow_config().unwrap(), None, "not set up");
+        run(
+            &repo,
+            GitOp::FlowInit {
+                production: main.clone(),
+                development: "develop".into(),
+            },
+        );
+        let config = repo.flow_config().unwrap().unwrap();
+        assert_eq!(config, FlowConfig::new(&main, "develop"));
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+
+        // A feature: started from develop, merged back with a merge commit.
+        run(
+            &repo,
+            GitOp::FlowStart {
+                kind: FlowKind::Feature,
+                branch: "feature/login".into(),
+                base: "develop".into(),
+            },
+        );
+        std::fs::write(fx.path().join("login.txt"), "login\n").unwrap();
+        fx.git(&["add", "login.txt"]);
+        fx.git(&["commit", "-q", "-m", "Add login"]);
+        let finish = |kind: FlowKind, branch: &str, tag: Option<&str>| GitOp::FlowFinish {
+            kind,
+            branch: branch.into(),
+            production: main.clone(),
+            development: "develop".into(),
+            tag: tag.map(str::to_owned),
+        };
+        // Refused over uncommitted changes, before anything moves.
+        std::fs::write(fx.path().join("login.txt"), "edited\n").unwrap();
+        let err = repo
+            .run_op(
+                &finish(FlowKind::Feature, "feature/login", None),
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(matches!(err, GitError::DirtyWorktree { .. }), "{err:?}");
+        assert_eq!(fx.git(&["branch", "--show-current"]), "feature/login");
+        fx.git(&["checkout", "-q", "--", "login.txt"]);
+        run(&repo, finish(FlowKind::Feature, "feature/login", None));
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+        assert_eq!(
+            fx.git(&["log", "-1", "--format=%p"]).split(' ').count(),
+            2,
+            "merge commit"
+        );
+        assert_eq!(fx.git(&["branch", "--list", "feature/login"]), "");
+
+        // A release: into production and develop, tagged, then deleted.
+        run(
+            &repo,
+            GitOp::FlowStart {
+                kind: FlowKind::Release,
+                branch: "release/1.0".into(),
+                base: "develop".into(),
+            },
+        );
+        std::fs::write(fx.path().join("VERSION"), "1.0\n").unwrap();
+        fx.git(&["add", "VERSION"]);
+        fx.git(&["commit", "-q", "-m", "Bump to 1.0"]);
+        run(
+            &repo,
+            finish(FlowKind::Release, "release/1.0", Some("v1.0")),
+        );
+        assert_eq!(fx.git(&["branch", "--show-current"]), "develop");
+        assert_eq!(fx.git(&["show", &format!("{main}:VERSION")]), "1.0");
+        assert_eq!(fx.git(&["show", "develop:VERSION"]), "1.0");
+        assert_eq!(fx.git(&["show", "develop:login.txt"]), "login");
+        assert_eq!(fx.git(&["cat-file", "-t", "v1.0"]), "tag", "annotated");
+        assert_eq!(
+            fx.git(&["rev-parse", "v1.0^{commit}"]),
+            fx.git(&["rev-parse", &main])
+        );
+        assert_eq!(fx.git(&["branch", "--list", "release/1.0"]), "");
+    }
+
+    #[test]
+    fn worktrees_are_added_listed_removed_and_pruned() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let main = fx.git(&["branch", "--show-current"]);
+        fx.git(&["branch", "old"]);
+        let (new_tree, old_tree) = (dir.path().join("new"), dir.path().join("old tree"));
+        run(
+            &repo,
+            GitOp::WorktreeAdd {
+                path: new_tree.clone(),
+                branch: "topic".into(),
+                new_branch: true,
+            },
+        );
+        run(
+            &repo,
+            GitOp::WorktreeAdd {
+                path: old_tree.clone(),
+                branch: "old".into(),
+                new_branch: false,
+            },
+        );
+        let list = repo.worktrees().unwrap();
+        let branches: Vec<_> = list
+            .iter()
+            .map(|w| w.branch.clone().unwrap_or_default())
+            .collect();
+        assert_eq!(branches, [main.as_str(), "topic", "old"]);
+        assert!(list[0].is_main && list[0].is_current);
+        assert!(!list[1].is_current);
+        assert!(new_tree.join("file1.txt").exists());
+
+        // Changes in it: refused, and the file is still there.
+        std::fs::write(new_tree.join("wip.txt"), "wip\n").unwrap();
+        let err = repo
+            .run_op(
+                &GitOp::WorktreeRemove {
+                    path: new_tree.clone(),
+                },
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(!matches!(err, GitError::Cancelled), "{err:?}");
+        assert!(new_tree.join("wip.txt").exists());
+        std::fs::remove_file(new_tree.join("wip.txt")).unwrap();
+        run(
+            &repo,
+            GitOp::WorktreeRemove {
+                path: new_tree.clone(),
+            },
+        );
+        assert!(!new_tree.exists());
+        assert_eq!(
+            fx.git(&["rev-parse", "--verify", "topic"]).len(),
+            40,
+            "branch kept"
+        );
+
+        // A folder deleted by hand is pruned.
+        std::fs::remove_dir_all(&old_tree).unwrap();
+        assert!(repo.worktrees().unwrap()[1].prunable);
+        run(&repo, GitOp::WorktreePrune);
+        assert_eq!(repo.worktrees().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn archives_hold_a_commits_files_in_a_folder() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let head = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let tgz = dir.path().join("proj-1.0.tar.gz");
+        run(
+            &repo,
+            GitOp::Archive {
+                commit: head,
+                dest: tgz.clone(),
+            },
+        );
+        let listed = std::process::Command::new("tar")
+            .arg("-tzf")
+            .arg(&tgz)
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&listed.stdout);
+        assert!(
+            listed.lines().any(|l| l == "proj-1.0/file1.txt"),
+            "{listed}"
+        );
+        let zip = dir.path().join("Proj.ZIP");
+        run(
+            &repo,
+            GitOp::Archive {
+                commit: head,
+                dest: zip.clone(),
+            },
+        );
+        assert_eq!(&std::fs::read(&zip).unwrap()[..2], b"PK");
+        let err = repo
+            .run_op(
+                &GitOp::Archive {
+                    commit: head,
+                    dest: dir.path().join("proj.rar"),
+                },
+                &OpContext::default(),
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains(".zip, .tar.gz or .tar"), "{err}");
+        assert!(!dir.path().join("proj.rar").exists());
+    }
+
+    #[test]
+    fn patches_are_made_and_applied_each_way() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let dir = ferris_testutil::TempDir::new().unwrap();
+        let tip = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+        let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+
+        // A commit as mail, applied back as a commit by `git am`.
+        let mail = dir.path().join("commit.patch");
+        run(
+            &repo,
+            GitOp::CreatePatch {
+                source: PatchSource::Commits { tip, count: 1 },
+                dest: mail.clone(),
+            },
+        );
+        let text = std::fs::read_to_string(&mail).unwrap();
+        assert!(text.starts_with("From ") && text.contains("Subject: [PATCH] Commit 5"));
+        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: mail.clone(),
+                to: PatchDestination::Commits,
+            },
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%s"]), "Commit 5");
+        assert_eq!(fx.git(&["rev-parse", "HEAD^{tree}"]), tree);
+
+        // Uncommitted changes as a diff, applied to the working copy, then
+        // undone with the same patch in reverse.
+        std::fs::write(fx.path().join("file1.txt"), "changed\n").unwrap();
+        let wip = dir.path().join("wip.patch");
+        run(
+            &repo,
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: wip.clone(),
+            },
+        );
+        fx.git(&["checkout", "-q", "--", "file1.txt"]);
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: wip.clone(),
+                to: PatchDestination::WorkingCopy,
+            },
+        );
+        assert_eq!(fx.git(&["status", "--porcelain"]), " M file1.txt");
+        fx.git(&["apply", "-R", wip.to_str().unwrap()]);
+        assert_eq!(fx.git(&["status", "--porcelain"]), "", "recoverable");
+        run(
+            &repo,
+            GitOp::ApplyPatchFile {
+                file: wip.clone(),
+                to: PatchDestination::Staged,
+            },
+        );
+        assert_eq!(fx.git(&["status", "--porcelain"]), "M  file1.txt");
+        fx.git(&["reset", "-q", "--hard"]);
+
+        // Nothing to save, and relative paths, are refused.
+        let empty = repo.run_op(
+            &GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: dir.path().join("none.patch"),
+            },
+            &OpContext::default(),
+        );
+        assert!(empty.is_err());
+        assert!(!dir.path().join("none.patch").exists());
+        for op in [
+            GitOp::CreatePatch {
+                source: PatchSource::WorkingCopy,
+                dest: "rel.patch".into(),
+            },
+            GitOp::ApplyPatchFile {
+                file: "rel.patch".into(),
+                to: PatchDestination::WorkingCopy,
+            },
+        ] {
+            assert!(repo.run_op(&op, &OpContext::default()).is_err(), "{op:?}");
+        }
+
+        // A mail that conflicts stops `git am` part way; abort restores HEAD.
+        fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
+        std::fs::write(fx.path().join("file5.txt"), "other\n").unwrap();
+        fx.git(&["add", "file5.txt"]);
+        fx.git(&["commit", "-q", "-m", "Other file5"]);
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        let stopped = repo.run_op(
+            &GitOp::ApplyPatchFile {
+                file: mail,
+                to: PatchDestination::Commits,
+            },
+            &OpContext::default(),
+        );
+        assert!(stopped.is_err());
+        assert_eq!(repo.state().unwrap(), RepoState::ApplyingMailbox);
+        run(
+            &repo,
+            GitOp::Sequencer {
+                sequence: super::Sequence::Mailbox,
+                action: super::SequencerAction::Abort,
+            },
+        );
+        assert_eq!(repo.state().unwrap(), RepoState::Clean);
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+    }
+
+    #[test]
+    fn submodules_initialize_update_sync_and_add() {
+        use ferris_core::SubmoduleState::*;
+        let fx = ferris_testutil::fixture("submodule");
+        // git refuses file:// submodule clones unless told.
+        fx.git(&["config", "protocol.file.allow", "always"]);
+        let repo = open(&fx);
+        let states = || -> Vec<(String, ferris_core::SubmoduleState)> {
+            repo.submodules()
+                .unwrap()
+                .into_iter()
+                .map(|s| (s.path.display().to_string(), s.state))
+                .collect()
+        };
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+
+        // Init clones a submodule that isn't here.
+        fx.git(&["submodule", "deinit", "-q", "-f", "vendor/lib"]);
+        assert_eq!(states(), [("vendor/lib".into(), NotInitialized)]);
+        run(
+            &repo,
+            GitOp::SubmoduleUpdate {
+                paths: vec![],
+                init: true,
+            },
+        );
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+        assert!(fx.path().join("vendor/lib/lib.txt").exists());
+
+        // Update brings a moved checkout back to the recorded commit; the
+        // commit it was on stays in the submodule's reflog.
+        let sub = |args: &[&str]| {
+            let mut all = vec!["-C", "vendor/lib"];
+            all.extend_from_slice(args);
+            fx.git(&all)
+        };
+        let recorded = sub(&["rev-parse", "HEAD"]);
+        sub(&["checkout", "-q", "main"]);
+        let moved_to = sub(&["rev-parse", "HEAD"]);
+        assert_eq!(states(), [("vendor/lib".into(), Moved)]);
+        run(
+            &repo,
+            GitOp::SubmoduleUpdate {
+                paths: vec!["vendor/lib".into()],
+                init: false,
+            },
+        );
+        assert_eq!(states(), [("vendor/lib".into(), UpToDate)]);
+        assert_eq!(sub(&["rev-parse", "HEAD"]), recorded);
+        assert_eq!(sub(&["rev-parse", "HEAD@{1}"]), moved_to, "recoverable");
+
+        // Sync copies a changed .gitmodules URL into the config.
+        let url = "https://example.com/lib.git";
+        fx.git(&[
+            "config",
+            "-f",
+            ".gitmodules",
+            "submodule.vendor/lib.url",
+            url,
+        ]);
+        run(
+            &repo,
+            GitOp::SubmoduleSync {
+                paths: vec!["vendor/lib".into()],
+            },
+        );
+        assert_eq!(fx.git(&["config", "submodule.vendor/lib.url"]), url);
+        fx.git(&["checkout", "-q", "--", ".gitmodules"]);
+
+        // Add clones a new one, staged with its .gitmodules entry. git
+        // refuses a file:// clone for a new submodule however the repo is
+        // configured, so this git allows it on its command line.
+        let wrapper = fx.path().join(".fixture-home/git-allow-file");
+        let mut env = GitEnv::detect().unwrap();
+        std::fs::write(
+            &wrapper,
+            format!(
+                "#!/bin/sh\nexec '{}' -c protocol.file.allow=always \"$@\"\n",
+                env.git.display()
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        env.git = wrapper;
+        let repo = Repository::open(fx.path(), &env).unwrap();
+        run(
+            &repo,
+            GitOp::SubmoduleAdd {
+                url: "./.fixture-home/lib.git".into(),
+                path: "vendor/lib2".into(),
+            },
+        );
+        assert_eq!(
+            states(),
+            [
+                ("vendor/lib".into(), UpToDate),
+                ("vendor/lib2".into(), UpToDate)
+            ]
+        );
+        let staged = fx.git(&["diff", "--cached", "--name-only"]);
+        assert_eq!(staged, ".gitmodules\nvendor/lib2");
+        // An option-looking URL is a URL, not an option.
+        assert!(
+            repo.run_op(
+                &GitOp::SubmoduleAdd {
+                    url: "--help".into(),
+                    path: "x".into(),
+                },
+                &OpContext::default()
+            )
+            .is_err()
+        );
+        assert!(!fx.path().join("x").exists());
+    }
+
+    #[test]
+    fn identity_is_set_and_cleared_per_repository() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let local = |k: &str| fx.git(&["config", "--local", "--default", "", "--get", k]);
+        run(
+            &repo,
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: Some("-Ada Lovelace".into()),
+            },
+        );
+        assert_eq!(
+            local("user.name"),
+            "-Ada Lovelace",
+            "a leading dash is a value"
+        );
+        let settings = repo.repo_settings().unwrap();
+        assert_eq!(settings.name.as_deref(), Some("-Ada Lovelace"));
+        run(
+            &repo,
+            GitOp::SetIdentity {
+                key: IdentityKey::Name,
+                value: None,
+            },
+        );
+        assert_eq!(local("user.name"), "");
+        assert_eq!(repo.repo_settings().unwrap().name, None);
+    }
+
+    #[test]
     fn remotes_are_added_repointed_and_removed() {
         let fx = ferris_testutil::fixture("linear");
         let repo = open(&fx);
@@ -3078,6 +4769,19 @@ done
             remotes(),
             "upstream\tgit@github.com:org/repo.git (fetch)\nupstream\tgit@github.com:org/repo.git (push)"
         );
+        // A dotted name too: the settings read splits the key correctly.
+        fx.git(&["remote", "add", "my.fork", "https://example.com/r.git"]);
+        assert_eq!(
+            repo.repo_settings().unwrap().remotes,
+            [
+                (
+                    "upstream".to_owned(),
+                    "git@github.com:org/repo.git".to_owned()
+                ),
+                ("my.fork".to_owned(), "https://example.com/r.git".to_owned()),
+            ]
+        );
+        fx.git(&["remote", "remove", "my.fork"]);
         run(
             &repo,
             GitOp::SetRemoteUrl {

@@ -1991,6 +1991,7 @@ dependencies = [
  "ferris-testutil",
  "gpui-kit",
  "image",
+ "regex",
  "serde",
  "serde_json",
  "syntect",
@@ -2029,6 +2030,8 @@ dependencies = [
  "gix",
  "insta",
  "proptest",
+ "serde",
+ "serde_json",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -2053,6 +2056,7 @@ dependencies = [
  "ferris-testutil",
  "notify",
  "parking_lot 0.12.5",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
 ]

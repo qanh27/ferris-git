@@ -1,6 +1,14 @@
+pub mod blame;
 pub mod commit;
+pub mod conflict_merge;
 pub mod diff;
+pub mod file_log;
 pub mod log;
+pub(crate) mod promisor;
+pub mod rebase_plan;
 pub mod refs;
+pub mod search;
 pub mod state;
 pub mod status;
+pub mod submodules;
+pub mod worktrees;

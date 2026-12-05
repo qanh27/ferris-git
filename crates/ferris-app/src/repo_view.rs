@@ -21,29 +21,38 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::actions::{ShowFileStatus, ShowHistory, ToggleCommandLog};
+use gpui_kit::base::input::{InputEvent, InputState};
+
+use crate::actions::{
+    JumpToCommit, ShowFileStatus, ShowHistory, ShowRepoSettings, ToggleCommandLog,
+};
 use crate::assets::icon;
-use crate::command_log::{CommandLogEvent, CommandLogView, details, details_text};
-use crate::commit_form::CommitTarget;
-use crate::commit_menu;
-use crate::confirm::{ConfirmDialog, ConfirmEvent};
-use crate::controls::{checkbox, segment};
-use crate::details;
-use crate::diff_view::DiffView;
-use crate::discarded;
-use crate::file_status::{FileStatusEvent, FileStatusView};
+use crate::dialogs::confirm::{ConfirmDialog, ConfirmEvent};
+use crate::dialogs::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
+use crate::dialogs::rebase_dialog::{RebaseDialog, RebaseDialogEvent};
+use crate::dialogs::sign_in::Asker;
 use crate::fonts;
 use crate::format::{now_secs, relative_date, thousands};
-use crate::graph::{self, Station};
-use crate::job_progress::{self, job_progress};
-use crate::op_banner;
-use crate::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
-use crate::side_menu;
-use crate::sidebar::{self, Swatch};
-use crate::sign_in::Asker;
+use crate::menus::commit_menu;
+use crate::menus::side_menu;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::toolbar::{self, Command, RepoFacts};
-use crate::virtual_list::{ListEvent, RowRenderer, VirtualList};
+use crate::views::blame_view::{BlameEvent, BlameView};
+use crate::views::command_log::{CommandLogEvent, CommandLogView, details, details_text};
+use crate::views::commit_form::CommitTarget;
+use crate::views::details;
+use crate::views::diff_view::DiffView;
+use crate::views::discarded;
+use crate::views::file_history::{FileHistoryEvent, FileHistoryView};
+use crate::views::file_status::{FileStatusEvent, FileStatusView};
+use crate::views::graph::{self, Station};
+use crate::views::repo_settings::{RepoSettingsEvent, RepoSettingsView};
+use crate::views::search_view::{SearchEvent, SearchView};
+use crate::views::sidebar::{self, Swatch};
+use crate::views::toolbar::{self, Command, RepoFacts};
+use crate::widgets::controls::{checkbox, segment};
+use crate::widgets::job_progress::{self, job_progress};
+use crate::widgets::op_banner;
+use crate::widgets::virtual_list::{ListEvent, RowRenderer, VirtualList};
 
 mod history_rows;
 mod panes;
@@ -63,6 +72,8 @@ pub enum RepoViewEvent {
     Committed(String),
     /// A backup was put back; it leaves "Recently discarded".
     Restored(Backup),
+    /// This repository's issue-tracker link rules changed.
+    IssueLinks(Vec<crate::issue_links::IssueLink>),
 }
 
 impl EventEmitter<RepoViewEvent> for RepoView {}
@@ -73,6 +84,14 @@ pub enum Screen {
     FileStatus,
     History,
     Discarded,
+    /// One file's commits (Log Selected…).
+    FileHistory,
+    /// Who last changed each line of a file (Annotate Selected…).
+    Blame,
+    /// Commits matching a message, author, id, path or content.
+    Search,
+    /// Remotes, identity and the config file.
+    Settings,
 }
 
 pub struct RepoView {
@@ -89,6 +108,16 @@ pub struct RepoView {
     /// The open toolbar dialog (Pull, Push, New branch, Stash), and whether
     /// it still needs focus.
     op_dialog: Option<(Entity<OpDialog>, bool, Subscription)>,
+    /// The interactive rebase dialog; `bool` as for `op_dialog`.
+    rebase_dialog: Option<(Entity<RebaseDialog>, bool, Subscription)>,
+    /// Reading the commits for it; replacing it cancels an older read.
+    rebase_loading: Task<()>,
+    /// History's Jump field; made on first render (it needs the window).
+    jump: Option<(Entity<InputState>, Subscription)>,
+    /// Focus the Jump field on the next render.
+    jump_focus: bool,
+    jumping: Task<()>,
+    repo_settings: Option<(Entity<RepoSettingsView>, Subscription)>,
     /// Focus the commit form's Summary when File Status shows.
     focus_commit: bool,
     /// The running fetch, pull or push, and git's latest progress report.
@@ -121,6 +150,14 @@ pub struct RepoView {
     /// The last commit's message, for Amend; read when refs change.
     head_message: Option<String>,
     _file_status_events: Subscription,
+    file_history: Entity<FileHistoryView>,
+    /// The screen File history goes back to.
+    history_back: Screen,
+    _file_history_events: Subscription,
+    blame: Entity<BlameView>,
+    _blame_events: Subscription,
+    /// Made the first time Search opens (its field needs the window).
+    search: Option<(Entity<SearchView>, Subscription)>,
     name: SharedString,
     service: RepoService,
     /// The History filters.
@@ -128,6 +165,18 @@ pub struct RepoView {
     head: Option<Head>,
     refs: Arc<Vec<RefInfo>>,
     stashes: Arc<Vec<StashInfo>>,
+    submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
+    worktrees: Arc<Vec<ferris_core::WorktreeInfo>>,
+    /// Files locked on the LFS server; asked for on open and after lock,
+    /// fetch and pull ops, not on every refresh.
+    lfs_locks: Arc<Vec<ferris_core::LfsLock>>,
+    locks_asked: bool,
+    locks_task: Task<()>,
+    /// This repository's issue-link rules, compiled; rebuilt when they change.
+    linker: std::cell::RefCell<(
+        Vec<crate::issue_links::IssueLink>,
+        Rc<crate::issue_links::Linker>,
+    )>,
     /// Line ink of each local branch tip that is in the list.
     tip_inks: HashMap<Oid, usize>,
     /// Sidebar folders the user opened or closed.
@@ -212,8 +261,16 @@ impl RepoView {
                         ListEvent::Activated(_) => {}
                     },
                 );
-            let files = cx
-                .new(|cx| VirtualList::new("changed-files", details::file_rows(Rc::default()), cx));
+            let this = cx.weak_entity();
+            let file_menu: crate::widgets::virtual_list::RowMenu = Rc::new(move |ix, cx: &App| {
+                this.upgrade()
+                    .map(|v| v.read(cx).file_menu(ix, cx))
+                    .unwrap_or_default()
+            });
+            let files = cx.new(|cx| {
+                VirtualList::new("changed-files", details::file_rows(Rc::default()), cx)
+                    .with_menu(file_menu)
+            });
             let file_selection =
                 cx.subscribe(&files, |this: &mut Self, _, event: &ListEvent, cx| {
                     if let ListEvent::Selected(ix) = event {
@@ -221,7 +278,13 @@ impl RepoView {
                     }
                 });
             let read_blob = Arc::new(service.blob_reader());
-            let file_status = cx.new(|cx| FileStatusView::new(path.clone(), read_blob.clone(), cx));
+            let read_merge = Arc::new(service.conflict_merge_reader());
+            let read_lfs = Arc::new(service.lfs_paths_reader());
+            let file_status = cx.new(|cx| {
+                FileStatusView::new(path.clone(), read_blob.clone(), cx)
+                    .with_merge(read_merge)
+                    .with_lfs(read_lfs)
+            });
             let file_status_events = cx.subscribe(
                 &file_status,
                 |this: &mut Self, _, event: &FileStatusEvent, cx| match event {
@@ -231,10 +294,52 @@ impl RepoView {
                         this.service.run_op(GitOp::Commit(options.clone()));
                     }
                     FileStatusEvent::Discard(what) => this.ask_discard(what.clone(), cx),
+                    FileStatusEvent::SaveResolved { path, content } => {
+                        this.save_resolved(path.clone(), content.clone())
+                    }
+                    FileStatusEvent::Failed(message) => this.fail(message.clone(), cx),
                     FileStatusEvent::LoadDiff(spec) => this.load_diff(spec.clone(), cx),
                 },
             );
+            let read_log = service.file_log_reader();
+            let read_diff = service.diff_reader();
+            let file_history = cx.new(|cx| {
+                FileHistoryView::new(
+                    Arc::new(read_log),
+                    Arc::new(read_diff),
+                    read_blob.clone(),
+                    cx,
+                )
+            });
+            let file_history_events = cx.subscribe(
+                &file_history,
+                |this: &mut Self, _, event: &FileHistoryEvent, cx| match event {
+                    FileHistoryEvent::Back => this.show_screen(this.history_back, cx),
+                    FileHistoryEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                    FileHistoryEvent::Failed(message) => this.fail(message.clone(), cx),
+                },
+            );
+            let read_blame = service.blame_reader();
+            let blame = cx.new(|cx| BlameView::new(Arc::new(read_blame), cx));
+            let blame_events = cx.subscribe(
+                &blame,
+                |this: &mut Self, _, event: &BlameEvent, cx| match event {
+                    BlameEvent::Back => this.show_screen(this.history_back, cx),
+                    BlameEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                    BlameEvent::Failed(message) => this.fail(message.clone(), cx),
+                },
+            );
             let screen = initial_screen();
+            if screen == Screen::FileHistory
+                && let Ok(file) = std::env::var("FERRIS_FILE")
+            {
+                file_history.update(cx, |v, cx| v.open(file.into(), cx));
+            }
+            if screen == Screen::Blame
+                && let Ok(file) = std::env::var("FERRIS_FILE")
+            {
+                blame.update(cx, |v, cx| v.open(file.into(), None, cx));
+            }
             let applied = crate::settings::get(cx).clone();
             service.set_auto_fetch(applied.fetch_every());
             let settings = cx.observe_global::<crate::settings::Settings>(|this: &mut Self, cx| {
@@ -250,6 +355,12 @@ impl RepoView {
                 dev_restored: false,
                 dev_opened: false,
                 op_dialog: None,
+                rebase_dialog: None,
+                rebase_loading: Task::ready(()),
+                jump: None,
+                jump_focus: false,
+                jumping: Task::ready(()),
+                repo_settings: None,
                 dev_commanded: false,
                 focus_commit: false,
                 job: None,
@@ -263,6 +374,12 @@ impl RepoView {
                 identity: service.identity(),
                 head_message: service.head_message().ok().flatten(),
                 _file_status_events: file_status_events,
+                file_history,
+                history_back: Screen::History,
+                _file_history_events: file_history_events,
+                blame,
+                _blame_events: blame_events,
+                search: None,
                 diff: cx.new(|cx| DiffView::new(read_blob, cx)),
                 path,
                 name,
@@ -271,6 +388,12 @@ impl RepoView {
                 head: None,
                 refs: Arc::default(),
                 stashes: Arc::default(),
+                submodules: Arc::default(),
+                worktrees: Arc::default(),
+                lfs_locks: Arc::default(),
+                locks_asked: false,
+                locks_task: Task::ready(()),
+                linker: Default::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
                 sidebar_scroll: ScrollHandle::new(),
@@ -338,6 +461,10 @@ impl RepoView {
             Screen::History => Some(self.history_focus(cx)),
             Screen::FileStatus => Some(self.file_status.read(cx).list_focus(cx)),
             Screen::Discarded => None,
+            Screen::FileHistory => Some(self.file_history.read(cx).list_focus(cx)),
+            Screen::Blame => Some(self.blame.read(cx).list_focus(cx)),
+            // The field takes focus on show; see `render`.
+            Screen::Search | Screen::Settings => None,
         }
     }
 
@@ -349,6 +476,13 @@ impl RepoView {
     }
 
     /// Show a confirm dialog; only its Confirmed runs `pending`.
+    /// The built-in merge's Save. The one discard without a dialog: the
+    /// person chose a side for every conflict, and the file as it was goes
+    /// to Recently discarded first.
+    fn save_resolved(&self, path: PathBuf, content: String) {
+        self.service.discard(Discard::Resolved { path, content });
+    }
+
     fn confirm_then(
         &mut self,
         dialog: Entity<ConfirmDialog>,
@@ -507,7 +641,13 @@ impl RepoView {
             busy: self.repo_state != RepoState::Clean,
             branch,
         };
-        commit_menu::show(&target, position, window, cx);
+        let mut entries = commit_menu::entries(&target);
+        entries.extend(crate::windows::custom_actions::entries(
+            &crate::settings::get(cx).custom_actions,
+            Some(target.id.to_string()),
+            None,
+        ));
+        crate::menus::side_menu::show_entries(entries, position, window, cx);
     }
 
     /// The Merge dialog into `into`, offering every other branch.
@@ -773,7 +913,7 @@ impl RepoView {
                             .max_h(px(180.))
                             .overflow_y_scroll()
                             .track_scroll(&self.banner_scroll)
-                            .child(crate::controls::scrollbar(t, &self.banner_scroll))
+                            .child(crate::widgets::controls::scrollbar(t, &self.banner_scroll))
                             .p(px(14.))
                             .bg(t.panel)
                             .flex()
@@ -1069,6 +1209,114 @@ impl RepoView {
         // `commit-<what>:<row>` sends a history menu action for that row,
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
+        // `search:<text>` opens Search and searches messages for the text.
+        // `add-submodule:` opens the Add Submodule dialog.
+        // `add-worktree:` opens the Add Worktree dialog.
+        if command == "add-worktree:" {
+            self.dev_commanded = true;
+            self.add_worktree(window, cx);
+            return;
+        }
+        // `custom:<name>` runs that custom action on HEAD.
+        if let Some(name) = command.strip_prefix("custom:") {
+            self.dev_commanded = true;
+            let sha = match &self.head {
+                Some(Head::Branch { target, .. } | Head::Detached { target }) => {
+                    Some(target.to_string())
+                }
+                _ => None,
+            };
+            let action = crate::actions::RunCustomAction {
+                name: name.to_owned(),
+                sha,
+                file: None,
+            };
+            self.run_custom_action(&action, cx);
+            return;
+        }
+        // `git-flow:` opens Git Flow (set up, or its next step).
+        if command == "git-flow:" {
+            self.dev_commanded = true;
+            self.git_flow(window, cx);
+            return;
+        }
+        if command == "add-submodule:" {
+            self.dev_commanded = true;
+            self.add_submodule(window, cx);
+            return;
+        }
+        // `merge:<path>` opens the built-in merge on a conflicted file.
+        if let Some(path) = command.strip_prefix("merge:") {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            self.file_status
+                .update(cx, |v, cx| v.dev_merge(path.into(), cx));
+            return;
+        }
+        // `settings:` opens Repository Settings.
+        if command == "settings:" {
+            self.dev_commanded = true;
+            self.open_repo_settings(window, cx);
+            return;
+        }
+        // `jump:<text>` jumps to a commit, as typed in the Jump field.
+        if let Some(text) = command.strip_prefix("jump:") {
+            self.dev_commanded = true;
+            let input = self.jump_input(window, cx);
+            input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
+            self.jump_to(text.to_owned(), cx);
+            return;
+        }
+        // `rebase-i:<rev>` opens the interactive rebase dialog after <rev>.
+        if let Some(rev) = command.strip_prefix("rebase-i:") {
+            self.dev_commanded = true;
+            match Oid::from_hex(rev.as_bytes()) {
+                Ok(base) => self.open_rebase(base, window, cx),
+                Err(_) => self.fail(format!("rebase-i: needs a full commit id, not {rev}"), cx),
+            }
+            return;
+        }
+        // `rebase:<onto>` asks to rebase the current branch.
+        if let Some(onto) = command.strip_prefix("rebase:") {
+            self.dev_commanded = true;
+            self.ask_rebase(onto.to_owned(), cx);
+            return;
+        }
+        // `ignore:<path>` opens the Ignore dialog for a tracked file.
+        // `apply-patch:<absolute path>` opens Apply Patch on that file.
+        if let Some(file) = command.strip_prefix("apply-patch:") {
+            self.dev_commanded = true;
+            let mail = std::fs::read(file).is_ok_and(|b| b.starts_with(b"From "));
+            let file = PathBuf::from(file);
+            self.open_op_dialog(DialogKind::ApplyPatch { file, mail }, window, cx);
+            return;
+        }
+        // `status:` shows File Status; `lfs-track:<path>` opens Track with LFS.
+        if command == "status:" {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            return;
+        }
+        if let Some(path) = command.strip_prefix("lfs-track:") {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            self.track_lfs(path.into(), window, cx);
+            return;
+        }
+        if let Some(path) = command.strip_prefix("ignore:") {
+            self.dev_commanded = true;
+            self.file_action(FileAction::Ignore(path.into(), true), window, cx);
+            return;
+        }
+        if let Some(text) = command.strip_prefix("search:") {
+            self.dev_commanded = true;
+            self.open_search(window, cx);
+            if let Some((search, _)) = &self.search {
+                let text = text.to_owned();
+                search.update(cx, |v, cx| v.search_for(text, window, cx));
+            }
+            return;
+        }
         if let Some(rest) = command.strip_prefix("compare:") {
             let rows = rest
                 .split_once(',')
@@ -1330,6 +1578,657 @@ impl RepoView {
     }
 
     /// Show the `ix`th changed file in the diff pane, once diffs are loaded.
+    pub fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        let tool = || crate::settings::get(cx).tools.diff_and_merge.clone();
+        match action {
+            FileAction::DiffTool(path, change) => self.service.run_op(GitOp::DiffTool {
+                path,
+                change,
+                tool: tool(),
+            }),
+            FileAction::MergeTool(path) => {
+                self.service.run_op(GitOp::MergeTool { path, tool: tool() })
+            }
+            FileAction::Reset(path, source) => {
+                let dialog = cx.new(|cx| ConfirmDialog::reset_file(&path, source, cx));
+                let what = Discard::FromCommit { path, source };
+                self.confirm_then(dialog, Pending::Discard(what), cx);
+            }
+            FileAction::Stage(path) => self.service.run_op(GitOp::Stage { paths: vec![path] }),
+            FileAction::Unstage(path) => self.service.run_op(GitOp::Unstage { paths: vec![path] }),
+            FileAction::Discard(path, untracked) => {
+                let (tracked, untracked) = if untracked {
+                    (vec![], vec![path])
+                } else {
+                    (vec![path], vec![])
+                };
+                self.ask_discard(Discard::Files { tracked, untracked }, cx);
+            }
+            FileAction::StopTracking(path) => {
+                let dialog = cx.new(|cx| ConfirmDialog::stop_tracking(&path, cx));
+                let op = GitOp::StopTracking { paths: vec![path] };
+                self.confirm_then(dialog, Pending::Run(op), cx);
+            }
+            FileAction::Ignore(path, tracked) => {
+                // Patterns use `/`, whatever the platform.
+                let path = path.to_string_lossy().replace('\\', "/");
+                self.open_op_dialog(DialogKind::Ignore { path, tracked }, window, cx);
+            }
+            FileAction::Log(path) => {
+                self.remember_back();
+                self.file_history.update(cx, |v, cx| v.open(path, cx));
+                self.show_screen(Screen::FileHistory, cx);
+            }
+            FileAction::Blame(path, rev) => {
+                self.remember_back();
+                self.blame.update(cx, |v, cx| v.open(path, rev, cx));
+                self.show_screen(Screen::Blame, cx);
+            }
+            FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
+                paths: vec![path],
+                side,
+            }),
+        }
+    }
+
+    /// The Jump field, made the first time.
+    pub(super) fn jump_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = &self.jump {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Jump to commit, branch or tag (⌘L)")
+        });
+        let sub = cx.subscribe(&input, |this: &mut Self, input, e: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                let text = input.read(cx).value().to_string();
+                this.jump_to(text, cx);
+            }
+        });
+        self.jump = Some((input.clone(), sub));
+        input
+    }
+
+    /// Resolve `text` in the background and select its commit in History.
+    fn jump_to(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let read = self.service.resolve_reader();
+        let lookup = text.clone();
+        let job = cx.background_executor().spawn(async move { read(&lookup) });
+        self.jumping = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| match result {
+                Ok(Some(id)) => this.show_commit(id, cx),
+                Ok(None) => this.fail(
+                    format!("No commit, branch or tag is named {text}. Check the spelling, or type more of the commit ID."),
+                    cx,
+                ),
+                Err(err) => this.fail(format!("Couldn't look up {text}: {err}"), cx),
+            })
+            .ok();
+        });
+    }
+
+    /// ⌘L: show History and put the cursor in the Jump field.
+    fn focus_jump(&mut self, cx: &mut Context<Self>) {
+        self.show_screen(Screen::History, cx);
+        self.jump_focus = true;
+        cx.notify();
+    }
+
+    /// Read the commits after `base` in the background, then open the
+    /// interactive rebase dialog for them (or say why not).
+    pub fn open_rebase(&mut self, base: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.current_branch() else {
+            return;
+        };
+        let read = self.service.rebase_plan_reader();
+        let job = cx.background_executor().spawn(async move { read(base) });
+        self.rebase_loading = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            this.update_in(cx, |this, _, cx| {
+                let short = base.to_hex_with_len(7);
+                match result {
+                    Err(err) => this.fail(format!("Couldn't list the commits after {short}: {err}"), cx),
+                    Ok(commits) if commits.is_empty() => {
+                        this.fail(format!("No commits after {short} to rebase."), cx)
+                    }
+                    Ok(commits) if commits.iter().any(|c| c.summary.is_merge()) => this.fail(
+                        format!("There are merge commits after {short}. Interactive rebase would flatten them, so it isn't offered."),
+                        cx,
+                    ),
+                    Ok(commits) => this.show_rebase_dialog(base, branch, commits, cx),
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn show_rebase_dialog(
+        &mut self,
+        base: Oid,
+        branch: String,
+        commits: Vec<ferris_core::RebaseCommit>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| RebaseDialog::new(base, branch, commits, cx));
+        let sub = cx.subscribe(&dialog, |this, _, event: &RebaseDialogEvent, cx| {
+            this.rebase_dialog = None;
+            if let RebaseDialogEvent::Run(op) = event {
+                this.start(op.clone(), cx);
+            }
+            cx.notify();
+        });
+        self.rebase_dialog = Some((dialog, true, sub));
+        cx.notify();
+    }
+
+    /// Ask, then rebase the current branch onto `onto` (a branch, or a
+    /// commit id, shown short).
+    /// Update (or initialize) one submodule. Moving a checkout that was
+    /// moved by hand asks first: its commit is left behind, in its reflog.
+    pub fn update_submodule(&mut self, path: PathBuf, init: bool, cx: &mut Context<Self>) {
+        let op = GitOp::SubmoduleUpdate {
+            paths: vec![path.clone()],
+            init,
+        };
+        let moved = self
+            .submodules
+            .iter()
+            .any(|s| s.path == path && s.state == ferris_core::SubmoduleState::Moved);
+        if !moved {
+            self.service.run_op(op);
+            return;
+        }
+        let shown = path.display().to_string();
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::ask(
+                format!("Update {shown} to the recorded commit?"),
+                format!(
+                    "{shown} is checked out at another commit. Updating checks out the commit this repository records, so its own HEAD is detached there. The commit it is on now stays in its reflog. Uncommitted changes in it stop the update."
+                ),
+                "Update",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(op), cx);
+    }
+
+    /// This repository's issue-link rules.
+    pub fn issue_links(&self, cx: &App) -> Vec<crate::issue_links::IssueLink> {
+        cx.try_global::<crate::issue_links::IssueLinks>()
+            .and_then(|g| g.0.get(self.path()).cloned())
+            .unwrap_or_default()
+    }
+
+    /// The compiled rules, compiled again only when they changed.
+    pub fn linker(&self, cx: &App) -> Rc<crate::issue_links::Linker> {
+        let rules = self.issue_links(cx);
+        let mut cache = self.linker.borrow_mut();
+        if cache.0 != rules {
+            let linker = Rc::new(crate::issue_links::Linker::new(&rules));
+            *cache = (rules, linker);
+        }
+        cache.1.clone()
+    }
+
+    pub fn sync_submodule(&mut self, path: PathBuf) {
+        self.service
+            .run_op(GitOp::SubmoduleSync { paths: vec![path] });
+    }
+
+    /// Ask where to save, then write the patch there.
+    pub fn create_patch(
+        &mut self,
+        source: ferris_service::PatchSource,
+        suggested: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let chosen = cx.prompt_for_new_path(self.path(), Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = chosen.await else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                this.service.run_op(GitOp::CreatePatch { source, dest })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Ask where to save `commit`'s files; the name's extension picks the
+    /// format (.zip, .tar.gz or .tar).
+    pub fn archive(&mut self, commit: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = self.path().file_name().map_or_else(
+            || "archive".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let suggested = format!("{repo}-{}.zip", commit.to_hex_with_len(7));
+        let chosen = cx.prompt_for_new_path(self.path(), Some(&suggested));
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(dest))) = chosen.await else {
+                return;
+            };
+            this.update(cx, |this, _| {
+                this.service.run_op(GitOp::Archive { commit, dest })
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Pick a patch file, then ask how to apply it.
+    pub fn apply_patch_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Apply".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(Ok(Some(paths))) = chosen.await else {
+                return;
+            };
+            let Some(file) = paths.into_iter().next() else {
+                return;
+            };
+            // format-patch mail starts with its "From <id>" line.
+            let mail = std::fs::File::open(&file).is_ok_and(|f| {
+                use std::io::Read;
+                let mut head = [0u8; 5];
+                f.take(5).read_exact(&mut head).is_ok() && &head == b"From "
+            });
+            this.update_in(cx, |this, window, cx| {
+                this.open_op_dialog(DialogKind::ApplyPatch { file, mail }, window, cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn track_lfs(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let path = path.to_string_lossy().replace('\\', "/");
+        self.open_op_dialog(DialogKind::LfsTrack { path }, window, cx);
+    }
+
+    pub fn lock_file(&mut self, path: PathBuf, lock: bool) {
+        self.service.run_op(if lock {
+            GitOp::LfsLock { path }
+        } else {
+            GitOp::LfsUnlock { path, force: false }
+        });
+    }
+
+    pub fn pull_lfs(&mut self) {
+        self.service.run_op(GitOp::LfsPull);
+    }
+
+    pub fn push_lfs(&mut self, cx: &mut Context<Self>) {
+        match self.facts().push_remote().map(str::to_owned) {
+            Some(remote) => self.service.run_op(GitOp::LfsPush { remote }),
+            None => self.fail(
+                "There's no remote to upload LFS files to. Add one in Repository Settings."
+                    .to_owned(),
+                cx,
+            ),
+        }
+    }
+
+    /// Git Flow: set it up, or take the next step (start a branch, or
+    /// finish the one checked out).
+    /// Run custom action `a` off the UI thread; its output goes to the
+    /// command log, and a failure to the banner.
+    pub fn run_custom_action(
+        &mut self,
+        a: &crate::actions::RunCustomAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = crate::settings::get(cx)
+            .custom_actions
+            .iter()
+            .find(|c| c.name == a.name)
+            .cloned()
+        else {
+            self.fail(
+                format!(
+                    "There's no custom action named {} now. Add it again in Settings.",
+                    a.name
+                ),
+                cx,
+            );
+            return;
+        };
+        let repo = self.path().to_path_buf();
+        let (sha, file) = (a.sha.clone(), a.file.clone());
+        let record = self.service.command_recorder();
+        let job = cx.background_executor().spawn(async move {
+            let started = std::time::SystemTime::now();
+            let clock = std::time::Instant::now();
+            let out = crate::windows::custom_actions::process(
+                &action.command,
+                &repo,
+                sha.as_deref(),
+                file.as_deref(),
+            )
+            .output();
+            let line = format!("{}: {}", action.name, action.command);
+            let result = match out {
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+                    record(
+                        line,
+                        started,
+                        clock.elapsed(),
+                        o.status.code(),
+                        &o.stdout,
+                        &stderr,
+                    );
+                    match o.status.success() {
+                        true => Ok(()),
+                        false => Err(stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map_or_else(|| o.status.to_string(), |l| l.trim().to_owned())),
+                    }
+                }
+                Err(err) => {
+                    record(line, started, clock.elapsed(), None, &[], &err.to_string());
+                    Err(err.to_string())
+                }
+            };
+            (action.name, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (name, result) = job.await;
+            this.update(cx, |this, cx| {
+                if let Err(why) = result {
+                    tracing::warn!("custom action {name} failed: {why}");
+                    this.fail(
+                        format!("{name} failed: {why}. The command log has its output."),
+                        cx,
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn git_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let existing = self.names_of(RefKind::LocalBranch);
+        let kind = match self.service.flow_config() {
+            Some(config) => DialogKind::Flow {
+                config,
+                current: self.current_branch(),
+                existing,
+            },
+            None => {
+                let production = ["main", "master"]
+                    .into_iter()
+                    .find(|b| existing.iter().any(|e| e == b))
+                    .map(str::to_owned)
+                    .or_else(|| self.current_branch())
+                    .unwrap_or_default();
+                DialogKind::FlowInit {
+                    branches: existing,
+                    production,
+                }
+            }
+        };
+        self.open_op_dialog(kind, window, cx);
+    }
+
+    pub fn add_worktree(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let kind = DialogKind::Worktree {
+            workdir: self.path().to_path_buf(),
+            branches: self.names_of(RefKind::LocalBranch),
+            checked_out: self
+                .worktrees
+                .iter()
+                .filter_map(|w| w.branch.clone())
+                .collect(),
+        };
+        self.open_op_dialog(kind, window, cx);
+    }
+
+    pub fn ask_remove_worktree(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Remove the worktree at {}?", path.display()),
+                "Its folder is deleted. Git refuses if it has uncommitted changes or untracked files, so nothing unsaved is lost; its branch and commits stay.".to_owned(),
+                "Remove",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::WorktreeRemove { path }), cx);
+    }
+
+    /// Ask the LFS server for its locks, off the UI thread. Without git-lfs
+    /// there are none to show; other failures keep the last list.
+    fn load_lfs_locks(&mut self, cx: &mut Context<Self>) {
+        // Dev aid (snapshot builds): `FERRIS_SNAPSHOT_LOCKS=path:owner,…`
+        // shows those locks, as if the server sent them.
+        if cfg!(feature = "snapshot")
+            && let Ok(spec) = std::env::var("FERRIS_SNAPSHOT_LOCKS")
+        {
+            let locks = spec
+                .split(',')
+                .filter_map(|l| l.split_once(':'))
+                .enumerate()
+                .map(|(ix, (path, owner))| ferris_core::LfsLock {
+                    id: ix.to_string(),
+                    path: path.into(),
+                    owner: owner.to_owned(),
+                    locked_at: String::new(),
+                })
+                .collect();
+            self.lfs_locks = Arc::new(locks);
+            self.refresh_rows(cx);
+            return;
+        }
+        let read = self.service.lfs_locks_reader();
+        let job = cx.background_executor().spawn(async move { read() });
+        self.locks_task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(locks) => this.lfs_locks = Arc::new(locks),
+                    Err(ferris_core::GitError::LfsNotInstalled) => this.lfs_locks = Arc::default(),
+                    Err(err) => tracing::warn!("listing LFS locks failed: {err}"),
+                }
+                this.refresh_rows(cx);
+            })
+            .ok();
+        });
+    }
+
+    pub fn ask_force_unlock(&mut self, path: PathBuf, owner: String, cx: &mut Context<Self>) {
+        let whose = if owner.is_empty() {
+            "the".to_owned()
+        } else {
+            format!("{owner}'s")
+        };
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Break {whose} lock on {}?", path.display()),
+                "Their files aren't changed, but they lose the lock and may find their work conflicts with yours. Ask them first if you can.".to_owned(),
+                "Force Unlock",
+                cx,
+            )
+        });
+        self.confirm_then(
+            dialog,
+            Pending::Run(GitOp::LfsUnlock { path, force: true }),
+            cx,
+        );
+    }
+
+    pub fn prune_worktrees(&mut self, cx: &mut Context<Self>) {
+        self.start(GitOp::WorktreePrune, cx);
+    }
+
+    pub fn add_submodule(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let workdir = self.path().to_path_buf();
+        self.open_op_dialog(DialogKind::Submodule { workdir }, window, cx);
+    }
+
+    pub fn ask_rebase(&mut self, onto: String, cx: &mut Context<Self>) {
+        let Some(branch) = self.current_branch() else {
+            self.fail(
+                "Check out a branch to rebase. HEAD is detached, so there is nothing to move."
+                    .to_owned(),
+                cx,
+            );
+            return;
+        };
+        let shown = match Oid::from_hex(onto.as_bytes()) {
+            Ok(id) => id.to_hex_with_len(7).to_string(),
+            Err(_) => onto.clone(),
+        };
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::ask(
+                format!("Rebase {branch} onto {shown}?"),
+                format!(
+                    "{branch}'s own commits are replayed on top of {shown}. If one conflicts, the rebase stops so you can fix it, then continue or abort. If {branch} was pushed, the next push needs force."
+                ),
+                "Rebase",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::Rebase { onto }), cx);
+    }
+
+    /// Show the Search screen, making it the first time.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            let read = Arc::new(self.service.search_reader());
+            let view = cx.new(|cx| SearchView::new(read, window, cx));
+            let sub = cx.subscribe(&view, |this: &mut Self, _, e: &SearchEvent, cx| match e {
+                SearchEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                SearchEvent::Failed(message) => this.fail(message.clone(), cx),
+            });
+            self.search = Some((view, sub));
+        }
+        self.show_screen(Screen::Search, cx);
+    }
+
+    /// Show Repository Settings, making the view the first time and
+    /// reading the settings again each time.
+    pub fn open_repo_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match &self.repo_settings {
+            Some((view, _)) => view.update(cx, |v, cx| v.reload(cx)),
+            None => {
+                let read = Arc::new(self.service.repo_settings_reader());
+                let view = cx.new(|cx| RepoSettingsView::new(read, window, cx));
+                let sub =
+                    cx.subscribe(
+                        &view,
+                        |this: &mut Self, _, e: &RepoSettingsEvent, cx| match e {
+                            RepoSettingsEvent::Run(op) => this.start(op.clone(), cx),
+                            RepoSettingsEvent::Remove(name) => {
+                                this.ask_remove_remote(name.clone(), cx)
+                            }
+                            RepoSettingsEvent::Failed(message) => this.fail(message.clone(), cx),
+                            RepoSettingsEvent::IssueLinks(rules) => {
+                                cx.emit(RepoViewEvent::IssueLinks(rules.clone()));
+                                cx.notify();
+                            }
+                        },
+                    );
+                let links = self.issue_links(cx);
+                view.update(cx, |v, cx| v.set_issue_links(links, cx));
+                self.repo_settings = Some((view, sub));
+            }
+        }
+        self.show_screen(Screen::Settings, cx);
+    }
+
+    fn ask_remove_remote(&mut self, name: String, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Remove remote {name}?"),
+                "Its remote branches disappear from the sidebar. The remote repository itself is not touched.".to_owned(),
+                "Remove",
+                cx,
+            )
+        });
+        self.confirm_then(dialog, Pending::Run(GitOp::RemoveRemote { name }), cx);
+    }
+
+    /// The repository's config file, for Open .git/config in Editor.
+    pub fn config_path(&self) -> PathBuf {
+        self.service.config_path()
+    }
+
+    /// Where File history and Blame go back to: the screen they were
+    /// opened from, not each other (Blame Previous Revision stays on Blame).
+    fn remember_back(&mut self) {
+        if !matches!(self.screen, Screen::FileHistory | Screen::Blame) {
+            self.history_back = self.screen;
+        }
+    }
+
+    /// Select a commit in History.
+    pub fn show_commit(&mut self, id: Oid, cx: &mut Context<Self>) {
+        self.show_screen(Screen::History, cx);
+        if !self.select_commit(id, cx) {
+            self.fail(
+                format!(
+                    "{} isn't in the history list. Show all branches to find it.",
+                    id.to_hex_with_len(7)
+                ),
+                cx,
+            );
+        }
+    }
+
+    /// A message in the error banner.
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.banner = Some(Banner {
+            message,
+            command: None,
+            open: false,
+            conflict: false,
+        });
+        cx.notify();
+    }
+
+    /// The context menu of the selected commit's file `ix`.
+    fn file_menu(&self, ix: usize, cx: &App) -> Vec<crate::menus::side_menu::Entry> {
+        let (Some(detail), Some(diff)) = (self.detail.as_ref(), self.diffs.get(ix)) else {
+            return Vec::new();
+        };
+        let Some(path) = diff.path() else {
+            return Vec::new();
+        };
+        let mut entries =
+            crate::menus::file_menu::commit_entries(&crate::menus::file_menu::CommitFile {
+                path: path.clone(),
+                commit: detail.summary.id,
+                parent: detail.summary.parents.first().copied(),
+                comparing: self.compare.is_some(),
+                busy: self.repo_state != RepoState::Clean,
+                on_disk: self.path.join(path).exists(),
+            });
+        entries.extend(crate::windows::custom_actions::entries(
+            &crate::settings::get(cx).custom_actions,
+            Some(detail.summary.id.to_string()),
+            Some(path.clone()),
+        ));
+        entries
+    }
+
     fn show_file(&mut self, ix: usize, cx: &mut Context<Self>) {
         let file = self.diffs.get(ix).cloned();
         self.diff.update(cx, |d, cx| d.set_file(file, cx));
@@ -1357,6 +2256,11 @@ impl RepoView {
                 self.refs = refs;
                 self.head_message = self.service.head_message().ok().flatten();
                 self.stashes = self.service.stashes();
+                self.submodules = self.service.submodules();
+                self.worktrees = Arc::new(self.service.worktrees());
+                if !std::mem::replace(&mut self.locks_asked, true) {
+                    self.load_lfs_locks(cx);
+                }
                 self.head = self.service.head();
                 self.refresh_rows(cx);
                 self.dev_open();
@@ -1470,9 +2374,32 @@ impl RepoView {
             }
             Event::Restored(backup) => cx.emit(RepoViewEvent::Restored(backup)),
             Event::OpFinished(op) => {
+                if matches!(
+                    op,
+                    GitOp::AddRemote { .. }
+                        | GitOp::SetRemoteUrl { .. }
+                        | GitOp::RemoveRemote { .. }
+                        | GitOp::SetIdentity { .. }
+                        | GitOp::LfsTrack { .. }
+                        | GitOp::LfsUntrack { .. }
+                ) && let Some((view, _)) = &self.repo_settings
+                {
+                    let added = matches!(op, GitOp::AddRemote { .. });
+                    view.update(cx, |v, cx| v.changed(added, cx));
+                }
                 // The next write after a reset ends the offer to undo it.
                 if !matches!(op, GitOp::Reset { .. }) {
                     self.last_reset = None;
+                }
+                if matches!(
+                    op,
+                    GitOp::LfsLock { .. }
+                        | GitOp::LfsUnlock { .. }
+                        | GitOp::LfsPull
+                        | GitOp::Fetch { .. }
+                        | GitOp::Pull { .. }
+                ) {
+                    self.load_lfs_locks(cx);
                 }
                 if self.job.as_ref().is_some_and(|(running, _)| *running == op) {
                     self.job = None;
@@ -1617,7 +2544,7 @@ impl RepoView {
                     })
                     .unwrap_or_default()
                     .into()
-            }) as crate::virtual_list::RowLabel
+            }) as crate::widgets::virtual_list::RowLabel
         };
         self.list.update(cx, |list, cx| {
             list.set_renderer(history_rows(data), cx);
@@ -1638,8 +2565,8 @@ impl RepoView {
     }
 }
 
-/// Snapshot builds can start on another screen: `FERRIS_SCREEN=status` or
-/// `FERRIS_SCREEN=discarded`.
+/// Snapshot builds can start on another screen: `FERRIS_SCREEN=status`,
+/// `discarded`, `file-history` or `blame` (with `FERRIS_FILE=<path>`).
 fn initial_screen() -> Screen {
     if !cfg!(feature = "snapshot") {
         return Screen::History;
@@ -1647,6 +2574,8 @@ fn initial_screen() -> Screen {
     match std::env::var("FERRIS_SCREEN").as_deref() {
         Ok("status") => Screen::FileStatus,
         Ok("discarded") => Screen::Discarded,
+        Ok("file-history") => Screen::FileHistory,
+        Ok("blame") => Screen::Blame,
         _ => Screen::History,
     }
 }
@@ -1692,6 +2621,28 @@ pub enum CommitAction {
     Revert(Oid),
     Reset(Oid, ResetMode),
     CopyMessage(Oid),
+}
+
+/// What a file menu item asks for; see `file_menu`. Paths are relative to
+/// the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAction {
+    DiffTool(PathBuf, ferris_service::ToolChange),
+    /// Ask, then put the file back to how it is in a commit.
+    Reset(PathBuf, Oid),
+    Stage(PathBuf),
+    Unstage(PathBuf),
+    /// Ask, then discard (`true`: the file is untracked, so delete it).
+    Discard(PathBuf, bool),
+    StopTracking(PathBuf),
+    Resolve(PathBuf, ferris_service::ConflictSide),
+    MergeTool(PathBuf),
+    /// Show the file's history.
+    Log(PathBuf),
+    /// Blame the file at a commit, or the working tree's version.
+    Blame(PathBuf, Option<Oid>),
+    /// Open the Ignore dialog (`true`: the file is tracked).
+    Ignore(PathBuf, bool),
 }
 
 /// What a sidebar menu item asks for; see `side_menu`.
@@ -1799,7 +2750,20 @@ impl Render for RepoView {
                     let focus = self.history_focus(cx);
                     window.focus(&focus, cx);
                 }
-                Screen::Discarded => self.show_pending = false,
+                Screen::Discarded | Screen::Settings => self.show_pending = false,
+                Screen::Search => {
+                    self.show_pending = false;
+                    if let Some((search, _)) = &self.search {
+                        let input = search.read(cx).input();
+                        input.update(cx, |i, cx| i.focus(window, cx));
+                    }
+                }
+                Screen::FileHistory | Screen::Blame => {
+                    self.show_pending = false;
+                    if let Some(focus) = self.screen_focus(cx) {
+                        window.focus(&focus, cx);
+                    }
+                }
             }
         }
         let backups = discarded::for_repo(cx, &self.path);
@@ -1817,12 +2781,36 @@ impl Render for RepoView {
                 .flex()
                 .flex_col()
                 .child(self.file_status.clone()),
+            Screen::FileHistory => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.file_history.clone()),
+            Screen::Blame => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(self.blame.clone()),
+            Screen::Search => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(self.search.as_ref().map(|(v, _)| v.clone())),
+            Screen::Settings => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(self.repo_settings.as_ref().map(|(v, _)| v.clone())),
             Screen::History => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.filter_bar(&t, cx))
+                .child(self.filter_bar(&t, window, cx))
                 .children(self.notice(&t, cx))
                 .child(self.column_header(&t))
                 .child(self.history_body(&t, cx))
@@ -1859,7 +2847,18 @@ impl Render for RepoView {
             let focus = dialog.read(cx).initial_focus(cx);
             window.focus(&focus, cx);
         }
+        if self.screen == Screen::History && std::mem::take(&mut self.jump_focus) {
+            let input = self.jump_input(window, cx);
+            input.update(cx, |i, cx| i.focus(window, cx));
+        }
+        if let Some((dialog, needs_focus, _)) = &mut self.rebase_dialog
+            && std::mem::take(needs_focus)
+        {
+            let focus = dialog.read(cx).initial_focus();
+            window.focus(&focus, cx);
+        }
         let op_dialog = self.op_dialog.as_ref().map(|(d, ..)| d.clone());
+        let rebase_dialog = self.rebase_dialog.as_ref().map(|(d, ..)| d.clone());
         let dialog = self.confirm.as_ref().map(|(d, ..)| d.clone());
         // Dev aid (snapshot builds): FERRIS_SNAPSHOT_PROMPT shows the sign-in
         // dialog for that prompt text, as if git asked.
@@ -1890,9 +2889,14 @@ impl Render for RepoView {
                 cx.listener(|this, _: &ShowHistory, _, cx| this.show_screen(Screen::History, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleCommandLog, _, cx| this.toggle_log(cx)))
+            .on_action(cx.listener(|this, _: &JumpToCommit, _, cx| this.focus_jump(cx)))
+            .on_action(cx.listener(|this, _: &ShowRepoSettings, window, cx| {
+                this.open_repo_settings(window, cx)
+            }))
             .child(self.sidebar(&t, cx))
             .child(main)
             .children(op_dialog)
+            .children(rebase_dialog)
             .children(dialog)
             .children(sign_in)
     }

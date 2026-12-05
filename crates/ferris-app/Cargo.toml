@@ -14,6 +14,7 @@ workspace = true
 [dependencies]
 ferris-core.workspace = true
 ferris-diff.workspace = true
+regex.workspace = true
 ferris-graph.workspace = true
 ferris-service.workspace = true
 gpui-kit.workspace = true

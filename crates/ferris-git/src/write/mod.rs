@@ -3,5 +3,7 @@
 
 pub mod clone;
 pub mod discard;
+pub mod flow;
+pub mod lfs;
 pub mod op;
 pub mod reset;

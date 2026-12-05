@@ -16,14 +16,16 @@ use crate::actions::{
     Stash, TrackBranch, repo_command,
 };
 use crate::assets::icon;
-use crate::clone_dialog::{CloneDialog, CloneDialogEvent};
-use crate::commit_form::RecentMessages;
-use crate::discarded::DiscardedFiles;
+use crate::dialogs::clone_dialog::{CloneDialog, CloneDialogEvent};
 use crate::fonts;
-use crate::repo_view::{CommitAction, RepoView, RepoViewEvent, SideAction};
+use crate::repo_view::{CommitAction, FileAction, RepoView, RepoViewEvent, SideAction};
 use crate::state::{self, AppState};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::toolbar::{self, Command};
+use crate::views::commit_form::RecentMessages;
+use crate::views::discarded::DiscardedFiles;
+use crate::views::toolbar::{self, Command};
+
+mod browser;
 
 /// What a tab's close button does.
 type CloseHandler = Box<dyn Fn(&mut Window, &mut App)>;
@@ -51,6 +53,7 @@ pub struct Workspace {
     dev_cloned: bool,
     focus: FocusHandle,
     _appearance: Subscription,
+    browser: browser::Browser,
 }
 
 impl Workspace {
@@ -72,6 +75,17 @@ impl Workspace {
                 RepoViewEvent::Committed(message) => {
                     this.state.record_message(message);
                     cx.set_global(RecentMessages(this.state.messages.clone()));
+                }
+                RepoViewEvent::IssueLinks(rules) => {
+                    let workdir = repo.read(cx).path().to_path_buf();
+                    if rules.is_empty() {
+                        this.state.issue_links.remove(&workdir);
+                    } else {
+                        this.state.issue_links.insert(workdir, rules.clone());
+                    }
+                    cx.set_global(crate::issue_links::IssueLinks(
+                        this.state.issue_links.clone(),
+                    ));
                 }
             }
             this.persist(cx);
@@ -102,6 +116,7 @@ impl Workspace {
         let state_path = state::default_path();
         let state = state_path.as_deref().map(state::load).unwrap_or_default();
         cx.set_global(RecentMessages(state.messages.clone()));
+        cx.set_global(crate::issue_links::IssueLinks(state.issue_links.clone()));
         cx.set_global(DiscardedFiles(state.discarded.clone()));
         let mut this = Self {
             repos: Vec::new(),
@@ -112,6 +127,7 @@ impl Workspace {
             error: None,
             clone: None,
             dev_cloned: false,
+            browser: browser::Browser::default(),
             focus: cx.focus_handle(),
             _appearance: appearance,
             state: state.clone(),
@@ -253,6 +269,18 @@ impl Workspace {
         if let Some(repo) = self.active_repo().cloned() {
             repo.update(cx, |repo, cx| repo.commit_action(action, window, cx));
         }
+    }
+
+    /// A file menu item, for the tab it was chosen in.
+    fn file(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo().cloned() {
+            repo.update(cx, |repo, cx| repo.file_action(action, window, cx));
+        }
+    }
+
+    /// A file of the active repository, by its path in the repository.
+    fn repo_file(&self, path: &Path, cx: &App) -> Option<PathBuf> {
+        Some(self.active_repo()?.read(cx).path().join(path))
     }
 
     /// A sidebar menu item, for the tab it was chosen in.
@@ -472,169 +500,6 @@ impl Workspace {
         )
     }
 
-    fn start_page(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let recents = self.state.recents.iter().enumerate().map(|(ix, path)| {
-            let missing = !path.exists();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let text = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(if missing { t.faint } else { t.text })
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::SMALL_SIZE))
-                        .text_color(if missing { t.faint } else { t.muted })
-                        .child(display_path(path)),
-                );
-            let row = div()
-                .id(ElementId::NamedInteger("recent".into(), ix as u64))
-                .h(px(44.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .px(px(10.))
-                .rounded(metrics::RADIUS)
-                .border_2()
-                .border_color(transparent_black())
-                .child(text);
-            let path = path.clone();
-            if missing {
-                row.child(
-                    div()
-                        .id(ElementId::NamedInteger("locate".into(), ix as u64))
-                        .tab_index(0)
-                        .px(px(4.))
-                        .rounded(metrics::RADIUS)
-                        .border_2()
-                        .border_color(transparent_black())
-                        .text_color(t.link)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .focus_visible(|s| s.border_color(t.cobalt))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.pick(Some(path.clone()), window, cx)
-                        }))
-                        .child("Locate…"),
-                )
-            } else {
-                row.tab_index(0)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.raised))
-                    .active(|s| s.bg(t.rule))
-                    .active(|s| s.bg(t.rule))
-                    .focus_visible(|s| s.border_color(t.cobalt))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_path(path.clone(), window, cx)
-                    }))
-            }
-        });
-        let has_recents = !self.state.recents.is_empty();
-        div()
-            .id("start-page")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.start_scroll)
-            .child(crate::controls::scrollbar(t, &self.start_scroll))
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(64.))
-            .child(
-                div()
-                    .w(px(520.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Open a repository"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .id("open-repo")
-                                    .tab_index(0)
-                                    .h(px(32.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(metrics::RADIUS)
-                                    .bg(t.raised)
-                                    .border_1()
-                                    .border_color(t.rule)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.rule))
-                                    .focus_visible(|s| s.border_color(t.cobalt))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(OpenRepo), cx)
-                                    })
-                                    .child("Open…"),
-                            )
-                            .child(
-                                div()
-                                    .id("clone-repo")
-                                    .tab_index(0)
-                                    .h(px(32.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(metrics::RADIUS)
-                                    .bg(t.raised)
-                                    .border_1()
-                                    .border_color(t.rule)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.rule))
-                                    .focus_visible(|s| s.border_color(t.cobalt))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(CloneRepo), cx)
-                                    })
-                                    .child("Clone…"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.muted)
-                                    .child("or drop a folder on this window"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pt(px(18.))
-                            .font(fonts::heading())
-                            .text_size(px(type_scale::SMALL_SIZE))
-                            .text_color(t.faint)
-                            .child("RECENT"),
-                    )
-                    .when(has_recents, |d| {
-                        d.child(div().flex().flex_col().children(recents))
-                    })
-                    .when(!has_recents, |d| {
-                        d.child(
-                            div()
-                                .text_color(t.muted)
-                                .child("Repositories you open appear here."),
-                        )
-                    }),
-            )
-    }
-
     fn toolbar(&self, t: &Theme, cx: &App) -> impl IntoElement {
         let facts = self.active_repo().map(|r| r.read(cx).facts());
         let has_repo = facts.is_some();
@@ -677,6 +542,12 @@ impl Workspace {
             ))
             .child(tool(t, live("merge", IconName::GitMerge, Command::Merge)))
             .child(tool(t, live("stash", IconName::Archive, Command::Stash)))
+            .child(sep())
+            .child(tool(
+                t,
+                Tool::new("git-flow", "Git Flow", IconName::GitFork, actions::GitFlow)
+                    .enabled(has_repo, toolbar::NO_REPO),
+            ))
             .child(div().flex_1())
             .child(tool(
                 t,
@@ -739,6 +610,10 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
+        let mut start_page = self
+            .active_repo()
+            .is_none()
+            .then(|| self.start_page(&t, window, cx));
         if cfg!(feature = "snapshot")
             && !self.dev_cloned
             && std::env::var_os("FERRIS_SNAPSHOT_CLONE").is_some()
@@ -867,6 +742,179 @@ impl Render for Workspace {
                     this.commit(CommitAction::CopyMessage(id), w, cx)
                 }
             }))
+            .on_action(cx.listener(|this, a: &actions::OpenFile, _, cx| {
+                if let Some(path) = this.repo_file(&a.path, cx) {
+                    let editor = crate::settings::get(cx).tools.editor.clone();
+                    let failure = editor.failure();
+                    this.open_in(editor.launch(&path), failure, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RevealFile, _, cx| {
+                if let Some(path) = this.repo_file(&a.path, cx) {
+                    cx.reveal_path(&path);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::DiffToolFile, w, cx| {
+                this.file(FileAction::DiffTool(a.path.clone(), a.change), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::ResetFile, w, cx| {
+                if let Some(id) = oid(&a.source) {
+                    this.file(FileAction::Reset(a.path.clone(), id), w, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::StageFile, w, cx| {
+                this.file(FileAction::Stage(a.path.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::UnstageFile, w, cx| {
+                this.file(FileAction::Unstage(a.path.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::DiscardFile, w, cx| {
+                this.file(FileAction::Discard(a.path.clone(), a.untracked), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::StopTrackingFile, w, cx| {
+                this.file(FileAction::StopTracking(a.path.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::ResolveFile, w, cx| {
+                this.file(FileAction::Resolve(a.path.clone(), a.side), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::BlameFile, w, cx| {
+                // An empty rev blames the working tree's version.
+                let rev = oid(&a.rev);
+                if rev.is_some() || a.rev.is_empty() {
+                    this.file(FileAction::Blame(a.path.clone(), rev), w, cx)
+                }
+            }))
+            .on_action(
+                cx.listener(|this, a: &actions::RebaseInteractively, w, cx| {
+                    let Ok(base) = ferris_core::Oid::from_hex(a.id.as_bytes()) else {
+                        return;
+                    };
+                    if let Some(repo) = this.active_repo().cloned() {
+                        repo.update(cx, |repo, cx| repo.open_rebase(base, w, cx));
+                    }
+                }),
+            )
+            .on_action(cx.listener(|this, a: &actions::OpenInNewTab, w, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).path().join(&a.path);
+                    this.open_path(path, w, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::UpdateSubmodule, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| {
+                        repo.update_submodule(a.path.clone(), a.init, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::SyncSubmodule, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.sync_submodule(a.path.clone()));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::CreateCommitPatch, w, cx| {
+                let (Some(tip), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) else {
+                    return;
+                };
+                let source = ferris_service::PatchSource::Commits { tip, count: 1 };
+                let name = format!("{}.patch", tip.to_hex_with_len(7));
+                repo.update(cx, |repo, cx| repo.create_patch(source, name, w, cx));
+            }))
+            .on_action(cx.listener(|this, a: &actions::ArchiveCommit, w, cx| {
+                let (Some(commit), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) else {
+                    return;
+                };
+                repo.update(cx, |repo, cx| repo.archive(commit, w, cx));
+            }))
+            .on_action(cx.listener(|this, _: &actions::CreateChangesPatch, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    let source = ferris_service::PatchSource::WorkingCopy;
+                    repo.update(cx, |repo, cx| {
+                        repo.create_patch(source, "changes.patch".to_owned(), w, cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::ApplyPatchFile, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.apply_patch_file(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::TrackLfsFile, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.track_lfs(a.path.clone(), w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::LockFile, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.lock_file(a.path.clone(), a.lock));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PullLfs, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, _| repo.pull_lfs());
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PushLfs, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.push_lfs(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RunCustomAction, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.run_custom_action(a, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::AddWorktree, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.add_worktree(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::ForceUnlockFile, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| {
+                        repo.ask_force_unlock(a.path.clone(), a.owner.clone(), cx)
+                    });
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RemoveWorktree, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.ask_remove_worktree(a.path.clone(), cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::PruneWorktrees, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.prune_worktrees(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::GitFlow, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.git_flow(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::AddSubmodule, w, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.add_submodule(w, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RebaseOnto, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.ask_rebase(a.onto.clone(), cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::ShowCommit, _, cx| {
+                if let (Some(id), Some(repo)) = (oid(&a.id), this.active_repo().cloned()) {
+                    repo.update(cx, |repo, cx| repo.show_commit(id, cx));
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::IgnoreFile, w, cx| {
+                this.file(FileAction::Ignore(a.path.clone(), a.tracked), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::LogFile, w, cx| {
+                this.file(FileAction::Log(a.path.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::MergeToolFile, w, cx| {
+                this.file(FileAction::MergeTool(a.path.clone()), w, cx)
+            }))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| {
                 if let Some(repo) = this.active_repo() {
                     cx.reveal_path(repo.read(cx).path());
@@ -875,6 +923,14 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenInEditor, _, cx| {
                 if let Some(repo) = this.active_repo() {
                     let path = repo.read(cx).path().to_path_buf();
+                    let editor = crate::settings::get(cx).tools.editor.clone();
+                    let failure = editor.failure();
+                    this.open_in(editor.launch(&path), failure, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &actions::OpenRepoConfig, _, cx| {
+                if let Some(repo) = this.active_repo() {
+                    let path = repo.read(cx).config_path();
                     let editor = crate::settings::get(cx).tools.editor.clone();
                     let failure = editor.failure();
                     this.open_in(editor.launch(&path), failure, cx);
@@ -909,7 +965,7 @@ impl Render for Workspace {
                     }))
                     .map(|d| match self.active_repo().cloned() {
                         Some(repo) => d.child(repo),
-                        None => d.child(self.start_page(&t, cx)),
+                        None => d.children(start_page.take()),
                     }),
             )
             .when_some(self.clone.as_ref(), |d, (dialog, _, _)| {

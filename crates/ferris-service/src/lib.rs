@@ -7,7 +7,9 @@
 mod autofetch;
 mod clone;
 mod history;
+pub mod hosting;
 mod pool;
+pub mod ssh_keys;
 mod watcher;
 
 use std::ops::ControlFlow;
@@ -19,7 +21,7 @@ use std::time::{Duration, Instant};
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use ferris_core::{
     Backup, CommitDetail, DiffSpec, FileDiff, GitError, Head, Oid, Progress, RefInfo, RepoState,
-    Result, StashInfo, StatusEntry,
+    Result, StashInfo, StatusEntry, SubmoduleInfo,
 };
 use ferris_git::{CancelToken, Repository, progress_sink};
 use parking_lot::{Mutex, RwLock};
@@ -33,8 +35,9 @@ pub use ferris_git::askpass;
 pub use ferris_git::credential::{self, Login};
 pub use ferris_git::{
     CloneOptions, CommandLogEntry, CommitOptions, ConflictSide, Discard, GitEnv, GitOp, LogOptions,
-    LogScope, MergeMode, OpContext, PullMode, ResetMode, ResetRecord, Sequence, SequencerAction,
-    StashRef,
+    LogScope, MergeMode, OpContext, PatchDestination, PatchSource, PullMode, RebaseAction,
+    RebaseStep, ResetMode, ResetRecord, SEARCH_LIMIT, Sequence, SequencerAction, StashRef,
+    ToolChange,
 };
 
 use history::HistoryBuilder;
@@ -115,6 +118,10 @@ struct Inner {
     refs: RwLock<Arc<Vec<RefInfo>>>,
     head: RwLock<Option<Head>>,
     stashes: RwLock<Arc<Vec<StashInfo>>>,
+    submodules: RwLock<Arc<Vec<SubmoduleInfo>>>,
+    commit_template: RwLock<Option<String>>,
+    flow: RwLock<Option<ferris_core::FlowConfig>>,
+    worktrees: RwLock<Vec<ferris_core::WorktreeInfo>>,
     remotes: RwLock<Arc<Vec<String>>>,
     history: RwLock<Arc<HistorySnapshot>>,
     /// Bumped by every history reload; older walks see it and stop.
@@ -154,6 +161,10 @@ impl RepoService {
             refs: RwLock::default(),
             head: RwLock::default(),
             stashes: RwLock::default(),
+            submodules: RwLock::default(),
+            commit_template: RwLock::default(),
+            flow: RwLock::default(),
+            worktrees: RwLock::default(),
             remotes: RwLock::default(),
             history: RwLock::default(),
             history_generation: AtomicU64::new(0),
@@ -199,6 +210,26 @@ impl RepoService {
     /// The stash list as of the last refs load, newest first.
     pub fn stashes(&self) -> Arc<Vec<StashInfo>> {
         self.inner.stashes.read().clone()
+    }
+
+    /// `commit.template`'s text as of the last refs reload.
+    pub fn commit_template(&self) -> Option<String> {
+        self.inner.commit_template.read().clone()
+    }
+
+    /// The work trees, the main one first; one alone means no linked ones.
+    pub fn worktrees(&self) -> Vec<ferris_core::WorktreeInfo> {
+        self.inner.worktrees.read().clone()
+    }
+
+    /// The git-flow set-up; `None` when git-flow isn't set up here.
+    pub fn flow_config(&self) -> Option<ferris_core::FlowConfig> {
+        self.inner.flow.read().clone()
+    }
+
+    /// The submodules as of the last refs reload.
+    pub fn submodules(&self) -> Arc<Vec<SubmoduleInfo>> {
+        self.inner.submodules.read().clone()
     }
 
     pub fn history(&self) -> Arc<HistorySnapshot> {
@@ -442,6 +473,19 @@ impl RepoService {
         });
     }
 
+    /// The repository's `.git/config`, to open in an editor.
+    pub fn config_path(&self) -> std::path::PathBuf {
+        self.inner.repo.config_path()
+    }
+
+    /// Reads Repository Settings from any thread.
+    pub fn repo_settings_reader(
+        &self,
+    ) -> impl Fn() -> Result<ferris_core::RepoSettings> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move || inner.repo.repo_settings()
+    }
+
     /// HEAD's message, to fill the editor when amending (a quick read, so it
     /// is answered directly).
     pub fn head_message(&self) -> Result<Option<String>> {
@@ -463,10 +507,114 @@ impl RepoService {
         self.inner.repo.command_log()
     }
 
+    /// Records non-git commands (custom actions) in the command log, from
+    /// any thread.
+    pub fn command_recorder(
+        &self,
+    ) -> impl Fn(String, std::time::SystemTime, std::time::Duration, Option<i32>, &[u8], &str)
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |line, started, duration, code, stdout, stderr| {
+            inner
+                .repo
+                .command_log_sink()
+                .record(line, started, duration, code, stdout, stderr)
+        }
+    }
+
     /// Reads commit messages from any thread (Copy Message, off the UI thread).
     pub fn message_reader(&self) -> impl Fn(Oid) -> Result<String> + Send + Sync + 'static {
         let inner = self.inner.clone();
         move |id| inner.repo.message(id)
+    }
+
+    /// Reads a file's history from any thread (File history).
+    pub fn file_log_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path) -> Result<Vec<ferris_core::FileCommit>> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |path| inner.repo.file_log(path)
+    }
+
+    /// Searches history from any thread (the Search screen).
+    pub fn search_reader(
+        &self,
+    ) -> impl Fn(ferris_core::SearchMode, &str) -> Result<Vec<ferris_core::CommitSummary>>
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |mode, text| inner.repo.search(mode, text)
+    }
+
+    /// Which of the given paths git sends through LFS, from any thread.
+    pub fn lfs_paths_reader(
+        &self,
+    ) -> impl Fn(&[std::path::PathBuf]) -> Result<std::collections::HashSet<std::path::PathBuf>>
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |paths| inner.repo.lfs_paths(paths)
+    }
+
+    /// The files locked on the LFS server, from any thread (it asks the
+    /// server, so not on every refresh).
+    pub fn lfs_locks_reader(
+        &self,
+    ) -> impl Fn() -> Result<Vec<ferris_core::LfsLock>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move || inner.repo.lfs_locks()
+    }
+
+    /// Re-merges a conflicted file from its three stages, for the built-in
+    /// merge, from any thread.
+    pub fn conflict_merge_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path) -> Result<String> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |path| inner.repo.conflict_merge(path)
+    }
+
+    /// Resolves an id, branch, tag or revision to a commit from any thread
+    /// (Jump to Commit).
+    pub fn resolve_reader(
+        &self,
+    ) -> impl Fn(&str) -> Result<Option<ferris_core::Oid>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |text| inner.repo.resolve_commit(text)
+    }
+
+    /// Lists the commits an interactive rebase onto `base` would replay,
+    /// from any thread.
+    pub fn rebase_plan_reader(
+        &self,
+    ) -> impl Fn(ferris_core::Oid) -> Result<Vec<ferris_core::RebaseCommit>> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |base| inner.repo.rebase_plan(base)
+    }
+
+    /// Blames a file from any thread (Annotate Selected…); `None` blames
+    /// the working tree's version.
+    pub fn blame_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path, Option<Oid>) -> Result<ferris_core::Blame> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |path, rev| inner.repo.blame(path, rev)
+    }
+
+    /// Diffs from any thread, for screens with their own selection (File
+    /// history), so their loads never cross the History tab's.
+    pub fn diff_reader(
+        &self,
+    ) -> impl Fn(&DiffSpec) -> Result<Vec<FileDiff>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |spec| inner.repo.diff(spec, &ferris_core::DiffOptions::default())
     }
 
     /// Reads blobs from any thread (the UI highlights on its own executor).
@@ -558,7 +706,28 @@ fn reload_refs(inner: &Arc<Inner>) {
         let refs = Arc::new(inner.repo.refs()?);
         let stashes = Arc::new(inner.repo.stashes()?);
         let remotes = Arc::new(inner.repo.remotes()?);
+        // A submodule list that can't be read shouldn't hide the refs.
+        let submodules = Arc::new(inner.repo.submodules().unwrap_or_else(|e| {
+            tracing::warn!("couldn't list submodules: {e}");
+            Vec::new()
+        }));
+        let template = inner.repo.commit_template().unwrap_or_else(|e| {
+            tracing::warn!("commit template: {e}");
+            None
+        });
+        let worktrees = inner.repo.worktrees().unwrap_or_else(|e| {
+            tracing::warn!("couldn't list work trees: {e}");
+            Vec::new()
+        });
+        let flow = inner.repo.flow_config().unwrap_or_else(|e| {
+            tracing::warn!("git-flow config: {e}");
+            None
+        });
         inner.refs_latest.publish(generation, || {
+            *inner.submodules.write() = submodules;
+            *inner.commit_template.write() = template;
+            *inner.flow.write() = flow;
+            *inner.worktrees.write() = worktrees;
             *inner.head.write() = Some(head);
             *inner.remotes.write() = remotes;
             *inner.stashes.write() = stashes;

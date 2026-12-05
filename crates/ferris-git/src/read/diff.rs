@@ -16,6 +16,7 @@ impl Repository {
     /// A blob's bytes, for highlighting whole files.
     pub fn blob(&self, id: Oid) -> Result<Vec<u8>> {
         let repo = self.local();
+        self.fetch_missing(&repo, [id])?;
         let object = repo.find_object(id).map_err(|_| GitError::NotFound {
             what: format!("blob {id}"),
         })?;
@@ -32,7 +33,8 @@ impl Repository {
     pub fn diff(&self, spec: &DiffSpec, opts: &DiffOptions) -> Result<Vec<FileDiff>> {
         let repo = self.local();
         let described: Vec<Described> = match spec {
-            DiffSpec::Commit(_) | DiffSpec::Range { .. } => tree_changes(&repo, spec)?
+            DiffSpec::Commit(_) | DiffSpec::Range { .. } => self
+                .changes(&repo, spec)?
                 .into_iter()
                 .filter_map(describe)
                 .collect(),
@@ -40,7 +42,7 @@ impl Repository {
                 commit,
                 include_untracked,
             } => {
-                let mut changes = tree_changes(&repo, &DiffSpec::Commit(*commit))?;
+                let mut changes = self.changes(&repo, &DiffSpec::Commit(*commit))?;
                 if *include_untracked {
                     // A stash made with untracked files has them as a
                     // parentless third parent.
@@ -53,7 +55,7 @@ impl Repository {
                         .nth(2)
                         .map(|p| p.detach());
                     if let Some(third) = third {
-                        changes.extend(tree_changes(&repo, &DiffSpec::Commit(third))?);
+                        changes.extend(self.changes(&repo, &DiffSpec::Commit(third))?);
                     }
                 }
                 changes.into_iter().filter_map(describe).collect()
@@ -61,6 +63,18 @@ impl Repository {
             DiffSpec::Staged { path } => working::staged(&repo, path.as_deref())?,
             DiffSpec::Unstaged { path } => working::unstaged(&repo, path.as_deref())?,
         };
+        self.fetch_missing(
+            &repo,
+            described
+                .iter()
+                .flat_map(|d| [&d.old, &d.new])
+                .flatten()
+                .filter(|side| side.mode.kind() != EntryKind::Commit)
+                .filter_map(|side| match side.source {
+                    Source::Object(id) => Some(id),
+                    Source::Disk(_) => None,
+                }),
+        )?;
         let mut files = Vec::with_capacity(described.len());
         let mut filters = None;
         for d in described {
@@ -72,8 +86,13 @@ impl Repository {
 }
 
 /// Tree-level changes for a commit or range, with rename detection as the
-/// repository configures it (`diff.renames`, on by default).
-pub(crate) fn tree_changes(repo: &gix::Repository, spec: &DiffSpec) -> Result<Vec<Change>> {
+/// repository configures it (`diff.renames`, on by default) when `renames`
+/// is set. Use `Repository::changes`, which works in partial clones too.
+pub(crate) fn tree_changes(
+    repo: &gix::Repository,
+    spec: &DiffSpec,
+    renames: bool,
+) -> Result<Vec<Change>> {
     let tree_of = |id: Oid| {
         crate::repository::find_commit(repo, id)?
             .tree()
@@ -90,7 +109,12 @@ pub(crate) fn tree_changes(repo: &gix::Repository, spec: &DiffSpec) -> Result<Ve
             return Err(other("diff trees", "not a commit or range diff"));
         }
     };
-    repo.diff_tree_to_tree(old.as_ref(), Some(&new), None)
+    let options = if renames {
+        None
+    } else {
+        Some(gix::diff::Options::default().with_rewrites(None))
+    };
+    repo.diff_tree_to_tree(old.as_ref(), Some(&new), options)
         .map_err(|e| other("diff trees", e))
 }
 

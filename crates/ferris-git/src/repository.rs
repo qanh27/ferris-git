@@ -60,6 +60,11 @@ impl Repository {
         self.cli.log().entries()
     }
 
+    /// Where a non-git command run for this repository is recorded.
+    pub fn command_log_sink(&self) -> &crate::CommandLog {
+        self.cli.log()
+    }
+
     /// The working tree, or `None` for a bare repository.
     pub fn workdir(&self) -> Option<&Path> {
         self.workdir.as_deref()
@@ -67,6 +72,11 @@ impl Repository {
 
     pub fn git_dir(&self) -> &Path {
         &self.git_dir
+    }
+
+    /// The repository's config file (shared by its worktrees).
+    pub fn config_path(&self) -> PathBuf {
+        self.local().common_dir().join("config")
     }
 
     pub fn is_bare(&self) -> bool {
