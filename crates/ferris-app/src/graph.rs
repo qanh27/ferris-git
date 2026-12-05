@@ -12,12 +12,16 @@ const FIRST_LANE_X: f32 = 18.;
 const RIGHT_PAD: f32 = 9.;
 /// The column is never narrower than three lanes.
 const MIN_LANES: u16 = 3;
+/// Nor wider than twenty: a history with hundreds of parallel lines (git's
+/// own has 188) would otherwise push the other columns out of the window.
+/// Lanes past it are clipped at the column's edge.
+const MAX_LANES: u16 = 20;
 
 /// Width of the graph column for a history whose widest row has `lanes` lanes.
 pub fn column_width(lanes: u16) -> f32 {
     FIRST_LANE_X
         + RIGHT_PAD
-        + metrics::GRAPH_LANE_SPACING.as_f32() * f32::from(lanes.max(MIN_LANES))
+        + metrics::GRAPH_LANE_SPACING.as_f32() * f32::from(lanes.clamp(MIN_LANES, MAX_LANES))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,7 +42,11 @@ pub fn graph_cell(
 ) -> impl IntoElement {
     canvas(
         |_, _, _| {},
-        move |bounds, (), window, _| paint(bounds, &layout, station, current, &t, window),
+        move |bounds, (), window, _| {
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint(bounds, &layout, station, current, &t, window)
+            })
+        },
     )
     .w(px(width))
     .h(metrics::ROW_HEIGHT)
@@ -187,6 +195,8 @@ mod tests {
         assert_eq!(column_width(1), 72.);
         assert_eq!(column_width(3), 72.);
         assert_eq!(column_width(4), 87.);
+        assert_eq!(column_width(20), 327.);
+        assert_eq!(column_width(188), 327., "capped at twenty lanes");
     }
 
     #[test]
