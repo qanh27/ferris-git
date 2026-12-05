@@ -30,6 +30,14 @@ pub struct CommitSummary {
     pub summary: String,
 }
 
+/// A commit an interactive rebase would replay, with its whole message
+/// (to start a reword from).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseCommit {
+    pub summary: CommitSummary,
+    pub message: String,
+}
+
 impl CommitSummary {
     pub fn is_merge(&self) -> bool {
         self.parents.len() > 1

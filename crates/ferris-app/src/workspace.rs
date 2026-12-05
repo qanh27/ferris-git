@@ -921,6 +921,16 @@ impl Render for Workspace {
                     this.file(FileAction::Blame(a.path.clone(), rev), w, cx)
                 }
             }))
+            .on_action(
+                cx.listener(|this, a: &actions::RebaseInteractively, w, cx| {
+                    let Ok(base) = ferris_core::Oid::from_hex(a.id.as_bytes()) else {
+                        return;
+                    };
+                    if let Some(repo) = this.active_repo().cloned() {
+                        repo.update(cx, |repo, cx| repo.open_rebase(base, w, cx));
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, a: &actions::RebaseOnto, _, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.ask_rebase(a.onto.clone(), cx));

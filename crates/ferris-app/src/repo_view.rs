@@ -40,6 +40,7 @@ use crate::graph::{self, Station};
 use crate::job_progress::{self, job_progress};
 use crate::op_banner;
 use crate::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
+use crate::rebase_dialog::{RebaseDialog, RebaseDialogEvent};
 use crate::search_view::{SearchEvent, SearchView};
 use crate::side_menu;
 use crate::sidebar::{self, Swatch};
@@ -98,6 +99,10 @@ pub struct RepoView {
     /// The open toolbar dialog (Pull, Push, New branch, Stash), and whether
     /// it still needs focus.
     op_dialog: Option<(Entity<OpDialog>, bool, Subscription)>,
+    /// The interactive rebase dialog; `bool` as for `op_dialog`.
+    rebase_dialog: Option<(Entity<RebaseDialog>, bool, Subscription)>,
+    /// Reading the commits for it; replacing it cancels an older read.
+    rebase_loading: Task<()>,
     /// Focus the commit form's Summary when File Status shows.
     focus_commit: bool,
     /// The running fetch, pull or push, and git's latest progress report.
@@ -313,6 +318,8 @@ impl RepoView {
                 dev_restored: false,
                 dev_opened: false,
                 op_dialog: None,
+                rebase_dialog: None,
+                rebase_loading: Task::ready(()),
                 dev_commanded: false,
                 focus_commit: false,
                 job: None,
@@ -1143,6 +1150,15 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `rebase-i:<rev>` opens the interactive rebase dialog after <rev>.
+        if let Some(rev) = command.strip_prefix("rebase-i:") {
+            self.dev_commanded = true;
+            match Oid::from_hex(rev.as_bytes()) {
+                Ok(base) => self.open_rebase(base, window, cx),
+                Err(_) => self.fail(format!("rebase-i: needs a full commit id, not {rev}"), cx),
+            }
+            return;
+        }
         // `rebase:<onto>` asks to rebase the current branch.
         if let Some(onto) = command.strip_prefix("rebase:") {
             self.dev_commanded = true;
@@ -1476,6 +1492,53 @@ impl RepoView {
                 side,
             }),
         }
+    }
+
+    /// Read the commits after `base` in the background, then open the
+    /// interactive rebase dialog for them (or say why not).
+    pub fn open_rebase(&mut self, base: Oid, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(branch) = self.current_branch() else {
+            return;
+        };
+        let read = self.service.rebase_plan_reader();
+        let job = cx.background_executor().spawn(async move { read(base) });
+        self.rebase_loading = cx.spawn_in(window, async move |this, cx| {
+            let result = job.await;
+            this.update_in(cx, |this, _, cx| {
+                let short = base.to_hex_with_len(7);
+                match result {
+                    Err(err) => this.fail(format!("Couldn't list the commits after {short}: {err}"), cx),
+                    Ok(commits) if commits.is_empty() => {
+                        this.fail(format!("No commits after {short} to rebase."), cx)
+                    }
+                    Ok(commits) if commits.iter().any(|c| c.summary.is_merge()) => this.fail(
+                        format!("There are merge commits after {short}. Interactive rebase would flatten them, so it isn't offered."),
+                        cx,
+                    ),
+                    Ok(commits) => this.show_rebase_dialog(base, branch, commits, cx),
+                }
+            })
+            .ok();
+        });
+    }
+
+    fn show_rebase_dialog(
+        &mut self,
+        base: Oid,
+        branch: String,
+        commits: Vec<ferris_core::RebaseCommit>,
+        cx: &mut Context<Self>,
+    ) {
+        let dialog = cx.new(|cx| RebaseDialog::new(base, branch, commits, cx));
+        let sub = cx.subscribe(&dialog, |this, _, event: &RebaseDialogEvent, cx| {
+            this.rebase_dialog = None;
+            if let RebaseDialogEvent::Run(op) = event {
+                this.start(op.clone(), cx);
+            }
+            cx.notify();
+        });
+        self.rebase_dialog = Some((dialog, true, sub));
+        cx.notify();
     }
 
     /// Ask, then rebase the current branch onto `onto` (a branch, or a
@@ -2155,7 +2218,14 @@ impl Render for RepoView {
             let focus = dialog.read(cx).initial_focus(cx);
             window.focus(&focus, cx);
         }
+        if let Some((dialog, needs_focus, _)) = &mut self.rebase_dialog
+            && std::mem::take(needs_focus)
+        {
+            let focus = dialog.read(cx).initial_focus();
+            window.focus(&focus, cx);
+        }
         let op_dialog = self.op_dialog.as_ref().map(|(d, ..)| d.clone());
+        let rebase_dialog = self.rebase_dialog.as_ref().map(|(d, ..)| d.clone());
         let dialog = self.confirm.as_ref().map(|(d, ..)| d.clone());
         // Dev aid (snapshot builds): FERRIS_SNAPSHOT_PROMPT shows the sign-in
         // dialog for that prompt text, as if git asked.
@@ -2189,6 +2259,7 @@ impl Render for RepoView {
             .child(self.sidebar(&t, cx))
             .child(main)
             .children(op_dialog)
+            .children(rebase_dialog)
             .children(dialog)
             .children(sign_in)
     }

@@ -105,7 +105,12 @@ pub fn enter(
 }
 
 /// One segment of a segmented control (History's "Show", File Status's view).
-pub fn segment(t: &Theme, id: &'static str, label: &'static str, chosen: bool) -> Stateful<Div> {
+pub fn segment(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    chosen: bool,
+) -> Stateful<Div> {
     div()
         .id(id)
         .tab_index(0)

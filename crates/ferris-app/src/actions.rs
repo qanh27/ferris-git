@@ -229,6 +229,13 @@ pub struct RebaseOnto {
     pub onto: String,
 }
 
+/// Open the interactive rebase dialog for the commits after `id`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RebaseInteractively {
+    pub id: String,
+}
+
 /// Select a commit in History.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]

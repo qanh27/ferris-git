@@ -216,6 +216,12 @@ pub enum GitOp {
     Rebase {
         onto: String,
     },
+    /// `git rebase -i <base>` with these steps for the commits after it.
+    /// A backup ref (`BEFORE_REBASE_REF`) keeps where the branch was.
+    RebaseInteractive {
+        base: Oid,
+        steps: Vec<RebaseStep>,
+    },
     /// Add `pattern` to the repository's top-level `.gitignore` (once), then
     /// take `untrack` out of the index so the pattern applies to them.
     Ignore {
@@ -242,6 +248,88 @@ pub enum ToolChange {
 }
 
 /// One side of a conflict, in git's words: `Ours` is HEAD's version,
+/// Where the branch was before the last interactive rebase.
+pub const BEFORE_REBASE_REF: &str = "refs/ferris/before-rebase";
+
+/// What an interactive rebase does with one commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebaseAction {
+    Pick,
+    /// Pick it with the step's new message.
+    Reword,
+    /// Fold into the commit before, joining the messages.
+    Squash,
+    /// Fold into the commit before, keeping that one's message.
+    Fixup,
+    /// Pick it, then stop so it can be amended.
+    Edit,
+    Drop,
+}
+
+impl RebaseAction {
+    pub const ALL: [RebaseAction; 6] = [
+        RebaseAction::Pick,
+        RebaseAction::Reword,
+        RebaseAction::Squash,
+        RebaseAction::Fixup,
+        RebaseAction::Edit,
+        RebaseAction::Drop,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RebaseAction::Pick => "Pick",
+            RebaseAction::Reword => "Reword",
+            RebaseAction::Squash => "Squash",
+            RebaseAction::Fixup => "Fixup",
+            RebaseAction::Edit => "Edit",
+            RebaseAction::Drop => "Drop",
+        }
+    }
+
+    /// Folds into the commit before it.
+    pub fn folds(self) -> bool {
+        matches!(self, RebaseAction::Squash | RebaseAction::Fixup)
+    }
+}
+
+/// One line of an interactive rebase, in the order they are replayed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebaseStep {
+    pub action: RebaseAction,
+    pub id: Oid,
+    /// The new message, for `Reword`.
+    pub message: Option<String>,
+}
+
+/// The todo file for `steps`. Rewords pick, then amend with a message file
+/// (`message_file(i)`), so git never needs an editor.
+pub fn rebase_todo(steps: &[RebaseStep], message_file: impl Fn(usize) -> PathBuf) -> String {
+    let mut todo = String::new();
+    for (i, step) in steps.iter().enumerate() {
+        let word = match step.action {
+            RebaseAction::Pick | RebaseAction::Reword => "pick",
+            RebaseAction::Squash => "squash",
+            RebaseAction::Fixup => "fixup",
+            RebaseAction::Edit => "edit",
+            RebaseAction::Drop => "drop",
+        };
+        todo.push_str(&format!("{word} {}\n", step.id));
+        if step.action == RebaseAction::Reword {
+            let file = shell_quote(&message_file(i).to_string_lossy());
+            todo.push_str(&format!(
+                "exec git commit --amend --allow-empty --cleanup=strip -F {file}\n"
+            ));
+        }
+    }
+    todo
+}
+
+/// `s` in single quotes for `sh`.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
 /// `Theirs` the one coming in. (During a rebase, HEAD is the branch being
 /// rebased onto, so `Ours` is theirs to the person rebasing.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -587,6 +675,14 @@ impl GitOp {
                 format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
             }
             GitOp::Rebase { onto } => format!("Rebase onto {onto}"),
+            GitOp::RebaseInteractive { base, steps } => format!(
+                "Rebase {} interactively onto {}",
+                match steps.len() {
+                    1 => "1 commit".to_owned(),
+                    n => format!("{n} commits"),
+                },
+                base.to_hex_with_len(7)
+            ),
             GitOp::Ignore { pattern, untrack } if untrack.is_empty() => {
                 format!("Ignore {pattern}")
             }
@@ -943,6 +1039,10 @@ impl GitOp {
                 )
             }
             GitOp::Rebase { onto } => (plain(&["rebase", onto]), None),
+            // The todo and the editor are set up by `run_op`.
+            GitOp::RebaseInteractive { base, .. } => {
+                (plain(&["rebase", "-i", &base.to_string()]), None)
+            }
             // Written by `run_op` itself; git only untracks.
             GitOp::Ignore { untrack, .. } => {
                 (with_paths(&["rm", "--cached", "-r", "-q"], untrack), None)
@@ -1167,6 +1267,9 @@ impl Repository {
         if let GitOp::Ignore { pattern, untrack } = op {
             return self.ignore(pattern, untrack, ctx);
         }
+        if let GitOp::RebaseInteractive { steps, .. } = op {
+            return self.rebase_interactive(op, steps, ctx);
+        }
         // `fetch --all` runs a child fetch per remote and does not pass
         // `--progress` on, so it would report nothing: fetch each in turn.
         if let GitOp::Fetch {
@@ -1213,6 +1316,85 @@ impl Repository {
     /// Each file takes `side`'s version and is staged, or is removed when
     /// that side has none. A path that isn't conflicted is refused before
     /// anything changes.
+    /// `GitOp::RebaseInteractive`: back up HEAD, write the todo and the
+    /// reword messages into the git dir, and have git's sequence editor
+    /// copy the todo in place of the one it made.
+    fn rebase_interactive(
+        &self,
+        op: &GitOp,
+        steps: &[RebaseStep],
+        ctx: &OpContext,
+    ) -> Result<OpOutcome> {
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        if steps.is_empty() {
+            return Err(fail("no commits to rebase".to_owned()));
+        }
+        if steps.first().is_some_and(|s| s.action.folds()) {
+            return Err(fail(
+                "the first commit can't be squashed: there is nothing before it to fold into"
+                    .to_owned(),
+            ));
+        }
+        if steps.iter().any(|s| {
+            s.action == RebaseAction::Reword
+                && s.message.as_deref().is_none_or(|m| m.trim().is_empty())
+        }) {
+            return Err(fail("a reworded commit needs a message".to_owned()));
+        }
+        let dir = self.git_dir().join("ferris-rebase");
+        // Left from a finished rebase; an `exec` may still need them until
+        // then, so they are cleared here rather than after.
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+        let message_file = |i: usize| dir.join(format!("message-{i}"));
+        for (i, step) in steps.iter().enumerate() {
+            if let Some(message) = step
+                .message
+                .as_ref()
+                .filter(|_| step.action == RebaseAction::Reword)
+            {
+                std::fs::write(message_file(i), message)
+                    .map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+            }
+        }
+        let todo = dir.join("todo");
+        std::fs::write(&todo, rebase_todo(steps, message_file))
+            .map_err(|e| fail(format!("couldn't write the plan: {e}")))?;
+
+        let backup = self.cli.run_with(
+            Request::new([
+                "update-ref",
+                "-m",
+                "ferris-git: before interactive rebase",
+                BEFORE_REBASE_REF,
+                "HEAD",
+            ])
+            .cancel(&ctx.cancel),
+        )?;
+        if !backup.success() {
+            return Err(classify(&backup));
+        }
+        let (args, _) = op.invocation();
+        let editor = format!("cp {}", shell_quote(&todo.to_string_lossy()));
+        let out = self.cli.run_with(
+            Request::new(args)
+                .cancel(&ctx.cancel)
+                .env("GIT_SEQUENCE_EDITOR", editor),
+        )?;
+        if !out.success() {
+            return Err(classify(&out));
+        }
+        Ok(OpOutcome {
+            stdout: out.stdout_str(),
+            command_line: out.command_line,
+            stderr: out.stderr,
+            duration: out.duration,
+        })
+    }
+
     /// `GitOp::Ignore`: the line goes in first, so a failed untrack leaves
     /// the file ignored-but-tracked (still safe) rather than untracked and
     /// about to be committed as deleted without the ignore.
@@ -1347,8 +1529,8 @@ mod tests {
     use ferris_core::{ApplyTarget, ExternalTool, GitError, Oid, Patch, RepoState};
 
     use super::{
-        CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode, ResetMode, Sequence,
-        SequencerAction, StashRef, ToolChange,
+        BEFORE_REBASE_REF, CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode,
+        RebaseAction, RebaseStep, ResetMode, Sequence, SequencerAction, StashRef, ToolChange,
     };
     use crate::{GitEnv, Repository};
 
@@ -1556,6 +1738,10 @@ mod tests {
             },
             GitOp::Rebase {
                 onto: "main".into(),
+            },
+            GitOp::RebaseInteractive {
+                base: Oid::from_hex(b"1111111111111111111111111111111111111111").unwrap(),
+                steps: vec![],
             },
             GitOp::Ignore {
                 pattern: "*.log".into(),
@@ -2395,6 +2581,101 @@ done
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn interactive_rebase_reorders_rewords_folds_and_can_be_undone() {
+        let fx = ferris_testutil::fixture("linear");
+        let base = fx.git(&["rev-parse", "HEAD"]);
+        let commit = |file: &str| {
+            std::fs::write(fx.path().join(file), format!("{file}\n")).unwrap();
+            fx.git(&["add", file]);
+            fx.git(&["commit", "-qm", file]);
+            Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap()
+        };
+        let (one, two, three, four) = (
+            commit("one.txt"),
+            commit("two.txt"),
+            commit("three.txt"),
+            commit("four.txt"),
+        );
+        let before = fx.git(&["rev-parse", "HEAD"]);
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+        let step = |action, id, message: Option<&str>| RebaseStep {
+            action,
+            id,
+            message: message.map(str::to_owned),
+        };
+        let base_id = Oid::from_hex(base.as_bytes()).unwrap();
+        // A message with a quote and a # line, to check the file is taken as is.
+        repo.run_op(
+            &GitOp::RebaseInteractive {
+                base: base_id,
+                steps: vec![
+                    step(RebaseAction::Pick, three, None),
+                    step(RebaseAction::Reword, one, Some("One's new message\n\nBody")),
+                    step(RebaseAction::Fixup, two, None),
+                    step(RebaseAction::Drop, four, None),
+                ],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(
+            fx.git(&["log", "--format=%s", &format!("{base}..HEAD")]),
+            "One's new message\nthree.txt"
+        );
+        assert_eq!(fx.git(&["log", "-1", "--format=%b"]), "Body");
+        assert_eq!(
+            fx.git(&["show", "--format=", "--name-only", "HEAD"]),
+            "one.txt\ntwo.txt",
+            "two folded into one"
+        );
+        assert!(!fx.path().join("four.txt").exists(), "dropped");
+        assert_eq!(Sequence::of(repo.state().unwrap()), None);
+
+        // The backup ref keeps where it was; resetting to it undoes it all.
+        assert_eq!(fx.git(&["rev-parse", BEFORE_REBASE_REF]), before);
+        fx.git(&["reset", "-q", "--hard", BEFORE_REBASE_REF]);
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+
+        // Edit stops part way; abort goes back.
+        repo.run_op(
+            &GitOp::RebaseInteractive {
+                base: base_id,
+                steps: vec![
+                    step(RebaseAction::Edit, one, None),
+                    step(RebaseAction::Pick, two, None),
+                ],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(Sequence::of(repo.state().unwrap()), Some(Sequence::Rebase));
+        repo.run_op(
+            &GitOp::Sequencer {
+                sequence: Sequence::Rebase,
+                action: SequencerAction::Abort,
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
+
+        // Plans git would refuse are refused before it starts.
+        for steps in [
+            vec![step(RebaseAction::Squash, one, None)],
+            vec![step(RebaseAction::Reword, one, Some("  "))],
+            vec![],
+        ] {
+            let op = GitOp::RebaseInteractive {
+                base: base_id,
+                steps,
+            };
+            assert!(repo.run_op(&op, &ctx).is_err(), "{op:?}");
+        }
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), before);
     }
 
     #[test]

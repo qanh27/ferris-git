@@ -7,8 +7,8 @@ use ferris_core::Oid;
 use ferris_service::ResetMode;
 
 use crate::actions::{
-    BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, RebaseOnto, ResetHere,
-    RevertCommit, TagHere,
+    BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, RebaseInteractively,
+    RebaseOnto, ResetHere, RevertCommit, TagHere,
 };
 use crate::side_menu::{Entry, item, show_entries};
 
@@ -74,6 +74,13 @@ pub fn entries(t: &Target) -> Vec<Entry> {
             ),
             t.is_head || t.busy || t.branch.is_none(),
         ),
+        disabled_if(
+            item(
+                "Rebase Children Interactively…",
+                RebaseInteractively { id: id.clone() },
+            ),
+            t.is_head || t.busy || t.branch.is_none(),
+        ),
         Entry::Separator,
         reset(reset_label("Keep Changes Staged"), ResetMode::Soft),
         reset(reset_label("Keep Changes Unstaged"), ResetMode::Mixed),
@@ -134,6 +141,7 @@ mod tests {
                 "Cherry-pick onto main",
                 "Revert Commit",
                 "Rebase main onto This Commit…",
+                "Rebase Children Interactively…",
                 "—",
                 "Reset main to Here, Keep Changes Staged",
                 "Reset main to Here, Keep Changes Unstaged",
@@ -167,6 +175,7 @@ mod tests {
                 "Check Out Commit…",
                 "Cherry-pick onto main",
                 "Rebase main onto This Commit…",
+                "Rebase Children Interactively…",
                 "Reset main to Here, Keep Changes Staged",
                 "Reset main to Here, Keep Changes Unstaged",
                 "Reset main to Here, Discard Changes…",
@@ -183,8 +192,8 @@ mod tests {
         };
         assert_eq!(
             off(&busy).len(),
-            6,
-            "cherry-pick, revert, rebase, three resets"
+            7,
+            "cherry-pick, revert, two rebases, three resets"
         );
         let detached = Target {
             branch: None,
@@ -194,7 +203,8 @@ mod tests {
         assert_eq!(d[4].0, "Cherry-pick onto HEAD");
         assert_eq!(d[6].0, "Rebase HEAD onto This Commit…");
         assert!(d[6].2, "nothing to rebase when detached");
-        assert_eq!(d[8].0, "Reset to Here, Keep Changes Staged");
-        assert!(d[8].2 && d[9].2 && d[10].2);
+        assert!(d[7].2, "nor interactively");
+        assert_eq!(d[9].0, "Reset to Here, Keep Changes Staged");
+        assert!(d[9].2 && d[10].2 && d[11].2);
     }
 }

@@ -70,6 +70,9 @@ pub struct Request<'a> {
     pub cancel: Option<&'a CancelToken>,
     /// Called on the calling thread for each stderr line, without its `\n` or `\r`.
     pub on_stderr_line: Option<&'a mut dyn FnMut(&str)>,
+    /// Set after the standard environment, so it can replace a default
+    /// (an interactive rebase's `GIT_SEQUENCE_EDITOR`).
+    pub env: Vec<(&'static str, OsString)>,
 }
 
 impl<'a> Request<'a> {
@@ -96,6 +99,11 @@ impl<'a> Request<'a> {
 
     pub fn on_stderr_line(mut self, f: &'a mut dyn FnMut(&str)) -> Self {
         self.on_stderr_line = Some(f);
+        self
+    }
+
+    pub fn env(mut self, key: &'static str, value: impl Into<OsString>) -> Self {
+        self.env.push((key, value.into()));
         self
     }
 }
@@ -221,6 +229,7 @@ impl GitCommand {
             stdin,
             cancel,
             mut on_stderr_line,
+            env,
         } = req;
         let command_line = command_line(&args);
         let subcommand = subcommand(&args);
@@ -267,6 +276,7 @@ impl GitCommand {
         for var in CLEARED_ENV {
             cmd.env_remove(var);
         }
+        cmd.envs(env);
         if let Some(askpass) = &self.env.askpass {
             cmd.envs(askpass.vars());
         }

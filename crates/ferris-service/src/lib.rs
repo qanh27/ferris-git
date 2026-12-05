@@ -33,8 +33,8 @@ pub use ferris_git::askpass;
 pub use ferris_git::credential::{self, Login};
 pub use ferris_git::{
     CloneOptions, CommandLogEntry, CommitOptions, ConflictSide, Discard, GitEnv, GitOp, LogOptions,
-    LogScope, MergeMode, OpContext, PullMode, ResetMode, ResetRecord, SEARCH_LIMIT, Sequence,
-    SequencerAction, StashRef, ToolChange,
+    LogScope, MergeMode, OpContext, PullMode, RebaseAction, RebaseStep, ResetMode, ResetRecord,
+    SEARCH_LIMIT, Sequence, SequencerAction, StashRef, ToolChange,
 };
 
 use history::HistoryBuilder;
@@ -487,6 +487,16 @@ impl RepoService {
     + 'static {
         let inner = self.inner.clone();
         move |mode, text| inner.repo.search(mode, text)
+    }
+
+    /// Lists the commits an interactive rebase onto `base` would replay,
+    /// from any thread.
+    pub fn rebase_plan_reader(
+        &self,
+    ) -> impl Fn(ferris_core::Oid) -> Result<Vec<ferris_core::RebaseCommit>> + Send + Sync + 'static
+    {
+        let inner = self.inner.clone();
+        move |base| inner.repo.rebase_plan(base)
     }
 
     /// Blames a file from any thread (Annotate Selected…); `None` blames
