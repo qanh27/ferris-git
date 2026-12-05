@@ -25,6 +25,8 @@ use crate::state::{self, AppState};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
 use crate::toolbar::{self, Command};
 
+mod browser;
+
 /// What a tab's close button does.
 type CloseHandler = Box<dyn Fn(&mut Window, &mut App)>;
 
@@ -51,6 +53,7 @@ pub struct Workspace {
     dev_cloned: bool,
     focus: FocusHandle,
     _appearance: Subscription,
+    browser: browser::Browser,
 }
 
 impl Workspace {
@@ -112,6 +115,7 @@ impl Workspace {
             error: None,
             clone: None,
             dev_cloned: false,
+            browser: browser::Browser::default(),
             focus: cx.focus_handle(),
             _appearance: appearance,
             state: state.clone(),
@@ -484,169 +488,6 @@ impl Workspace {
         )
     }
 
-    fn start_page(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
-        let recents = self.state.recents.iter().enumerate().map(|(ix, path)| {
-            let missing = !path.exists();
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            let text = div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .truncate()
-                        .text_color(if missing { t.faint } else { t.text })
-                        .child(name),
-                )
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(type_scale::SMALL_SIZE))
-                        .text_color(if missing { t.faint } else { t.muted })
-                        .child(display_path(path)),
-                );
-            let row = div()
-                .id(ElementId::NamedInteger("recent".into(), ix as u64))
-                .h(px(44.))
-                .flex()
-                .items_center()
-                .gap(px(12.))
-                .px(px(10.))
-                .rounded(metrics::RADIUS)
-                .border_2()
-                .border_color(transparent_black())
-                .child(text);
-            let path = path.clone();
-            if missing {
-                row.child(
-                    div()
-                        .id(ElementId::NamedInteger("locate".into(), ix as u64))
-                        .tab_index(0)
-                        .px(px(4.))
-                        .rounded(metrics::RADIUS)
-                        .border_2()
-                        .border_color(transparent_black())
-                        .text_color(t.link)
-                        .cursor_pointer()
-                        .hover(|s| s.underline())
-                        .focus_visible(|s| s.border_color(t.cobalt))
-                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                            this.pick(Some(path.clone()), window, cx)
-                        }))
-                        .child("Locate…"),
-                )
-            } else {
-                row.tab_index(0)
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.raised))
-                    .active(|s| s.bg(t.rule))
-                    .active(|s| s.bg(t.rule))
-                    .focus_visible(|s| s.border_color(t.cobalt))
-                    .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                        this.open_path(path.clone(), window, cx)
-                    }))
-            }
-        });
-        let has_recents = !self.state.recents.is_empty();
-        div()
-            .id("start-page")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.start_scroll)
-            .child(crate::controls::scrollbar(t, &self.start_scroll))
-            .flex()
-            .flex_col()
-            .items_center()
-            .pt(px(64.))
-            .child(
-                div()
-                    .w(px(520.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(
-                        div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Open a repository"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .id("open-repo")
-                                    .tab_index(0)
-                                    .h(px(32.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(metrics::RADIUS)
-                                    .bg(t.raised)
-                                    .border_1()
-                                    .border_color(t.rule)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.rule))
-                                    .focus_visible(|s| s.border_color(t.cobalt))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(OpenRepo), cx)
-                                    })
-                                    .child("Open…"),
-                            )
-                            .child(
-                                div()
-                                    .id("clone-repo")
-                                    .tab_index(0)
-                                    .h(px(32.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(metrics::RADIUS)
-                                    .bg(t.raised)
-                                    .border_1()
-                                    .border_color(t.rule)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.rule))
-                                    .focus_visible(|s| s.border_color(t.cobalt))
-                                    .on_click(|_, window, cx| {
-                                        window.dispatch_action(Box::new(CloneRepo), cx)
-                                    })
-                                    .child("Clone…"),
-                            )
-                            .child(
-                                div()
-                                    .text_color(t.muted)
-                                    .child("or drop a folder on this window"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .pt(px(18.))
-                            .font(fonts::heading())
-                            .text_size(px(type_scale::SMALL_SIZE))
-                            .text_color(t.faint)
-                            .child("RECENT"),
-                    )
-                    .when(has_recents, |d| {
-                        d.child(div().flex().flex_col().children(recents))
-                    })
-                    .when(!has_recents, |d| {
-                        d.child(
-                            div()
-                                .text_color(t.muted)
-                                .child("Repositories you open appear here."),
-                        )
-                    }),
-            )
-    }
-
     fn toolbar(&self, t: &Theme, cx: &App) -> impl IntoElement {
         let facts = self.active_repo().map(|r| r.read(cx).facts());
         let has_repo = facts.is_some();
@@ -751,6 +592,10 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
+        let mut start_page = self
+            .active_repo()
+            .is_none()
+            .then(|| self.start_page(&t, window, cx));
         if cfg!(feature = "snapshot")
             && !self.dev_cloned
             && std::env::var_os("FERRIS_SNAPSHOT_CLONE").is_some()
@@ -1000,7 +845,7 @@ impl Render for Workspace {
                     }))
                     .map(|d| match self.active_repo().cloned() {
                         Some(repo) => d.child(repo),
-                        None => d.child(self.start_page(&t, cx)),
+                        None => d.children(start_page.take()),
                     }),
             )
             .when_some(self.clone.as_ref(), |d, (dialog, _, _)| {

@@ -22,6 +22,13 @@ pub struct Discarded {
     pub backup: Backup,
 }
 
+/// A named group of bookmarked repositories, on the start page.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BookmarkGroup {
+    pub name: String,
+    pub repos: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
@@ -35,6 +42,15 @@ pub struct AppState {
     pub discarded: Vec<Discarded>,
     /// Commit messages, newest first, for the commit form's Recent list.
     pub messages: Vec<String>,
+    /// Bookmarked repositories, in groups, in the order shown.
+    pub groups: Vec<BookmarkGroup>,
+}
+
+/// `path`'s name or full path contains `query`, ignoring case. An empty
+/// query matches everything.
+pub fn matches(path: &Path, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    query.is_empty() || path.to_string_lossy().to_lowercase().contains(&query)
 }
 
 impl AppState {
@@ -75,6 +91,107 @@ impl AppState {
         {
             self.discarded.remove(ix);
         }
+    }
+
+    pub fn is_bookmarked(&self, path: &Path) -> bool {
+        self.groups
+            .iter()
+            .any(|g| g.repos.iter().any(|p| p == path))
+    }
+
+    /// Bookmark `path` in the first group, made as "Bookmarks" if there is none.
+    pub fn bookmark(&mut self, path: &Path) {
+        if self.is_bookmarked(path) {
+            return;
+        }
+        if self.groups.is_empty() {
+            self.groups.push(BookmarkGroup {
+                name: "Bookmarks".to_owned(),
+                repos: Vec::new(),
+            });
+        }
+        self.groups[0].repos.push(path.to_path_buf());
+    }
+
+    pub fn unbookmark(&mut self, path: &Path) {
+        for g in &mut self.groups {
+            g.repos.retain(|p| p != path);
+        }
+    }
+
+    /// `base`, or `base 2`, `base 3`… whichever no group has.
+    fn free_name(&self, base: &str) -> String {
+        let taken = |n: &str| self.groups.iter().any(|g| g.name == n);
+        if !taken(base) {
+            return base.to_owned();
+        }
+        (2..)
+            .map(|i| format!("{base} {i}"))
+            .find(|n| !taken(n))
+            .unwrap_or_else(|| base.to_owned())
+    }
+
+    /// Add an empty group named `base` (or a free variant); its index.
+    pub fn add_group(&mut self, base: &str) -> usize {
+        let name = self.free_name(base);
+        self.groups.push(BookmarkGroup {
+            name,
+            repos: Vec::new(),
+        });
+        self.groups.len() - 1
+    }
+
+    /// Rename group `ix`. Refused (false) when empty or another group's name.
+    pub fn rename_group(&mut self, ix: usize, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty()
+            || self
+                .groups
+                .iter()
+                .enumerate()
+                .any(|(i, g)| i != ix && g.name == name)
+        {
+            return false;
+        }
+        match self.groups.get_mut(ix) {
+            Some(g) => {
+                g.name = name.to_owned();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn remove_group(&mut self, ix: usize) {
+        if ix < self.groups.len() {
+            self.groups.remove(ix);
+        }
+    }
+
+    /// Move a bookmark to the end of group `to`.
+    pub fn move_bookmark(&mut self, path: &Path, to: usize) {
+        if to >= self.groups.len() || !self.is_bookmarked(path) {
+            return;
+        }
+        self.unbookmark(path);
+        self.groups[to].repos.push(path.to_path_buf());
+    }
+
+    /// A new group named after `folder` holding `found`, less any already
+    /// bookmarked. The number added.
+    pub fn add_scanned(&mut self, folder: &str, found: &[PathBuf]) -> usize {
+        let new: Vec<PathBuf> = found
+            .iter()
+            .filter(|p| !self.is_bookmarked(p))
+            .cloned()
+            .collect();
+        if new.is_empty() {
+            return 0;
+        }
+        let ix = self.add_group(folder);
+        let n = new.len();
+        self.groups[ix].repos = new;
+        n
     }
 
     /// Point a recent entry somewhere else (after "Locate…").
@@ -124,9 +241,60 @@ pub fn save(path: &Path, state: &AppState) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, MAX_DISCARDED, MAX_MESSAGES, MAX_RECENTS, load, save};
+    use super::{AppState, MAX_DISCARDED, MAX_MESSAGES, MAX_RECENTS, load, matches, save};
     use ferris_core::{Backup, Oid};
     use std::path::PathBuf;
+
+    #[test]
+    fn bookmarks_live_in_groups_once_each() {
+        let mut s = AppState::default();
+        let (a, b) = (PathBuf::from("/code/a"), PathBuf::from("/code/b"));
+        s.bookmark(&a);
+        s.bookmark(&a);
+        assert_eq!(s.groups.len(), 1);
+        assert_eq!(s.groups[0].name, "Bookmarks");
+        assert_eq!(s.groups[0].repos, std::slice::from_ref(&a), "once");
+        let work = s.add_group("New group");
+        assert_eq!(s.add_group("New group"), 2);
+        assert_eq!(s.groups[2].name, "New group 2");
+        assert!(s.rename_group(work, " Work "));
+        assert_eq!(s.groups[work].name, "Work");
+        assert!(!s.rename_group(work, "Bookmarks"), "taken");
+        assert!(!s.rename_group(work, "  "), "empty");
+        s.move_bookmark(&a, work);
+        assert!(s.groups[0].repos.is_empty());
+        assert_eq!(s.groups[work].repos, std::slice::from_ref(&a));
+        s.move_bookmark(&b, work);
+        assert!(!s.is_bookmarked(&b), "only bookmarks move");
+        assert_eq!(s.add_scanned("code", &[a.clone(), b.clone()]), 1);
+        assert_eq!(s.groups.last().unwrap().name, "code");
+        assert_eq!(s.groups.last().unwrap().repos, std::slice::from_ref(&b));
+        assert_eq!(
+            s.add_scanned("code", &[a.clone(), b.clone()]),
+            0,
+            "all known"
+        );
+        s.remove_group(work);
+        assert!(!s.is_bookmarked(&a));
+        s.unbookmark(&b);
+        assert!(!s.is_bookmarked(&b));
+    }
+
+    #[test]
+    fn the_filter_matches_name_or_path() {
+        let p = PathBuf::from("/Users/me/Code/Ferris-Git");
+        assert!(matches(&p, ""));
+        assert!(matches(&p, "ferris"));
+        assert!(matches(&p, "code/fer"));
+        assert!(!matches(&p, "zed"));
+    }
+
+    #[test]
+    fn old_state_files_load_without_groups() {
+        let s: AppState = serde_json::from_str(r#"{"recents":["/a"]}"#).unwrap();
+        assert!(s.groups.is_empty());
+        assert_eq!(s.recents, [PathBuf::from("/a")]);
+    }
 
     fn temp() -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -148,6 +316,10 @@ mod tests {
             recents: vec!["/b".into(), "/a".into()],
             discarded: Vec::new(),
             messages: vec!["Fix it".into()],
+            groups: vec![super::BookmarkGroup {
+                name: "Work".into(),
+                repos: vec!["/a".into()],
+            }],
         };
         save(&path, &state).unwrap();
         assert_eq!(load(&path), state);

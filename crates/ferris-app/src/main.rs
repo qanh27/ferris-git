@@ -26,6 +26,7 @@ mod logs;
 mod op_banner;
 mod op_dialog;
 mod rebase_dialog;
+mod repo_scan;
 mod repo_settings;
 mod repo_view;
 mod resolve;
