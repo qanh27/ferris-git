@@ -133,6 +133,12 @@ struct Inner {
     /// Bumped as each status load starts; the newest published one is kept so
     /// an older load that finishes late never replaces a newer result.
     status_latest: Latest,
+    /// The whole staged and unstaged diffs, numbered as they are asked for:
+    /// they reload with every status change (and option change), and an
+    /// older one that finishes late must not replace what lines are staged
+    /// from.
+    staged_diff_latest: Latest,
+    unstaged_diff_latest: Latest,
     refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
@@ -171,6 +177,8 @@ impl RepoService {
             history_opts: Mutex::default(),
             status: RwLock::default(),
             status_latest: Latest::default(),
+            staged_diff_latest: Latest::default(),
+            unstaged_diff_latest: Latest::default(),
             refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
             job_cancel: Mutex::new(None),
@@ -283,12 +291,27 @@ impl RepoService {
             DiffSpec::Staged { .. } | DiffSpec::Unstaged { .. } => "working diff",
             _ => "diff",
         };
+        fn latest<'a>(inner: &'a Inner, spec: &DiffSpec) -> Option<&'a Latest> {
+            match spec {
+                DiffSpec::Staged { path: None } => Some(&inner.staged_diff_latest),
+                DiffSpec::Unstaged { path: None } => Some(&inner.unstaged_diff_latest),
+                _ => None,
+            }
+        }
+        // Numbered when asked for, not when the pool gets to it.
+        let generation = latest(&self.inner, &spec).map(Latest::begin);
         run(&self.inner, job, move |inner| {
             let files = inner.repo.diff(&spec, &opts)?;
-            inner.send(Event::DiffLoaded {
-                spec,
-                files: Arc::new(files),
-            });
+            let send = || {
+                inner.send(Event::DiffLoaded {
+                    spec: spec.clone(),
+                    files: Arc::new(files),
+                })
+            };
+            match (latest(inner, &spec), generation) {
+                (Some(latest), Some(g)) => latest.publish(g, send),
+                _ => send(),
+            }
             Ok(())
         });
     }
@@ -955,6 +978,24 @@ impl Inner {
         // Sent under the lock (the channel is unbounded, so this never blocks)
         // so events arrive in the same order as the snapshots were stored.
         self.send(Event::HistoryChanged(snapshot));
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::Latest;
+
+    #[test]
+    fn a_load_asked_for_earlier_that_finishes_later_is_dropped() {
+        let latest = Latest::default();
+        let (old, new) = (latest.begin(), latest.begin());
+        let mut sent = Vec::new();
+        latest.publish(new, || sent.push("new"));
+        latest.publish(old, || sent.push("old"));
+        assert_eq!(sent, ["new"]);
+        let newest = latest.begin();
+        latest.publish(newest, || sent.push("newest"));
+        assert_eq!(sent, ["new", "newest"]);
     }
 }
 

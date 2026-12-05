@@ -38,6 +38,15 @@ fn busy(path: &Path) -> bool {
     std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())
 }
 
+/// `~` and `~/…` as the home folder; everything else as typed.
+fn expand_home(into: &str, home: Option<&Path>) -> PathBuf {
+    match (into.strip_prefix('~'), home) {
+        (Some(""), Some(home)) => home.to_path_buf(),
+        (Some(rest), Some(home)) if rest.starts_with('/') => home.join(&rest[1..]),
+        _ => PathBuf::from(into),
+    }
+}
+
 /// What to clone, or why the Clone button is off (`None`: just incomplete).
 fn options(
     url: &str,
@@ -49,7 +58,12 @@ fn options(
     if url.is_empty() || into.is_empty() {
         return Err(None);
     }
-    let into = PathBuf::from(into);
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let into = expand_home(into, home.as_deref());
+    // A relative path would land wherever the app was started from.
+    if !into.is_absolute() {
+        return Err(Some("Enter a full path, like ~/Code/app".to_owned()));
+    }
     if busy(&into) {
         return Err(Some(
             "A folder with files is already at that path".to_owned(),
@@ -548,7 +562,7 @@ impl Render for CloneDialog {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use super::{default_into, options};
+    use super::{default_into, expand_home, options};
 
     #[test]
     fn where_follows_the_url_and_busy_folders_are_refused() {
@@ -557,6 +571,18 @@ mod tests {
             Some(PathBuf::from("/Users/me/app"))
         );
         assert_eq!(options("", "/tmp/x", "", false), Err(None));
+        let home = Some(Path::new("/Users/me"));
+        assert_eq!(expand_home("~", home), PathBuf::from("/Users/me"));
+        assert_eq!(
+            expand_home("~/Code/a", home),
+            PathBuf::from("/Users/me/Code/a")
+        );
+        assert_eq!(expand_home("~other/a", home), PathBuf::from("~other/a"));
+        assert_eq!(expand_home("/opt/a", home), PathBuf::from("/opt/a"));
+        assert_eq!(
+            options("https://h/r.git", "Code/app", "", false),
+            Err(Some("Enter a full path, like ~/Code/app".into()))
+        );
         let busy = std::env::temp_dir().join(format!("ferris-busy-{}", std::process::id()));
         std::fs::create_dir_all(&busy).unwrap();
         std::fs::write(busy.join("f"), "x").unwrap();
