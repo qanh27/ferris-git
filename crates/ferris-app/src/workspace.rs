@@ -132,7 +132,9 @@ impl Workspace {
             _appearance: appearance,
             state: state.clone(),
         };
-        for path in &state.tabs {
+        // The saved active tab, counted among the tabs that did reopen.
+        let mut active = None;
+        for (ix, path) in state.tabs.iter().enumerate() {
             // A saved tab that no longer opens is dropped; it stays in
             // recents. Say why, or a wrong git setting closes every tab
             // without a word.
@@ -140,6 +142,9 @@ impl Workspace {
                 Ok(repo) => {
                     this.watch(&repo, cx);
                     this.repos.push(repo);
+                    if ix <= state.active {
+                        active = Some(this.repos.len() - 1);
+                    }
                 }
                 Err(err) => {
                     tracing::warn!("could not reopen {}: {err:#}", path.display());
@@ -147,7 +152,8 @@ impl Workspace {
                 }
             }
         }
-        this.active = state.active.min(this.repos.len().saturating_sub(1));
+        // If the active tab didn't reopen, the one before it; else the first.
+        this.active = active.unwrap_or(0);
         for path in paths {
             this.open_path(path, window, cx);
         }

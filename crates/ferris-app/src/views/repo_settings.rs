@@ -351,13 +351,19 @@ impl RepoSettingsView {
             return;
         };
         let url = Self::text(&self.edit_url, cx).trim().to_owned();
-        let shown = self
+        // An edit of the hidden form keeps the hidden credentials, rather
+        // than writing "***" into the config as the user name.
+        let original = self
             .settings
             .as_ref()
             .and_then(|s| s.remotes.iter().find(|(n, _)| *n == name))
-            .map(|(_, u)| ferris_core::redact(u).into_owned());
-        // Unchanged (or still the hidden form of a URL with a token): keep it.
-        if !url.is_empty() && !url.starts_with('-') && Some(&url) != shown.as_ref() {
+            .map(|(_, u)| u.clone());
+        let url = match &original {
+            Some(original) => with_hidden_credentials(&url, original),
+            None => url,
+        };
+        // Unchanged: nothing to run.
+        if !url.is_empty() && !url.starts_with('-') && Some(&url) != original.as_ref() {
             cx.emit(RepoSettingsEvent::Run(GitOp::SetRemoteUrl { name, url }));
         }
         cx.notify();
@@ -718,8 +724,46 @@ impl Render for RepoSettingsView {
     }
 }
 
+/// `edited` with the credentials `redact` hid as `***` put back from
+/// `original`: `https://***@host/b.git` from `https://u:t@host/a.git` gives
+/// `https://u:t@host/b.git`.
+fn with_hidden_credentials(edited: &str, original: &str) -> String {
+    let userinfo = |url: &str| -> Option<(usize, usize)> {
+        let start = url.find("://")? + 3;
+        let end = url[start..]
+            .find(['/', '?', '#'])
+            .map_or(url.len(), |e| start + e);
+        let at = url[start..end].rfind('@')?;
+        Some((start, start + at))
+    };
+    match (userinfo(edited), userinfo(original)) {
+        (Some((s, e)), Some((os, oe))) if &edited[s..e] == "***" => {
+            format!("{}{}{}", &edited[..s], &original[os..oe], &edited[e..])
+        }
+        _ => edited.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn editing_a_hidden_url_keeps_its_credentials() {
+        let original = "https://u:TOKEN@host/a.git";
+        assert_eq!(
+            super::with_hidden_credentials("https://***@host/b.git", original),
+            "https://u:TOKEN@host/b.git"
+        );
+        assert_eq!(
+            super::with_hidden_credentials("https://me@other/b.git", original),
+            "https://me@other/b.git",
+            "new credentials typed in are kept"
+        );
+        assert_eq!(
+            super::with_hidden_credentials("git@host:b.git", original),
+            "git@host:b.git"
+        );
+    }
+
     use ferris_core::{IdentityKey, RepoSettings};
     use ferris_service::GitOp;
 

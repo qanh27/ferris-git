@@ -27,11 +27,17 @@ impl RepoFacts {
     /// Where a push goes: the upstream's remote, else `origin`, else the
     /// first remote.
     pub fn push_remote(&self) -> Option<&str> {
+        // The longest match: with remotes `origin` and `origin/fork`,
+        // `origin/fork/main` is on the second.
         if let Some((up, ..)) = &self.upstream
-            && let Some(remote) = self.remotes.iter().find(|r| {
-                up.strip_prefix(r.as_str())
-                    .is_some_and(|rest| rest.starts_with('/'))
-            })
+            && let Some(remote) = self
+                .remotes
+                .iter()
+                .filter(|r| {
+                    up.strip_prefix(r.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+                })
+                .max_by_key(|r| r.len())
         {
             return Some(remote);
         }
@@ -125,7 +131,9 @@ pub fn state(command: Command, facts: Option<&RepoFacts>) -> ToolState {
         },
         Command::Push if f.remotes.is_empty() => off("No remote to push to. Add one first"),
         Command::Push => match &f.upstream {
-            Some((_, 0, _)) => off("Nothing to push"),
+            // Behind with nothing ahead: only a force push does anything,
+            // and the dialog offers it.
+            Some((_, 0, 0)) => off("Nothing to push"),
             Some((_, ahead, _)) => on(*ahead),
             None => on(0),
         },
@@ -237,8 +245,13 @@ mod tests {
         assert_eq!(state(Push, Some(&f)).badge, 2, "ahead");
         assert_eq!(f.push_remote(), Some("origin"));
         assert_eq!(
-            why(Push, Some(&on_main(Some((0, 1))))),
+            why(Push, Some(&on_main(Some((0, 0))))),
             Some("Nothing to push")
+        );
+        assert_eq!(
+            state(Push, Some(&on_main(Some((0, 1))))).enabled,
+            Ok(()),
+            "behind only: a force push can still rewind the remote"
         );
         let new = on_main(None);
         assert_eq!(
