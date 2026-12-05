@@ -222,9 +222,9 @@ fn last_shown_lines(file: &FileDiff) -> (usize, usize) {
     })
 }
 
-fn evict<V>(spans: &mut HashMap<Oid, V>, open: &[Option<Oid>]) {
+fn evict<V>(spans: &mut HashMap<(Oid, PathBuf), V>, open: &[Option<Oid>]) {
     if spans.len() > SPANS_KEPT {
-        spans.retain(|id, _| open.contains(&Some(*id)));
+        spans.retain(|(id, _), _| open.contains(&Some(*id)));
     }
 }
 
@@ -234,8 +234,10 @@ pub struct DiffView {
     /// The user chose "Show anyway" for this large file.
     show_large: bool,
     /// Highlighted blobs; `None` when a blob cannot be highlighted.
-    spans: HashMap<Oid, Option<Highlighted>>,
-    pending: HashSet<Oid>,
+    /// By blob and path: the grammar comes from the path, so the same
+    /// content as `a.txt` and as `a.rs` is highlighted twice.
+    spans: HashMap<(Oid, PathBuf), Option<Highlighted>>,
+    pending: HashSet<(Oid, PathBuf)>,
     read_blob: BlobReader,
     scroll: UniformListScrollHandle,
     /// `Some` makes the diff stageable.
@@ -529,12 +531,13 @@ impl DiffView {
         let (need_old, need_new) = last_shown_lines(&file);
         for (id, upto) in [(file.old_id, need_old), (file.new_id, need_new)] {
             let Some(id) = id else { continue };
-            let done = match self.spans.get(&id) {
+            let key = (id, path.clone());
+            let done = match self.spans.get(&key) {
                 Some(Some(h)) => h.covers(upto),
                 Some(None) => true, // can't be highlighted
                 None => false,
             };
-            if done || !self.pending.insert(id) {
+            if done || !self.pending.insert(key.clone()) {
                 continue;
             }
             let read = self.read_blob.clone();
@@ -554,8 +557,8 @@ impl DiffView {
             cx.spawn(async move |this, cx| {
                 let spans = job.await;
                 this.update(cx, |this, cx| {
-                    this.pending.remove(&id);
-                    this.spans.insert(id, spans);
+                    this.pending.remove(&key);
+                    this.spans.insert(key, spans);
                     // The file shown may have changed meanwhile and need
                     // more of this blob, or the other one.
                     this.request_highlights(cx);
@@ -754,13 +757,15 @@ impl DiffView {
         let code_size = px(f32::from(settings.code_size));
         let selection = Rc::new(self.selection.clone());
         let view = cx.entity().downgrade();
+        // The key `request_highlights` used.
+        let path: PathBuf = file.path().cloned().unwrap_or_default();
         let old = file
             .old_id
-            .and_then(|id| self.spans.get(&id).cloned().flatten())
+            .and_then(|id| self.spans.get(&(id, path.clone())).cloned().flatten())
             .map(|h| h.spans);
         let new = file
             .new_id
-            .and_then(|id| self.spans.get(&id).cloned().flatten())
+            .and_then(|id| self.spans.get(&(id, path.clone())).cloned().flatten())
             .map(|h| h.spans);
         let list = uniform_list("diff-rows", rows.len(), move |range, _, _| {
             range
@@ -1181,12 +1186,14 @@ pub(crate) mod tests {
     fn the_highlight_cache_keeps_only_the_open_file_once_full() {
         use ferris_core::Oid;
         let id = |n: u8| Oid::from_hex(format!("{n:040x}").as_bytes()).unwrap();
-        let mut spans: std::collections::HashMap<Oid, ()> =
-            (0..=super::SPANS_KEPT as u8).map(|n| (id(n), ())).collect();
+        let key = |n: u8| (id(n), std::path::PathBuf::from("a.rs"));
+        let mut spans: std::collections::HashMap<_, ()> = (0..=super::SPANS_KEPT as u8)
+            .map(|n| (key(n), ()))
+            .collect();
         let open = [Some(id(3)), None];
         super::evict(&mut spans, &open);
-        assert_eq!(spans.keys().copied().collect::<Vec<_>>(), [id(3)]);
-        spans.extend((10..20).map(|n| (id(n), ())));
+        assert_eq!(spans.keys().cloned().collect::<Vec<_>>(), [key(3)]);
+        spans.extend((10..20).map(|n| (key(n), ())));
         super::evict(&mut spans, &open);
         assert_eq!(spans.len(), 11, "under the cap, nothing goes");
     }

@@ -250,7 +250,9 @@ pub struct FileStatusView {
     staged_diffs: Diffs,
     unstaged_diffs: Diffs,
     /// Untracked files' contents, loaded one at a time when selected.
-    untracked_diffs: HashMap<PathBuf, Arc<FileDiff>>,
+    /// `None` when git has no diff for it (a nested repository, or a file
+    /// gone since the status): asked once, not again until the next status.
+    untracked_diffs: HashMap<PathBuf, Option<Arc<FileDiff>>>,
     staged_list: Entity<VirtualList>,
     unstaged_list: Entity<VirtualList>,
     diff: Entity<DiffView>,
@@ -433,9 +435,8 @@ impl FileStatusView {
             DiffSpec::Staged { path: None } => self.staged_diffs = by_path(),
             DiffSpec::Unstaged { path: None } => self.unstaged_diffs = by_path(),
             DiffSpec::Unstaged { path: Some(p) } => {
-                if let Some(f) = files.first() {
-                    self.untracked_diffs.insert(p.clone(), Arc::new(f.clone()));
-                }
+                self.untracked_diffs
+                    .insert(p.clone(), files.first().map(|f| Arc::new(f.clone())));
             }
             _ => return,
         }
@@ -948,13 +949,15 @@ impl FileStatusView {
                 match side {
                     Side::Staged => self.staged_diffs.get(&item.path).cloned(),
                     Side::Unstaged if item.state == FileState::Untracked => {
-                        let found = self.untracked_diffs.get(&item.path).cloned();
-                        if found.is_none() {
-                            cx.emit(FileStatusEvent::LoadDiff(DiffSpec::Unstaged {
-                                path: Some(item.path.clone()),
-                            }));
+                        match self.untracked_diffs.get(&item.path) {
+                            Some(found) => found.clone(),
+                            None => {
+                                cx.emit(FileStatusEvent::LoadDiff(DiffSpec::Unstaged {
+                                    path: Some(item.path.clone()),
+                                }));
+                                None
+                            }
                         }
-                        found
                     }
                     Side::Unstaged => self.unstaged_diffs.get(&item.path).cloned(),
                 }

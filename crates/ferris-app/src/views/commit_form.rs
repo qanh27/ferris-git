@@ -273,7 +273,10 @@ impl CommitForm {
         } else {
             self.amend = true;
             let typed = self.values(cx);
-            let empty = typed.0.trim().is_empty() && typed.1.trim().is_empty();
+            // Still the commit template (untouched) counts as empty, or the
+            // last commit would be amended with the template's text.
+            let empty = (typed.0.trim().is_empty() && typed.1.trim().is_empty())
+                || self.target.template.as_deref().map(template_values) == Some(typed.clone());
             self.saved = Some(typed);
             if empty && let Some(head) = self.target.head_message.clone() {
                 self.set_values(split_message(&head), window, cx);
@@ -821,5 +824,20 @@ mod tests {
         assert_eq!(got.len(), 1);
         assert!(got[0].amend);
         assert_eq!(got[0].message, "Draft\n");
+    }
+
+    /// A form still holding the commit template is untouched: amending
+    /// starts from the last message, not the template.
+    #[gpui_kit::test]
+    fn amend_replaces_an_untouched_template(cx: &mut TestAppContext) {
+        let (form, _, cx) = form(cx);
+        cx.update(|window, cx| {
+            form.update(cx, |f, cx| {
+                f.target.template = Some("PROJ-: ".into());
+                f.set_values(("PROJ-: ".into(), String::new()), window, cx);
+                f.toggle_amend(window, cx);
+                assert_eq!(f.values(cx), ("Last one".into(), "With a body.".into()));
+            })
+        });
     }
 }
