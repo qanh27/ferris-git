@@ -73,10 +73,14 @@ impl Repository {
         self.workdir.is_none()
     }
 
-    /// A thread-local gix handle with an object cache sized for history walks.
+    /// A thread-local gix handle with a small object cache. Measured on git's
+    /// own history (83k commits): 4 MiB walks it as fast as 64 MiB did (and
+    /// diffs commits as fast) but peaks at 41 MB instead of 116 MB; with no
+    /// cache the walk takes nearly twice as long. Each handle has its own
+    /// cache, so a big one is paid again by every thread working at once.
     pub(crate) fn local(&self) -> gix::Repository {
         let mut repo = self.gix.to_thread_local();
-        repo.object_cache_size_if_unset(64 * 1024 * 1024);
+        repo.object_cache_size_if_unset(4 * 1024 * 1024);
         repo
     }
 }
