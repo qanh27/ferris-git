@@ -210,6 +210,12 @@ pub enum GitOp {
         path: PathBuf,
         source: Oid,
     },
+    /// Add `pattern` to the repository's top-level `.gitignore` (once), then
+    /// take `untrack` out of the index so the pattern applies to them.
+    Ignore {
+        pattern: String,
+        untrack: Vec<PathBuf>,
+    },
     /// Fetch objects a partial clone left on its promisor remote, by id
     /// (what git runs itself when it needs one).
     FetchObjects {
@@ -574,6 +580,13 @@ impl GitOp {
             GitOp::RestoreFile { path, source } => {
                 format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
             }
+            GitOp::Ignore { pattern, untrack } if untrack.is_empty() => {
+                format!("Ignore {pattern}")
+            }
+            GitOp::Ignore { pattern, untrack } => format!(
+                "Ignore {pattern} and stop tracking {}",
+                targets(untrack, "nothing")
+            ),
             GitOp::FetchObjects { remote, ids } => match ids.len() {
                 1 => format!("Download 1 missing object from {remote}"),
                 n => format!("Download {n} missing objects from {remote}"),
@@ -921,6 +934,10 @@ impl GitOp {
                     None,
                 )
             }
+            // Written by `run_op` itself; git only untracks.
+            GitOp::Ignore { untrack, .. } => {
+                (with_paths(&["rm", "--cached", "-r", "-q"], untrack), None)
+            }
             // The ids go in on stdin. No negotiation: we know exactly what
             // we want, and the filter keeps the fetch to those objects.
             GitOp::FetchObjects { remote, ids } => (
@@ -996,7 +1013,20 @@ impl GitOp {
 
     /// The command line it runs, as the command log shows it.
     pub fn command_line(&self) -> String {
-        crate::cli::command_line(&self.invocation().0)
+        match self {
+            GitOp::Ignore { pattern, untrack } => {
+                let append = format!("append {pattern} to .gitignore");
+                if untrack.is_empty() {
+                    append
+                } else {
+                    format!(
+                        "{append}; {}",
+                        crate::cli::command_line(&self.invocation().0)
+                    )
+                }
+            }
+            _ => crate::cli::command_line(&self.invocation().0),
+        }
     }
 }
 
@@ -1125,6 +1155,9 @@ impl Repository {
         if let GitOp::TakeSide { paths, side } = op {
             return self.take_side(paths, *side, ctx);
         }
+        if let GitOp::Ignore { pattern, untrack } = op {
+            return self.ignore(pattern, untrack, ctx);
+        }
         // `fetch --all` runs a child fetch per remote and does not pass
         // `--progress` on, so it would report nothing: fetch each in turn.
         if let GitOp::Fetch {
@@ -1171,6 +1204,59 @@ impl Repository {
     /// Each file takes `side`'s version and is staged, or is removed when
     /// that side has none. A path that isn't conflicted is refused before
     /// anything changes.
+    /// `GitOp::Ignore`: the line goes in first, so a failed untrack leaves
+    /// the file ignored-but-tracked (still safe) rather than untracked and
+    /// about to be committed as deleted without the ignore.
+    fn ignore(&self, pattern: &str, untrack: &[PathBuf], ctx: &OpContext) -> Result<OpOutcome> {
+        let started = std::time::Instant::now();
+        let op = GitOp::Ignore {
+            pattern: pattern.to_owned(),
+            untrack: untrack.to_vec(),
+        };
+        let fail = |stderr: String| GitError::Other {
+            command: op.command_line(),
+            stderr,
+        };
+        let pattern = pattern.trim();
+        if pattern.is_empty() || pattern.contains('\n') {
+            return Err(fail("the pattern must be one line".to_owned()));
+        }
+        let workdir = self
+            .workdir()
+            .ok_or_else(|| fail("a bare repository has no working tree".to_owned()))?;
+        let file = workdir.join(".gitignore");
+        let mut text = match std::fs::read_to_string(&file) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(fail(format!("couldn't read .gitignore: {e}"))),
+        };
+        if !text.lines().any(|line| line.trim_end() == pattern) {
+            if !text.is_empty() && !text.ends_with('\n') {
+                text.push('\n');
+            }
+            text.push_str(pattern);
+            text.push('\n');
+            std::fs::write(&file, text)
+                .map_err(|e| fail(format!("couldn't write .gitignore: {e}")))?;
+        }
+        let (mut stdout, mut stderr) = (String::new(), String::new());
+        if !untrack.is_empty() {
+            let (args, _) = op.invocation();
+            let out = self.cli.run_with(Request::new(args).cancel(&ctx.cancel))?;
+            if !out.success() {
+                return Err(classify(&out));
+            }
+            stdout = out.stdout_str();
+            stderr = out.stderr;
+        }
+        Ok(OpOutcome {
+            command_line: op.command_line(),
+            stdout,
+            stderr,
+            duration: started.elapsed(),
+        })
+    }
+
     fn take_side(
         &self,
         paths: &[PathBuf],
@@ -1458,6 +1544,14 @@ mod tests {
             GitOp::RestoreFile {
                 path: "a.txt".into(),
                 source: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
+            },
+            GitOp::Ignore {
+                pattern: "*.log".into(),
+                untrack: vec![],
+            },
+            GitOp::Ignore {
+                pattern: "/build/".into(),
+                untrack: vec!["build/out.o".into()],
             },
             GitOp::FetchObjects {
                 remote: "origin".into(),
@@ -2232,6 +2326,59 @@ done
         )
         .unwrap();
         assert_eq!(rev(&fx, "from-second"), rev(&fx, "HEAD~1"));
+    }
+
+    #[test]
+    fn ignore_appends_once_and_untracks_a_tracked_file() {
+        let fx = ferris_testutil::fixture("linear");
+        // No final newline: the pattern must still go on its own line.
+        std::fs::write(fx.path().join(".gitignore"), "target").unwrap();
+        std::fs::write(fx.path().join("debug.log"), "x\n").unwrap();
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+        let ignore = |pattern: &str, untrack: Vec<PathBuf>| {
+            repo.run_op(
+                &GitOp::Ignore {
+                    pattern: pattern.into(),
+                    untrack,
+                },
+                &ctx,
+            )
+            .unwrap()
+        };
+        ignore("*.log", vec![]);
+        ignore("*.log", vec![]);
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join(".gitignore")).unwrap(),
+            "target\n*.log\n",
+            "added once, on its own line"
+        );
+        assert_eq!(fx.git(&["check-ignore", "debug.log"]), "debug.log");
+
+        // A tracked file: ignored and out of the index, still on disk.
+        let out = ignore("/file1.txt", vec!["file1.txt".into()]);
+        assert!(
+            out.command_line
+                .starts_with("append /file1.txt to .gitignore; git")
+        );
+        assert_eq!(fx.git(&["ls-files", "--", "file1.txt"]), "");
+        assert!(fx.path().join("file1.txt").exists());
+        assert_eq!(
+            fx.git(&["status", "--porcelain", "--", "file1.txt"]),
+            "D  file1.txt"
+        );
+        // Recovery: put it back in the index and take the line out.
+        fx.git(&["reset", "-q", "--", "file1.txt"]);
+        assert_eq!(fx.git(&["status", "--porcelain", "--", "file1.txt"]), "");
+
+        let bad = repo.run_op(
+            &GitOp::Ignore {
+                pattern: "a\nb".into(),
+                untrack: vec![],
+            },
+            &ctx,
+        );
+        assert!(bad.is_err(), "one line only");
     }
 
     #[test]

@@ -15,8 +15,6 @@ use crate::side_menu::{Entry, disabled_if, item};
 
 const HISTORY_READY: bool = true;
 const BLAME_READY: bool = true;
-/// The Ignore dialog isn't built yet either.
-const IGNORE_READY: bool = false;
 
 /// A file in a commit's changed files.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -189,8 +187,14 @@ pub fn status_entries(f: &StatusFile) -> Vec<Entry> {
     out.extend(history(path, String::new(), !untracked));
     out.push(Entry::Separator);
     out.push(disabled_if(
-        item("Ignore…", IgnoreFile { path: path.clone() }),
-        !IGNORE_READY,
+        item(
+            "Ignore…",
+            IgnoreFile {
+                path: path.clone(),
+                tracked: !untracked,
+            },
+        ),
+        conflicted,
     ));
     out.push(disabled_if(
         item("Stop Tracking…", StopTrackingFile { path: path.clone() }),
@@ -322,7 +326,7 @@ mod tests {
                 "Log Selected…",
                 "Annotate Selected…",
                 "—",
-                "(Ignore…)",
+                "Ignore…",
                 "Stop Tracking…",
             ]
         );

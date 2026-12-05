@@ -1143,6 +1143,12 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `ignore:<path>` opens the Ignore dialog for a tracked file.
+        if let Some(path) = command.strip_prefix("ignore:") {
+            self.dev_commanded = true;
+            self.file_action(FileAction::Ignore(path.into(), true), window, cx);
+            return;
+        }
         if let Some(text) = command.strip_prefix("search:") {
             self.dev_commanded = true;
             self.open_search(window, cx);
@@ -1413,7 +1419,7 @@ impl RepoView {
     }
 
     /// Show the `ix`th changed file in the diff pane, once diffs are loaded.
-    pub fn file_action(&mut self, action: FileAction, cx: &mut Context<Self>) {
+    pub fn file_action(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         let tool = || crate::settings::get(cx).tools.diff_and_merge.clone();
         match action {
             FileAction::DiffTool(path, change) => self.service.run_op(GitOp::DiffTool {
@@ -1443,6 +1449,11 @@ impl RepoView {
                 let dialog = cx.new(|cx| ConfirmDialog::stop_tracking(&path, cx));
                 let op = GitOp::StopTracking { paths: vec![path] };
                 self.confirm_then(dialog, Pending::Run(op), cx);
+            }
+            FileAction::Ignore(path, tracked) => {
+                // Patterns use `/`, whatever the platform.
+                let path = path.to_string_lossy().replace('\\', "/");
+                self.open_op_dialog(DialogKind::Ignore { path, tracked }, window, cx);
             }
             FileAction::Log(path) => {
                 self.remember_back();
@@ -1910,6 +1921,8 @@ pub enum FileAction {
     Log(PathBuf),
     /// Blame the file at a commit, or the working tree's version.
     Blame(PathBuf, Option<Oid>),
+    /// Open the Ignore dialog (`true`: the file is tracked).
+    Ignore(PathBuf, bool),
 }
 
 /// What a sidebar menu item asks for; see `side_menu`.

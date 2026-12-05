@@ -256,9 +256,9 @@ impl Workspace {
     }
 
     /// A file menu item, for the tab it was chosen in.
-    fn file(&mut self, action: FileAction, cx: &mut Context<Self>) {
+    fn file(&mut self, action: FileAction, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(repo) = self.active_repo().cloned() {
-            repo.update(cx, |repo, cx| repo.file_action(action, cx));
+            repo.update(cx, |repo, cx| repo.file_action(action, window, cx));
         }
     }
 
@@ -891,34 +891,34 @@ impl Render for Workspace {
                     cx.reveal_path(&path);
                 }
             }))
-            .on_action(cx.listener(|this, a: &actions::DiffToolFile, _, cx| {
-                this.file(FileAction::DiffTool(a.path.clone(), a.change), cx)
+            .on_action(cx.listener(|this, a: &actions::DiffToolFile, w, cx| {
+                this.file(FileAction::DiffTool(a.path.clone(), a.change), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::ResetFile, _, cx| {
+            .on_action(cx.listener(|this, a: &actions::ResetFile, w, cx| {
                 if let Some(id) = oid(&a.source) {
-                    this.file(FileAction::Reset(a.path.clone(), id), cx)
+                    this.file(FileAction::Reset(a.path.clone(), id), w, cx)
                 }
             }))
-            .on_action(cx.listener(|this, a: &actions::StageFile, _, cx| {
-                this.file(FileAction::Stage(a.path.clone()), cx)
+            .on_action(cx.listener(|this, a: &actions::StageFile, w, cx| {
+                this.file(FileAction::Stage(a.path.clone()), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::UnstageFile, _, cx| {
-                this.file(FileAction::Unstage(a.path.clone()), cx)
+            .on_action(cx.listener(|this, a: &actions::UnstageFile, w, cx| {
+                this.file(FileAction::Unstage(a.path.clone()), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::DiscardFile, _, cx| {
-                this.file(FileAction::Discard(a.path.clone(), a.untracked), cx)
+            .on_action(cx.listener(|this, a: &actions::DiscardFile, w, cx| {
+                this.file(FileAction::Discard(a.path.clone(), a.untracked), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::StopTrackingFile, _, cx| {
-                this.file(FileAction::StopTracking(a.path.clone()), cx)
+            .on_action(cx.listener(|this, a: &actions::StopTrackingFile, w, cx| {
+                this.file(FileAction::StopTracking(a.path.clone()), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::ResolveFile, _, cx| {
-                this.file(FileAction::Resolve(a.path.clone(), a.side), cx)
+            .on_action(cx.listener(|this, a: &actions::ResolveFile, w, cx| {
+                this.file(FileAction::Resolve(a.path.clone(), a.side), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::BlameFile, _, cx| {
+            .on_action(cx.listener(|this, a: &actions::BlameFile, w, cx| {
                 // An empty rev blames the working tree's version.
                 let rev = oid(&a.rev);
                 if rev.is_some() || a.rev.is_empty() {
-                    this.file(FileAction::Blame(a.path.clone(), rev), cx)
+                    this.file(FileAction::Blame(a.path.clone(), rev), w, cx)
                 }
             }))
             .on_action(cx.listener(|this, a: &actions::ShowCommit, _, cx| {
@@ -926,11 +926,14 @@ impl Render for Workspace {
                     repo.update(cx, |repo, cx| repo.show_commit(id, cx));
                 }
             }))
-            .on_action(cx.listener(|this, a: &actions::LogFile, _, cx| {
-                this.file(FileAction::Log(a.path.clone()), cx)
+            .on_action(cx.listener(|this, a: &actions::IgnoreFile, w, cx| {
+                this.file(FileAction::Ignore(a.path.clone(), a.tracked), w, cx)
             }))
-            .on_action(cx.listener(|this, a: &actions::MergeToolFile, _, cx| {
-                this.file(FileAction::MergeTool(a.path.clone()), cx)
+            .on_action(cx.listener(|this, a: &actions::LogFile, w, cx| {
+                this.file(FileAction::Log(a.path.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::MergeToolFile, w, cx| {
+                this.file(FileAction::MergeTool(a.path.clone()), w, cx)
             }))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| {
                 if let Some(repo) = this.active_repo() {

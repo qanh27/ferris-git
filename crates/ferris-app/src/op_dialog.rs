@@ -57,6 +57,12 @@ pub enum DialogKind {
         target: String,
         existing: Vec<String>,
     },
+    Ignore {
+        /// The file, relative to the repository, with `/` separators.
+        path: String,
+        /// In the index: ignoring it also stops tracking it.
+        tracked: bool,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -100,17 +106,58 @@ const MERGE_MODES: [(MergeMode, &str); 4] = [
 ];
 
 /// The radio choices a dialog offers, with their heading.
-fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<&'static str>)> {
+fn choices(kind: &DialogKind) -> Option<(&'static str, Vec<String>)> {
+    let labels = |l: &[&str]| l.iter().map(|s| (*s).to_owned()).collect();
     match kind {
         DialogKind::Pull { .. } => Some((
             "How to bring in their commits",
-            PULL_MODES.iter().map(|m| m.1).collect(),
+            labels(&PULL_MODES.map(|m| m.1)),
         )),
-        DialogKind::Merge { .. } => {
-            Some(("How to merge", MERGE_MODES.iter().map(|m| m.1).collect()))
-        }
+        DialogKind::Merge { .. } => Some(("How to merge", labels(&MERGE_MODES.map(|m| m.1)))),
+        DialogKind::Ignore { path, .. } => Some((
+            "What to ignore",
+            ignore_choices(path).into_iter().map(|c| c.0).collect(),
+        )),
         _ => None,
     }
+}
+
+/// The Ignore dialog's choices for `path`: a label and the pattern it puts
+/// in the field. Patterns are anchored to the top of the repository, where
+/// the line is written.
+fn ignore_choices(path: &str) -> Vec<(String, String)> {
+    let mut out = vec![("This file only".to_owned(), format!("/{}", escape(path)))];
+    let name = path.rsplit('/').next().unwrap_or(path);
+    if let Some((stem, ext)) = name.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+    {
+        out.push((format!("Every .{ext} file"), format!("*.{}", escape(ext))));
+    }
+    if let Some((dir, _)) = path.rsplit_once('/') {
+        out.push((
+            format!("Everything in {dir}/"),
+            format!("/{}/", escape(dir)),
+        ));
+    }
+    out
+}
+
+/// A name as a .gitignore pattern that matches only itself.
+fn escape(name: &str) -> String {
+    let mut out = String::with_capacity(name.len());
+    for (i, c) in name.chars().enumerate() {
+        if matches!(c, '\\' | '*' | '?' | '[') || (i == 0 && matches!(c, '#' | '!')) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    // Trailing spaces are dropped unless escaped.
+    if out.ends_with(' ') {
+        out.pop();
+        out.push_str("\\ ");
+    }
+    out
 }
 
 /// The radio picked when the dialog opens.
@@ -251,6 +298,19 @@ fn build(
             include_untracked: on(Opt::Untracked),
             keep_index: on(Opt::KeepIndex),
         },
+        DialogKind::Ignore { path, tracked } => {
+            let pattern = text.trim();
+            if pattern.is_empty() {
+                return Err(None);
+            }
+            if pattern.starts_with('#') {
+                return Err(Some("A line starting with # is a comment".to_owned()));
+            }
+            GitOp::Ignore {
+                pattern: pattern.to_owned(),
+                untrack: if *tracked { vec![path.into()] } else { vec![] },
+            }
+        }
     })
 }
 
@@ -279,7 +339,7 @@ fn options(kind: &DialogKind) -> Vec<(Opt, String, bool)> {
             v
         }
         DialogKind::Branch { .. } => vec![(Opt::Checkout, "Check it out".to_owned(), true)],
-        DialogKind::Tag { .. } | DialogKind::Merge { .. } => vec![],
+        DialogKind::Tag { .. } | DialogKind::Merge { .. } | DialogKind::Ignore { .. } => vec![],
         DialogKind::Stash { .. } => vec![
             (Opt::Untracked, "Include untracked files".to_owned(), true),
             (
@@ -308,6 +368,7 @@ impl DialogKind {
             DialogKind::Stash { .. } => "Stash changes".to_owned(),
             DialogKind::Tag { .. } => "New tag".to_owned(),
             DialogKind::Merge { .. } => "Merge".to_owned(),
+            DialogKind::Ignore { .. } => "Ignore".to_owned(),
         }
     }
 
@@ -347,6 +408,20 @@ impl DialogKind {
             DialogKind::Tag { context, .. } => context.clone(),
             DialogKind::Merge { into, .. } => format!("Into {into}"),
             DialogKind::Stash { changes } => plural(*changes, "changed file"),
+            DialogKind::Ignore {
+                path,
+                tracked: false,
+            } => {
+                format!(
+                    "Adds a line to the .gitignore at the top of the repository, so git stops listing {path}."
+                )
+            }
+            DialogKind::Ignore {
+                path,
+                tracked: true,
+            } => format!(
+                "Adds a line to the .gitignore at the top of the repository. {path} is tracked, so it also stops being tracked: it stays on disk, and the next commit records it as deleted."
+            ),
         }
     }
 
@@ -355,6 +430,7 @@ impl DialogKind {
             DialogKind::Branch { .. } | DialogKind::Tag { .. } => Some("Name"),
             DialogKind::Merge { .. } => Some("Branch"),
             DialogKind::Stash { .. } => Some("Message (optional)"),
+            DialogKind::Ignore { .. } => Some("Pattern"),
             _ => None,
         }
     }
@@ -367,6 +443,7 @@ impl DialogKind {
             DialogKind::Stash { .. } => "Stash",
             DialogKind::Tag { .. } => "Create tag",
             DialogKind::Merge { .. } => "Merge",
+            DialogKind::Ignore { .. } => "Ignore",
         }
     }
 }
@@ -391,6 +468,8 @@ impl OpDialog {
     pub fn new(kind: DialogKind, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let preset = match &kind {
             DialogKind::Merge { preset, .. } => preset.clone(),
+            // The first choice's pattern; picking another replaces it.
+            DialogKind::Ignore { path, .. } => ignore_choices(path).into_iter().next().map(|c| c.1),
             _ => None,
         };
         let input = kind.field().map(|_| {
@@ -629,11 +708,18 @@ impl Render for OpDialog {
                                         ("dialog-mode", i),
                                         (Role::RadioButton, self.choice == i),
                                         radio_mark(&t, self.choice == i),
-                                        l.to_owned(),
+                                        l,
                                     )
                                     .on_click(cx.listener(
-                                        move |this, _: &ClickEvent, _, cx| {
+                                        move |this, _: &ClickEvent, window, cx| {
                                             this.choice = i;
+                                            // Ignore's choices fill the pattern.
+                                            if let DialogKind::Ignore { path, .. } = &this.kind
+                                                && let Some((_, pattern)) =
+                                                    ignore_choices(path).into_iter().nth(i)
+                                            {
+                                                this.fill(&pattern, window, cx);
+                                            }
                                             cx.notify();
                                         },
                                     ))
@@ -708,7 +794,9 @@ impl Render for OpDialog {
 mod tests {
     use ferris_service::{GitOp, MergeMode, PullMode};
 
-    use super::{DialogKind, Opt, build, choices, initial_choice, name_problem, options};
+    use super::{
+        DialogKind, Opt, build, choices, ignore_choices, initial_choice, name_problem, options,
+    };
 
     /// Enter presses what has focus: in the field it runs the op, on Cancel
     /// it cancels (it used to run the op from anywhere).
@@ -994,6 +1082,52 @@ mod tests {
             start: Some("3f2a1c9aaaa".into()),
         };
         assert_eq!(from_commit.context(), "From 3f2a1c9 Fix the parser");
+    }
+
+    #[test]
+    fn ignore_offers_the_file_its_extension_and_its_folder() {
+        let patterns =
+            |p: &str| -> Vec<String> { ignore_choices(p).into_iter().map(|c| c.1).collect() };
+        assert_eq!(
+            patterns("src/logs/debug.log"),
+            ["/src/logs/debug.log", "*.log", "/src/logs/"]
+        );
+        assert_eq!(patterns("Makefile"), ["/Makefile"]);
+        assert_eq!(patterns(".env"), ["/.env"], "a dotfile has no extension");
+        // Glob characters and a leading # match only this file.
+        assert_eq!(patterns("#a[1]*.txt")[0], "/\\#a\\[1]\\*.txt");
+        let labels: Vec<String> = ignore_choices("src/a.log")
+            .into_iter()
+            .map(|c| c.0)
+            .collect();
+        assert_eq!(
+            labels,
+            ["This file only", "Every .log file", "Everything in src/"]
+        );
+    }
+
+    #[test]
+    fn ignoring_a_tracked_file_also_untracks_it() {
+        let kind = |tracked| DialogKind::Ignore {
+            path: "build/out.o".into(),
+            tracked,
+        };
+        assert_eq!(
+            build(&kind(true), " *.o ", &[], 1),
+            Ok(GitOp::Ignore {
+                pattern: "*.o".into(),
+                untrack: vec!["build/out.o".into()],
+            })
+        );
+        assert_eq!(
+            build(&kind(false), "*.o", &[], 0),
+            Ok(GitOp::Ignore {
+                pattern: "*.o".into(),
+                untrack: vec![],
+            })
+        );
+        assert_eq!(build(&kind(false), "  ", &[], 0), Err(None));
+        assert!(build(&kind(false), "# note", &[], 0).is_err());
     }
 
     #[test]

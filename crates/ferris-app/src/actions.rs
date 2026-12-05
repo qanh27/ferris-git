@@ -270,6 +270,8 @@ pub struct StopTrackingFile {
 #[action(namespace = ferris, no_json)]
 pub struct IgnoreFile {
     pub path: std::path::PathBuf,
+    /// In the index: ignoring it also stops tracking it.
+    pub tracked: bool,
 }
 
 /// Resolve a conflicted file with one side, in git's terms (the menu has
