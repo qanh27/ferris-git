@@ -29,6 +29,7 @@ actions!(
         CloseTab,
         ShowFileStatus,
         ShowHistory,
+        JumpToCommit,
         ToggleStage,
         UnstageSelected,
         ClearSelection,
@@ -414,6 +415,7 @@ pub fn menus() -> Vec<Menu> {
         Menu::new("View").items([
             MenuItem::action("File Status", ShowFileStatus),
             MenuItem::action("History", ShowHistory),
+            MenuItem::action("Jump to Commit…", JumpToCommit),
             MenuItem::separator(),
             MenuItem::action("Command Log", ToggleCommandLog),
             MenuItem::action("Refresh", Refresh),
@@ -473,6 +475,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-c", ToggleCommandLog, None),
         KeyBinding::new("cmd-1", ShowFileStatus, None),
         KeyBinding::new("cmd-2", ShowHistory, None),
+        KeyBinding::new("cmd-l", JumpToCommit, None),
         // In the File Status lists; other lists ignore them.
         KeyBinding::new("space", ToggleStage, Some(LIST_CONTEXT)),
         KeyBinding::new("backspace", UnstageSelected, Some(LIST_CONTEXT)),
@@ -558,6 +561,7 @@ mod tests {
             record!(
                 ShowFileStatus,
                 ShowHistory,
+                JumpToCommit,
                 Refresh,
                 ToggleCommandLog,
                 OpenRepo,
@@ -587,6 +591,7 @@ mod tests {
         for (keys, action) in [
             ("cmd-1", ShowFileStatus.name()),
             ("cmd-2", ShowHistory.name()),
+            ("cmd-l", JumpToCommit.name()),
             ("cmd-r", Refresh.name()),
             ("cmd-shift-c", ToggleCommandLog.name()),
             ("cmd-o", OpenRepo.name()),

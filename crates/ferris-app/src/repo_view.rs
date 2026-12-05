@@ -21,7 +21,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::actions::{ShowFileStatus, ShowHistory, ToggleCommandLog};
+use gpui_kit::base::input::{InputEvent, InputState};
+
+use crate::actions::{JumpToCommit, ShowFileStatus, ShowHistory, ToggleCommandLog};
 use crate::assets::icon;
 use crate::blame_view::{BlameEvent, BlameView};
 use crate::command_log::{CommandLogEvent, CommandLogView, details, details_text};
@@ -103,6 +105,11 @@ pub struct RepoView {
     rebase_dialog: Option<(Entity<RebaseDialog>, bool, Subscription)>,
     /// Reading the commits for it; replacing it cancels an older read.
     rebase_loading: Task<()>,
+    /// History's Jump field; made on first render (it needs the window).
+    jump: Option<(Entity<InputState>, Subscription)>,
+    /// Focus the Jump field on the next render.
+    jump_focus: bool,
+    jumping: Task<()>,
     /// Focus the commit form's Summary when File Status shows.
     focus_commit: bool,
     /// The running fetch, pull or push, and git's latest progress report.
@@ -320,6 +327,9 @@ impl RepoView {
                 op_dialog: None,
                 rebase_dialog: None,
                 rebase_loading: Task::ready(()),
+                jump: None,
+                jump_focus: false,
+                jumping: Task::ready(()),
                 dev_commanded: false,
                 focus_commit: false,
                 job: None,
@@ -1150,6 +1160,14 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `jump:<text>` jumps to a commit, as typed in the Jump field.
+        if let Some(text) = command.strip_prefix("jump:") {
+            self.dev_commanded = true;
+            let input = self.jump_input(window, cx);
+            input.update(cx, |i, cx| i.set_value(text.to_owned(), window, cx));
+            self.jump_to(text.to_owned(), cx);
+            return;
+        }
         // `rebase-i:<rev>` opens the interactive rebase dialog after <rev>.
         if let Some(rev) = command.strip_prefix("rebase-i:") {
             self.dev_commanded = true;
@@ -1492,6 +1510,58 @@ impl RepoView {
                 side,
             }),
         }
+    }
+
+    /// The Jump field, made the first time.
+    pub(super) fn jump_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = &self.jump {
+            return input.clone();
+        }
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Jump to commit, branch or tag (⌘L)")
+        });
+        let sub = cx.subscribe(&input, |this: &mut Self, input, e: &InputEvent, cx| {
+            if let InputEvent::PressEnter { .. } = e {
+                let text = input.read(cx).value().to_string();
+                this.jump_to(text, cx);
+            }
+        });
+        self.jump = Some((input.clone(), sub));
+        input
+    }
+
+    /// Resolve `text` in the background and select its commit in History.
+    fn jump_to(&mut self, text: String, cx: &mut Context<Self>) {
+        let text = text.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let read = self.service.resolve_reader();
+        let lookup = text.clone();
+        let job = cx.background_executor().spawn(async move { read(&lookup) });
+        self.jumping = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| match result {
+                Ok(Some(id)) => this.show_commit(id, cx),
+                Ok(None) => this.fail(
+                    format!("No commit, branch or tag is named {text}. Check the spelling, or type more of the commit ID."),
+                    cx,
+                ),
+                Err(err) => this.fail(format!("Couldn't look up {text}: {err}"), cx),
+            })
+            .ok();
+        });
+    }
+
+    /// ⌘L: show History and put the cursor in the Jump field.
+    fn focus_jump(&mut self, cx: &mut Context<Self>) {
+        self.show_screen(Screen::History, cx);
+        self.jump_focus = true;
+        cx.notify();
     }
 
     /// Read the commits after `base` in the background, then open the
@@ -2181,7 +2251,7 @@ impl Render for RepoView {
                 .min_h_0()
                 .flex()
                 .flex_col()
-                .child(self.filter_bar(&t, cx))
+                .child(self.filter_bar(&t, window, cx))
                 .children(self.notice(&t, cx))
                 .child(self.column_header(&t))
                 .child(self.history_body(&t, cx))
@@ -2217,6 +2287,10 @@ impl Render for RepoView {
         {
             let focus = dialog.read(cx).initial_focus(cx);
             window.focus(&focus, cx);
+        }
+        if self.screen == Screen::History && std::mem::take(&mut self.jump_focus) {
+            let input = self.jump_input(window, cx);
+            input.update(cx, |i, cx| i.focus(window, cx));
         }
         if let Some((dialog, needs_focus, _)) = &mut self.rebase_dialog
             && std::mem::take(needs_focus)
@@ -2256,6 +2330,7 @@ impl Render for RepoView {
                 cx.listener(|this, _: &ShowHistory, _, cx| this.show_screen(Screen::History, cx)),
             )
             .on_action(cx.listener(|this, _: &ToggleCommandLog, _, cx| this.toggle_log(cx)))
+            .on_action(cx.listener(|this, _: &JumpToCommit, _, cx| this.focus_jump(cx)))
             .child(self.sidebar(&t, cx))
             .child(main)
             .children(op_dialog)

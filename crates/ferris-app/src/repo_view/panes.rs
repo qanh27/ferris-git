@@ -410,7 +410,16 @@ impl RepoView {
         }
     }
 
-    pub(super) fn filter_bar(&self, t: &Theme, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn filter_bar(
+        &mut self,
+        t: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let jump = self.jump_input(window, cx);
+        let style = crate::commit_form::CommitForm::style(t);
+        jump.update(cx, |s, _| s.set_editor_style(style));
+        let jump_focused = jump.read(cx).focus_handle(cx).is_focused(window);
         let o = self.opts.clone();
         let all = o.scope == LogScope::AllBranches;
         let with = |f: fn(&mut LogOptions)| {
@@ -474,6 +483,21 @@ impl RepoView {
                     true,
                 )
                 .on_click(with(|o| o.first_parent_only = !o.first_parent_only)),
+            )
+            .child(div().flex_1())
+            .child(
+                crate::commit_form::CommitForm::field(t, jump_focused)
+                    .w(px(300.))
+                    .flex_none()
+                    .h(px(30.))
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(gpui_kit::base::input::Input::new(&jump)),
+                    ),
             )
     }
 

@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use ferris_core::{CommitSummary, Result, SearchMode};
+use ferris_core::{CommitSummary, Oid, Result, SearchMode};
 
 use super::file_log::{FORMAT, parse_header};
 use crate::repository::Repository;
@@ -11,6 +11,27 @@ use crate::repository::Repository;
 pub const SEARCH_LIMIT: usize = 500;
 
 impl Repository {
+    /// The commit `text` names: a full or short id, a branch, a tag, or
+    /// other revision syntax (`HEAD~2`). `None` when it names nothing or
+    /// a short id is ambiguous.
+    pub fn resolve_commit(&self, text: &str) -> Result<Option<Oid>> {
+        let text = text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let out = self.cli.run([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            &format!("{text}^{{commit}}"),
+        ])?;
+        if !out.success() {
+            return Ok(None);
+        }
+        Ok(Oid::from_hex(out.stdout_str().trim().as_bytes()).ok())
+    }
+
     /// Commits on any branch matching `text` as `mode` says, newest first,
     /// at most `SEARCH_LIMIT + 1` (one more than shown, to tell a full list
     /// from a cut one). Empty text finds nothing.
@@ -29,22 +50,10 @@ impl Repository {
                 if !text.chars().all(|c| c.is_ascii_hexdigit()) {
                     return Ok(Vec::new());
                 }
-                let out = self.cli.run([
-                    "rev-parse",
-                    "--verify",
-                    "--quiet",
-                    "--end-of-options",
-                    &format!("{text}^{{commit}}"),
-                ])?;
-                // Unknown or ambiguous: no result, not an error.
-                if !out.success() {
+                let Some(id) = self.resolve_commit(text)? else {
                     return Ok(Vec::new());
-                }
-                args.extend([
-                    "-1".into(),
-                    "--no-walk".into(),
-                    out.stdout_str().trim().into(),
-                ]);
+                };
+                args.extend(["-1".into(), "--no-walk".into(), id.to_string().into()]);
             }
             _ => {
                 args.extend(["--all".into(), format!("-n{}", SEARCH_LIMIT + 1).into()]);
@@ -77,6 +86,25 @@ impl Repository {
 mod tests {
     use super::*;
     use crate::GitEnv;
+
+    #[test]
+    fn names_resolve_to_commits() {
+        let fx = ferris_testutil::fixture("linear");
+        fx.git(&["tag", "-a", "-m", "v", "v1", "HEAD~1"]);
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        let id = |rev: &str| repo.resolve_commit(rev).unwrap().map(|o| o.to_string());
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        assert_eq!(id(&head[..7]), Some(head.clone()));
+        assert_eq!(id(&fx.git(&["branch", "--show-current"])), Some(head));
+        assert_eq!(
+            id(" v1 "),
+            Some(fx.git(&["rev-parse", "HEAD~1"])),
+            "an annotated tag peels"
+        );
+        assert_eq!(id("no-such-thing"), None);
+        assert_eq!(id("--all"), None, "never an option");
+        assert_eq!(id(""), None);
+    }
 
     #[test]
     fn each_mode_finds_what_git_log_finds() {

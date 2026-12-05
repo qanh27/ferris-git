@@ -489,6 +489,15 @@ impl RepoService {
         move |mode, text| inner.repo.search(mode, text)
     }
 
+    /// Resolves an id, branch, tag or revision to a commit from any thread
+    /// (Jump to Commit).
+    pub fn resolve_reader(
+        &self,
+    ) -> impl Fn(&str) -> Result<Option<ferris_core::Oid>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |text| inner.repo.resolve_commit(text)
+    }
+
     /// Lists the commits an interactive rebase onto `base` would replay,
     /// from any thread.
     pub fn rebase_plan_reader(
