@@ -212,8 +212,16 @@ impl RepoView {
                         ListEvent::Activated(_) => {}
                     },
                 );
-            let files = cx
-                .new(|cx| VirtualList::new("changed-files", details::file_rows(Rc::default()), cx));
+            let this = cx.weak_entity();
+            let file_menu: crate::virtual_list::RowMenu = Rc::new(move |ix, cx: &App| {
+                this.upgrade()
+                    .map(|v| v.read(cx).file_menu(ix))
+                    .unwrap_or_default()
+            });
+            let files = cx.new(|cx| {
+                VirtualList::new("changed-files", details::file_rows(Rc::default()), cx)
+                    .with_menu(file_menu)
+            });
             let file_selection =
                 cx.subscribe(&files, |this: &mut Self, _, event: &ListEvent, cx| {
                     if let ListEvent::Selected(ix) = event {
@@ -1330,6 +1338,62 @@ impl RepoView {
     }
 
     /// Show the `ix`th changed file in the diff pane, once diffs are loaded.
+    pub fn file_action(&mut self, action: FileAction, cx: &mut Context<Self>) {
+        let tool = || crate::settings::get(cx).tools.diff_and_merge.clone();
+        match action {
+            FileAction::DiffTool(path, change) => self.service.run_op(GitOp::DiffTool {
+                path,
+                change,
+                tool: tool(),
+            }),
+            FileAction::MergeTool(path) => {
+                self.service.run_op(GitOp::MergeTool { path, tool: tool() })
+            }
+            FileAction::Reset(path, source) => {
+                let dialog = cx.new(|cx| ConfirmDialog::reset_file(&path, source, cx));
+                let what = Discard::FromCommit { path, source };
+                self.confirm_then(dialog, Pending::Discard(what), cx);
+            }
+            FileAction::Stage(path) => self.service.run_op(GitOp::Stage { paths: vec![path] }),
+            FileAction::Unstage(path) => self.service.run_op(GitOp::Unstage { paths: vec![path] }),
+            FileAction::Discard(path, untracked) => {
+                let (tracked, untracked) = if untracked {
+                    (vec![], vec![path])
+                } else {
+                    (vec![path], vec![])
+                };
+                self.ask_discard(Discard::Files { tracked, untracked }, cx);
+            }
+            FileAction::StopTracking(path) => {
+                let dialog = cx.new(|cx| ConfirmDialog::stop_tracking(&path, cx));
+                let op = GitOp::StopTracking { paths: vec![path] };
+                self.confirm_then(dialog, Pending::Run(op), cx);
+            }
+            FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
+                paths: vec![path],
+                side,
+            }),
+        }
+    }
+
+    /// The context menu of the selected commit's file `ix`.
+    fn file_menu(&self, ix: usize) -> Vec<crate::side_menu::Entry> {
+        let (Some(detail), Some(diff)) = (self.detail.as_ref(), self.diffs.get(ix)) else {
+            return Vec::new();
+        };
+        let Some(path) = diff.path() else {
+            return Vec::new();
+        };
+        crate::file_menu::commit_entries(&crate::file_menu::CommitFile {
+            path: path.clone(),
+            commit: detail.summary.id,
+            parent: detail.summary.parents.first().copied(),
+            comparing: self.compare.is_some(),
+            busy: self.repo_state != RepoState::Clean,
+            on_disk: self.path.join(path).exists(),
+        })
+    }
+
     fn show_file(&mut self, ix: usize, cx: &mut Context<Self>) {
         let file = self.diffs.get(ix).cloned();
         self.diff.update(cx, |d, cx| d.set_file(file, cx));
@@ -1692,6 +1756,22 @@ pub enum CommitAction {
     Revert(Oid),
     Reset(Oid, ResetMode),
     CopyMessage(Oid),
+}
+
+/// What a file menu item asks for; see `file_menu`. Paths are relative to
+/// the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileAction {
+    DiffTool(PathBuf, ferris_service::ToolChange),
+    /// Ask, then put the file back to how it is in a commit.
+    Reset(PathBuf, Oid),
+    Stage(PathBuf),
+    Unstage(PathBuf),
+    /// Ask, then discard (`true`: the file is untracked, so delete it).
+    Discard(PathBuf, bool),
+    StopTracking(PathBuf),
+    Resolve(PathBuf, ferris_service::ConflictSide),
+    MergeTool(PathBuf),
 }
 
 /// What a sidebar menu item asks for; see `side_menu`.

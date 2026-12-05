@@ -13,6 +13,7 @@ mod details;
 mod diff_view;
 mod discarded;
 mod external;
+mod file_menu;
 mod file_status;
 mod fonts;
 mod format;

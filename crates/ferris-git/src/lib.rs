@@ -26,6 +26,6 @@ pub use write::clone::{CloneOptions, clone_repo};
 pub use write::discard::Discard;
 pub use write::op::{
     CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, OpOutcome, ProgressSink, PullMode,
-    ResetMode, Sequence, SequencerAction, StashRef, progress_sink,
+    ResetMode, Sequence, SequencerAction, StashRef, ToolChange, progress_sink,
 };
 pub use write::reset::ResetRecord;

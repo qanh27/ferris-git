@@ -180,6 +180,107 @@ pub struct CopyMessage {
     pub id: String,
 }
 
+// File context menu actions (`file_menu`): they name the file, relative to
+// the repository, and what to do with it.
+
+/// Open a file of the working tree in the editor.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct OpenFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Show a file of the working tree in Finder.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RevealFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Open a file's change in the external diff tool.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct DiffToolFile {
+    pub path: std::path::PathBuf,
+    pub change: ferris_service::ToolChange,
+}
+
+/// Show the commits that changed a file (File history).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct LogFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Show who last changed each line of a file (Blame), at a commit's id, or
+/// the working tree's version when `rev` is empty.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct BlameFile {
+    pub path: std::path::PathBuf,
+    pub rev: String,
+}
+
+/// Ask, then put a file back to how it is in commit `source`.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ResetFile {
+    pub path: std::path::PathBuf,
+    pub source: String,
+}
+
+/// Stage one file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct StageFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Unstage one file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct UnstageFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Ask, then discard one file's unstaged changes (delete it when untracked).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct DiscardFile {
+    pub path: std::path::PathBuf,
+    pub untracked: bool,
+}
+
+/// Ask, then take a file out of the index, keeping it on disk.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct StopTrackingFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Open the Ignore dialog for a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct IgnoreFile {
+    pub path: std::path::PathBuf,
+}
+
+/// Resolve a conflicted file with one side, in git's terms (the menu has
+/// already turned Mine / Theirs into it).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ResolveFile {
+    pub path: std::path::PathBuf,
+    pub side: ferris_service::ConflictSide,
+}
+
+/// Open a conflicted file in the merge tool.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct MergeToolFile {
+    pub path: std::path::PathBuf,
+}
+
 // List navigation, handled by `VirtualList` when it has focus.
 actions!(
     list,

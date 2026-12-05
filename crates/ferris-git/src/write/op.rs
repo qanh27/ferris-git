@@ -195,13 +195,32 @@ pub enum GitOp {
         path: PathBuf,
         tool: ExternalTool,
     },
-    /// Open a file's unstaged change (or, with `staged`, its staged change)
-    /// in the diff tool and wait for it to close. Changes nothing.
+    /// Open a file's change in the diff tool and wait for it to close.
+    /// Changes nothing.
     DiffTool {
         path: PathBuf,
-        staged: bool,
+        change: ToolChange,
         tool: ExternalTool,
     },
+    /// Put one file in the index and working tree back to how it is in
+    /// `source` (`restore --staged --worktree`), removing it when `source`
+    /// doesn't have it. Run through `Discard::FromCommit`, which backs the
+    /// file up first.
+    RestoreFile {
+        path: PathBuf,
+        source: Oid,
+    },
+}
+
+/// Which change of a file the diff tool shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolChange {
+    /// Working tree against the index.
+    Unstaged,
+    /// Index against HEAD.
+    Staged,
+    /// What a commit did to it, against its first parent.
+    Commit(Oid),
 }
 
 /// One side of a conflict, in git's words: `Ours` is HEAD's version,
@@ -546,6 +565,9 @@ impl GitOp {
             GitOp::DiffTool { path, .. } => {
                 format!("Open {} in the diff tool", path.display())
             }
+            GitOp::RestoreFile { path, source } => {
+                format!("Reset {} to {}", path.display(), source.to_hex_with_len(7))
+            }
             GitOp::Reset { target, mode } => {
                 let short = target.to_hex_with_len(7);
                 match mode {
@@ -871,15 +893,33 @@ impl GitOp {
                 tool_args("mergetool", tool.merge_command(), &[], path),
                 None,
             ),
-            GitOp::DiffTool { path, staged, tool } => (
-                tool_args(
-                    "difftool",
-                    tool.diff_command(),
-                    if *staged { &["--cached"] } else { &[] },
-                    path,
-                ),
-                None,
-            ),
+            GitOp::DiffTool { path, change, tool } => {
+                // `<id>^!` is the commit against its parents: the first
+                // parent's side, for the file's change in it.
+                let range = match change {
+                    ToolChange::Commit(id) => format!("{id}^!"),
+                    _ => String::new(),
+                };
+                let extra: &[&str] = match change {
+                    ToolChange::Unstaged => &[],
+                    ToolChange::Staged => &["--cached"],
+                    ToolChange::Commit(_) => &[range.as_str()],
+                };
+                (
+                    tool_args("difftool", tool.diff_command(), extra, path),
+                    None,
+                )
+            }
+            GitOp::RestoreFile { path, source } => {
+                let source = format!("--source={source}");
+                (
+                    with_paths(
+                        &["restore", &source, "--staged", "--worktree"],
+                        std::slice::from_ref(path),
+                    ),
+                    None,
+                )
+            }
             GitOp::Reset { target, mode } => {
                 let flag = match mode {
                     ResetMode::Soft => "--soft",
@@ -1181,7 +1221,7 @@ mod tests {
 
     use super::{
         CommitOptions, ConflictSide, GitOp, MergeMode, OpContext, PullMode, ResetMode, Sequence,
-        SequencerAction, StashRef,
+        SequencerAction, StashRef, ToolChange,
     };
     use crate::{GitEnv, Repository};
 
@@ -1380,8 +1420,12 @@ mod tests {
             },
             GitOp::DiffTool {
                 path: "a.txt".into(),
-                staged: true,
+                change: ToolChange::Staged,
                 tool: ExternalTool::VsCode,
+            },
+            GitOp::RestoreFile {
+                path: "a.txt".into(),
+                source: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
             },
             GitOp::Reset {
                 target: Oid::from_hex(b"0123456789abcdef0123456789abcdef01234567").unwrap(),
@@ -1627,7 +1671,7 @@ done
         for (tool, want) in cases {
             let op = GitOp::DiffTool {
                 path: "file1.txt".into(),
-                staged: false,
+                change: ToolChange::Unstaged,
                 tool: tool.clone(),
             };
             repo.run_op(&op, &OpContext::default()).unwrap();
@@ -1636,13 +1680,34 @@ done
         // Staged changes compare HEAD with the index.
         let op = GitOp::DiffTool {
             path: "file1.txt".into(),
-            staged: true,
+            change: ToolChange::Staged,
             tool: ExternalTool::VsCode,
         };
         repo.run_op(&op, &OpContext::default()).unwrap();
         assert_eq!(
             calls(&bin),
             "tool code\narg --wait\narg --diff\nfile content 1\nfile staged"
+        );
+        // A commit's change: its first parent's version against its own.
+        let before_text = fx.git(&["show", "HEAD:file2.txt"]);
+        std::fs::write(fx.path().join("file2.txt"), "changed\n").unwrap();
+        fx.git(&["commit", "-q", "-m", "change file2", "--", "file2.txt"]);
+        let id = fx.git(&["rev-parse", "HEAD"]);
+        assert!(!before_text.is_empty());
+        let first_line = |rev: String| {
+            let text = fx.git(&["show", &format!("{rev}:file2.txt")]);
+            text.lines().next().unwrap_or_default().to_owned()
+        };
+        let (before, after) = (first_line(format!("{id}^")), first_line(id.clone()));
+        let op = GitOp::DiffTool {
+            path: "file2.txt".into(),
+            change: ToolChange::Commit(Oid::from_hex(id.as_bytes()).unwrap()),
+            tool: ExternalTool::VsCode,
+        };
+        repo.run_op(&op, &OpContext::default()).unwrap();
+        assert_eq!(
+            calls(&bin),
+            format!("tool code\narg --wait\narg --diff\nfile {before}\nfile {after}")
         );
         assert_eq!(
             fx.git(&["status", "--porcelain"]),

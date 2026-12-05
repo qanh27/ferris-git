@@ -110,6 +110,8 @@ Open a.txt in the merge tool
     git -c color.ui=false -c core.quotePath=false --literal-pathspecs mergetool --no-prompt -- a.txt
 Open a.txt in the diff tool
     git -c color.ui=false -c core.quotePath=false -c 'difftool.ferris.cmd=code --wait --diff "$LOCAL" "$REMOTE"' --literal-pathspecs difftool --no-prompt --tool=ferris --cached -- a.txt
+Reset a.txt to 0123456
+    git -c color.ui=false -c core.quotePath=false --literal-pathspecs restore --source=0123456789abcdef0123456789abcdef01234567 --staged --worktree -- a.txt
 Reset the current branch to 0123456, keeping changes staged
     git -c color.ui=false -c core.quotePath=false reset -q --soft 0123456789abcdef0123456789abcdef01234567
 Reset the current branch to 0123456, keeping changes unstaged

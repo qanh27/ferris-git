@@ -28,6 +28,10 @@ pub enum ListEvent {
     Extend(usize),
 }
 
+/// The context menu of row `ix`, read when it is right-clicked; empty for
+/// none (a folder row, say).
+pub type RowMenu = Rc<dyn Fn(usize, &App) -> Vec<crate::side_menu::Entry>>;
+
 pub struct VirtualList {
     id: SharedString,
     len: usize,
@@ -36,6 +40,7 @@ pub struct VirtualList {
     focus: FocusHandle,
     render_row: RowRenderer,
     extendable: bool,
+    menu: Option<RowMenu>,
     /// What VoiceOver calls the list, and each row ("Unstaged files";
     /// "hello.py, modified").
     a11y_label: SharedString,
@@ -68,6 +73,7 @@ impl VirtualList {
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             render_row,
             extendable: false,
+            menu: None,
             a11y_label: SharedString::default(),
             row_label: None,
         }
@@ -77,6 +83,33 @@ impl VirtualList {
     pub fn extendable(mut self) -> Self {
         self.extendable = true;
         self
+    }
+
+    /// Right-click (or control-click) on a row selects it and opens the
+    /// native menu `menu` gives for it, at the pointer.
+    pub fn with_menu(mut self, menu: RowMenu) -> Self {
+        self.menu = Some(menu);
+        self
+    }
+
+    /// Select `ix` and show its menu.
+    fn open_menu(
+        &mut self,
+        ix: usize,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus, cx);
+        self.select(ix, cx);
+        let entries = self
+            .menu
+            .as_ref()
+            .map(|menu| menu(ix, cx))
+            .unwrap_or_default();
+        if !entries.is_empty() {
+            crate::side_menu::show_entries(entries, at, window, cx);
+        }
     }
 
     #[allow(dead_code)] // For the details pane (M1-18).
@@ -170,6 +203,7 @@ impl Render for VirtualList {
         let list = cx.entity().downgrade();
         let focused = self.focus.is_focused(window);
         let extendable = self.extendable;
+        let menus = self.menu.is_some();
         let row_label = self.row_label.clone();
         let len = self.len;
 
@@ -196,7 +230,35 @@ impl Render for VirtualList {
                         .when(!is_selected, |d| {
                             d.hover(|s| s.bg(t.raised)).active(|s| s.bg(t.rule))
                         })
+                        .when(menus, |d| {
+                            let (right, control) = (list.clone(), list.clone());
+                            d.on_mouse_down(MouseButton::Right, move |e, window, cx| {
+                                right
+                                    .update(cx, |this, cx| {
+                                        this.open_menu(ix, e.position, window, cx)
+                                    })
+                                    .ok();
+                                cx.stop_propagation();
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                move |e, window, cx| {
+                                    if e.modifiers.control {
+                                        control
+                                            .update(cx, |this, cx| {
+                                                this.open_menu(ix, e.position, window, cx)
+                                            })
+                                            .ok();
+                                        cx.stop_propagation();
+                                    }
+                                },
+                            )
+                        })
                         .on_click(move |event, window, cx| {
+                            // A control-click opened the menu instead.
+                            if menus && event.modifiers().control {
+                                return;
+                            }
                             let double = event.click_count() >= 2;
                             list.update(cx, |this, cx| {
                                 window.focus(&this.focus, cx);

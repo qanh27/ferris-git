@@ -20,7 +20,7 @@ use crate::clone_dialog::{CloneDialog, CloneDialogEvent};
 use crate::commit_form::RecentMessages;
 use crate::discarded::DiscardedFiles;
 use crate::fonts;
-use crate::repo_view::{CommitAction, RepoView, RepoViewEvent, SideAction};
+use crate::repo_view::{CommitAction, FileAction, RepoView, RepoViewEvent, SideAction};
 use crate::state::{self, AppState};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
 use crate::toolbar::{self, Command};
@@ -253,6 +253,18 @@ impl Workspace {
         if let Some(repo) = self.active_repo().cloned() {
             repo.update(cx, |repo, cx| repo.commit_action(action, window, cx));
         }
+    }
+
+    /// A file menu item, for the tab it was chosen in.
+    fn file(&mut self, action: FileAction, cx: &mut Context<Self>) {
+        if let Some(repo) = self.active_repo().cloned() {
+            repo.update(cx, |repo, cx| repo.file_action(action, cx));
+        }
+    }
+
+    /// A file of the active repository, by its path in the repository.
+    fn repo_file(&self, path: &Path, cx: &App) -> Option<PathBuf> {
+        Some(self.active_repo()?.read(cx).path().join(path))
     }
 
     /// A sidebar menu item, for the tab it was chosen in.
@@ -866,6 +878,44 @@ impl Render for Workspace {
                 if let Some(id) = oid(&a.id) {
                     this.commit(CommitAction::CopyMessage(id), w, cx)
                 }
+            }))
+            .on_action(cx.listener(|this, a: &actions::OpenFile, _, cx| {
+                if let Some(path) = this.repo_file(&a.path, cx) {
+                    let editor = crate::settings::get(cx).tools.editor.clone();
+                    let failure = editor.failure();
+                    this.open_in(editor.launch(&path), failure, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::RevealFile, _, cx| {
+                if let Some(path) = this.repo_file(&a.path, cx) {
+                    cx.reveal_path(&path);
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::DiffToolFile, _, cx| {
+                this.file(FileAction::DiffTool(a.path.clone(), a.change), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::ResetFile, _, cx| {
+                if let Some(id) = oid(&a.source) {
+                    this.file(FileAction::Reset(a.path.clone(), id), cx)
+                }
+            }))
+            .on_action(cx.listener(|this, a: &actions::StageFile, _, cx| {
+                this.file(FileAction::Stage(a.path.clone()), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::UnstageFile, _, cx| {
+                this.file(FileAction::Unstage(a.path.clone()), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::DiscardFile, _, cx| {
+                this.file(FileAction::Discard(a.path.clone(), a.untracked), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::StopTrackingFile, _, cx| {
+                this.file(FileAction::StopTracking(a.path.clone()), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::ResolveFile, _, cx| {
+                this.file(FileAction::Resolve(a.path.clone(), a.side), cx)
+            }))
+            .on_action(cx.listener(|this, a: &actions::MergeToolFile, _, cx| {
+                this.file(FileAction::MergeTool(a.path.clone()), cx)
             }))
             .on_action(cx.listener(|this, _: &RevealInFinder, _, cx| {
                 if let Some(repo) = this.active_repo() {

@@ -2,8 +2,9 @@
 //! descriptions, so what it says is what runs), also used before other
 //! writes that need a yes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use ferris_core::Oid;
 use ferris_service::{Discard, GitOp};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -47,6 +48,37 @@ impl ConfirmDialog {
             note: BACKUP_NOTE.to_owned(),
             action: "Discard",
             danger: true,
+            cancel: cx.focus_handle().tab_index(0).tab_stop(true),
+            ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
+        }
+    }
+
+    /// Ask before putting one file back to how it is in commit `source`.
+    pub fn reset_file(path: &Path, source: Oid, cx: &mut Context<Self>) -> Self {
+        Self {
+            lines: vec![format!(
+                "Reset {} to {}?",
+                path.display(),
+                source.to_hex_with_len(7)
+            )],
+            note: "Your current version is saved to Recently discarded first.".to_owned(),
+            action: "Reset File",
+            danger: true,
+            cancel: cx.focus_handle().tab_index(0).tab_stop(true),
+            ok: cx.focus_handle().tab_index(0).tab_stop(true),
+            root: cx.focus_handle(),
+        }
+    }
+
+    /// Ask before taking a file out of the index.
+    pub fn stop_tracking(path: &Path, cx: &mut Context<Self>) -> Self {
+        Self {
+            lines: vec![format!("Stop tracking {}?", path.display())],
+            note: "The file stays on disk and is listed as untracked. Committing records it as deleted."
+                .to_owned(),
+            action: "Stop Tracking",
+            danger: false,
             cancel: cx.focus_handle().tab_index(0).tab_stop(true),
             ok: cx.focus_handle().tab_index(0).tab_stop(true),
             root: cx.focus_handle(),

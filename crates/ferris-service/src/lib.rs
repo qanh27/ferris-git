@@ -34,7 +34,7 @@ pub use ferris_git::credential::{self, Login};
 pub use ferris_git::{
     CloneOptions, CommandLogEntry, CommitOptions, ConflictSide, Discard, GitEnv, GitOp, LogOptions,
     LogScope, MergeMode, OpContext, PullMode, ResetMode, ResetRecord, Sequence, SequencerAction,
-    StashRef,
+    StashRef, ToolChange,
 };
 
 use history::HistoryBuilder;

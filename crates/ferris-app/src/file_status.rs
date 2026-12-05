@@ -21,7 +21,7 @@ use crate::diff_view::{BlobReader, DiffEvent, DiffView, StageSide};
 use crate::fonts;
 use crate::format::thousands;
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
-use crate::virtual_list::{ListEvent, RowRenderer, VirtualList};
+use crate::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
 
 /// Width of the two file lists; the diff takes the rest.
 const LISTS_WIDTH: f32 = 420.;
@@ -262,8 +262,21 @@ pub struct FileStatusView {
 impl FileStatusView {
     pub fn new(workdir: PathBuf, read_blob: BlobReader, cx: &mut Context<Self>) -> Self {
         let empty: RowRenderer = Rc::new(|_, _, _, _| div().into_any_element());
-        let staged_list = cx.new(|cx| VirtualList::new("staged-files", empty.clone(), cx));
-        let unstaged_list = cx.new(|cx| VirtualList::new("unstaged-files", empty, cx));
+        let this = cx.weak_entity();
+        let menu = |side: Side| -> RowMenu {
+            let this = this.clone();
+            Rc::new(move |ix, cx: &App| {
+                this.upgrade()
+                    .map(|v| v.read(cx).menu_for(side, ix))
+                    .unwrap_or_default()
+            })
+        };
+        let staged_list = cx.new(|cx| {
+            VirtualList::new("staged-files", empty.clone(), cx).with_menu(menu(Side::Staged))
+        });
+        let unstaged_list = cx.new(|cx| {
+            VirtualList::new("unstaged-files", empty, cx).with_menu(menu(Side::Unstaged))
+        });
         let subscribe = |side: Side, list: &Entity<VirtualList>, cx: &mut Context<Self>| {
             cx.subscribe(list, move |this: &mut Self, _, event: &ListEvent, cx| {
                 match event {
@@ -633,6 +646,23 @@ impl FileStatusView {
             Side::Staged => &self.staged,
             Side::Unstaged => &self.unstaged,
         }
+    }
+
+    /// The context menu of row `ix` in `side`'s list; none for folders.
+    fn menu_for(&self, side: Side, ix: usize) -> Vec<crate::side_menu::Entry> {
+        let Some(Row::File { item, .. }) = self.row_list(side).get(ix) else {
+            return Vec::new();
+        };
+        let Some(item) = self.items(side).get(*item) else {
+            return Vec::new();
+        };
+        crate::file_menu::status_entries(&crate::file_menu::StatusFile {
+            path: item.path.clone(),
+            staged: side == Side::Staged,
+            state: item.state,
+            rebasing: self.rebasing,
+            on_disk: self.workdir.join(&item.path).exists(),
+        })
     }
 
     fn row_list(&self, side: Side) -> &Rc<Vec<Row>> {
