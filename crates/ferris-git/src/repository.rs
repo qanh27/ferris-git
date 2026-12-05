@@ -74,6 +74,13 @@ impl Repository {
         &self.git_dir
     }
 
+    /// The git directory shared by every worktree: where branches, tags and
+    /// remote refs live. The same as [`Self::git_dir`] outside a linked
+    /// worktree.
+    pub fn common_dir(&self) -> PathBuf {
+        self.local().common_dir().to_path_buf()
+    }
+
     /// The repository's config file (shared by its worktrees).
     pub fn config_path(&self) -> PathBuf {
         self.local().common_dir().join("config")

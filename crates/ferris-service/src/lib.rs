@@ -262,7 +262,7 @@ impl RepoService {
     /// Walk history from scratch with `opts`, publishing each page as it fills.
     /// A newer reload cancels this one.
     pub fn reload_history(&self, opts: LogOptions) {
-        reload_history(&self.inner, opts);
+        reload_history(&self.inner, Some(opts));
     }
 
     /// Read one commit's message and changed files off the UI thread. The UI
@@ -629,9 +629,11 @@ impl RepoService {
     pub fn start_watching(&mut self) -> std::result::Result<(), notify::Error> {
         let inner = self.inner.clone();
         let git_dir = self.inner.repo.git_dir().to_path_buf();
+        let common_dir = self.inner.repo.common_dir();
         let workdir = self.inner.repo.workdir().map(Path::to_path_buf);
         self.watcher = Some(watcher::start(
             &git_dir,
+            &common_dir,
             workdir.as_deref(),
             move |changes| {
                 // Our own writes reload status as they finish; the echo they
@@ -644,8 +646,9 @@ impl RepoService {
                 }
                 if changes.refs {
                     reload_refs(&inner);
-                    let opts = inner.history_opts.lock().clone();
-                    reload_history(&inner, opts);
+                    // The saved filter, read under the same lock that numbers
+                    // the walk, so a filter the UI sets meanwhile wins.
+                    reload_history(&inner, None);
                 }
             },
         )?);
@@ -738,12 +741,18 @@ fn reload_refs(inner: &Arc<Inner>) {
     });
 }
 
-fn reload_history(inner: &Arc<Inner>, opts: LogOptions) {
+/// Walk the history again with `opts`, or with the saved filter (`None`).
+fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
     // Numbered and saved together, so the saved filter is the newest walk's.
-    let generation = {
+    let (opts, generation) = {
         let mut saved = inner.history_opts.lock();
-        *saved = opts.clone();
-        inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1
+        if let Some(opts) = opts {
+            *saved = opts;
+        }
+        (
+            saved.clone(),
+            inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1,
+        )
     };
     run(inner, "history", move |inner| {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
