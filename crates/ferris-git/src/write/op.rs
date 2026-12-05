@@ -246,6 +246,9 @@ pub enum GitOp {
         set_upstream: bool,
         tags: bool,
         force: bool,
+        /// The branch on the remote, when it isn't named like `branch`
+        /// (a branch made from `origin/main` and tracking it).
+        remote_branch: Option<String>,
     },
     /// Pull the current branch from its upstream.
     Pull {
@@ -825,6 +828,7 @@ impl GitOp {
                 set_upstream,
                 tags,
                 force,
+                remote_branch,
             } => {
                 let verb = if *force { "Force-push" } else { "Push" };
                 let extras: Vec<&str> = [(*set_upstream, "and track it"), (*tags, "with all tags")]
@@ -836,7 +840,12 @@ impl GitOp {
                 } else {
                     format!(" {}", extras.join(", "))
                 };
-                format!("{verb} {branch} to {remote}{extras}")
+                match remote_branch {
+                    Some(to) if to != branch => {
+                        format!("{verb} {branch} to {remote}/{to}{extras}")
+                    }
+                    _ => format!("{verb} {branch} to {remote}{extras}"),
+                }
             }
             GitOp::Pull { mode } => match mode {
                 PullMode::Configured => "Pull".to_owned(),
@@ -1200,6 +1209,7 @@ impl GitOp {
                 set_upstream,
                 tags,
                 force,
+                remote_branch,
             } => {
                 let mut args: Vec<OsString> = vec!["push".into(), "--progress".into()];
                 if *set_upstream {
@@ -1215,7 +1225,8 @@ impl GitOp {
                 args.push(remote.into());
                 // Full ref names, so a tag with the branch's name never
                 // gets in the way.
-                args.push(format!("refs/heads/{branch}:refs/heads/{branch}").into());
+                let to = remote_branch.as_deref().unwrap_or(branch);
+                args.push(format!("refs/heads/{branch}:refs/heads/{to}").into());
                 (args, None)
             }
             GitOp::Pull { mode } => {
@@ -2255,6 +2266,7 @@ mod tests {
                 set_upstream: true,
                 tags: false,
                 force: false,
+                remote_branch: None,
             },
             GitOp::Push {
                 remote: "origin".into(),
@@ -2262,6 +2274,7 @@ mod tests {
                 set_upstream: false,
                 tags: true,
                 force: true,
+                remote_branch: None,
             },
             GitOp::Pull {
                 mode: PullMode::Configured,
@@ -5152,7 +5165,56 @@ done
             set_upstream,
             tags,
             force,
+            remote_branch: None,
         }
+    }
+
+    /// A branch made from `origin/main` under another name pushes to
+    /// main, where its upstream is, not to a new branch of its own name.
+    #[test]
+    fn push_goes_to_the_upstream_branch_of_another_name() {
+        let fx = ferris_testutil::fixture("linear");
+        let bare = std::env::temp_dir().join(format!("ferris-push-up-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&bare);
+        fx.git(&["clone", "-q", "--bare", ".", bare.to_str().unwrap()]);
+        fx.git(&["remote", "add", "origin", bare.to_str().unwrap()]);
+        fx.git(&["fetch", "-q", "origin"]);
+        fx.git(&["switch", "-q", "-c", "fix", "--track", "origin/main"]);
+        fx.git(&["commit", "-q", "--allow-empty", "-m", "Fix"]);
+        let repo = open(&fx);
+        let op = GitOp::Push {
+            remote: "origin".into(),
+            branch: "fix".into(),
+            set_upstream: false,
+            tags: false,
+            force: false,
+            remote_branch: Some("main".into()),
+        };
+        assert_eq!(op.description(), "Push fix to origin/main");
+        repo.run_op(&op, &OpContext::default()).unwrap();
+        let remote = |r: &str| {
+            fx.git_try(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "rev-parse",
+                "--verify",
+                "-q",
+                r,
+            ])
+        };
+        assert_eq!(
+            fx.git(&[
+                "--git-dir",
+                bare.to_str().unwrap(),
+                "log",
+                "-1",
+                "--format=%s",
+                "main"
+            ]),
+            "Fix"
+        );
+        assert!(!remote("refs/heads/fix"), "no new branch");
+        let _ = std::fs::remove_dir_all(&bare);
     }
 
     #[test]

@@ -904,6 +904,7 @@ fn a_push_reports_progress() {
         set_upstream: false,
         tags: false,
         force: false,
+        remote_branch: None,
     };
     svc.run_op(push.clone());
     let mut reports = 0;

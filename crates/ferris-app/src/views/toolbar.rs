@@ -159,7 +159,20 @@ pub fn push_after_commit_op(facts: &RepoFacts) -> Option<ferris_service::GitOp> 
         set_upstream: facts.upstream.is_none(),
         tags: false,
         force: false,
+        remote_branch: upstream_branch(
+            facts.push_remote()?,
+            facts.upstream.as_ref().map(|u| u.0.as_str()),
+        ),
     })
+}
+
+/// The branch name on `remote` of `upstream` (`origin/main` gives `main`),
+/// when the upstream is on that remote.
+pub fn upstream_branch(remote: &str, upstream: Option<&str>) -> Option<String> {
+    upstream?
+        .strip_prefix(remote)?
+        .strip_prefix('/')
+        .map(str::to_owned)
 }
 
 /// The upstream's name when the branch is not ahead of it, so its last
@@ -319,6 +332,7 @@ mod tests {
                 set_upstream: true,
                 tags: false,
                 force: false,
+                remote_branch: None,
             })
         );
         f.upstream = Some(("origin/main".into(), 1, 0));

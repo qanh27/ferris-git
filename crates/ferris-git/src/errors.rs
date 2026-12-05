@@ -202,6 +202,7 @@ fn local_hook(out: &Output, stdout: &str) -> Option<&'static str> {
         "commit"
             if !git_said_something
                 && !stdout.contains("nothing to commit")
+                && !stdout.contains("nothing added to commit")
                 && !stdout.contains("no changes added to commit") =>
         {
             Some("pre-commit or commit-msg")
@@ -482,6 +483,19 @@ mod tests {
                 Other {
                     command: "git commit".into(),
                     stderr: sample!("nothing_to_commit.stdout").trim().into(),
+                },
+            ),
+            (
+                // Only untracked files: git says so on stdout, not a hook.
+                "nothing added",
+                out(
+                    "commit",
+                    "",
+                    "On branch main\nUntracked files:\n\tnew.txt\n\nnothing added to commit but untracked files present (use \"git add\" to track)\n",
+                ),
+                Other {
+                    command: "git commit".into(),
+                    stderr: "On branch main\nUntracked files:\n\tnew.txt\n\nnothing added to commit but untracked files present (use \"git add\" to track)".into(),
                 },
             ),
             (

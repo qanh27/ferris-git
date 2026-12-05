@@ -472,16 +472,33 @@ fn split_lines(mut r: impl Read, mut f: impl FnMut(&[u8])) {
     }
 }
 
-/// Stop git and its process group.
+/// How long git gets to clean up after SIGTERM before it is killed.
+const TERM_GRACE: Duration = Duration::from_secs(2);
+
+/// Stop git and its process group. SIGTERM first: git removes its
+/// `index.lock` and ref locks on it, while SIGKILL leaves them behind and
+/// every later write fails with "File exists".
 fn kill(child: &mut Child) {
     #[cfg(unix)]
     {
         // No libc here (unsafe is forbidden); kill(1) signals the whole group.
-        let _ = Command::new("/bin/kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let group = format!("-{}", child.id());
+        let signal = |sig: &str| {
+            let _ = Command::new("/bin/kill")
+                .args([sig, "--", &group])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        };
+        signal("-TERM");
+        let deadline = std::time::Instant::now() + TERM_GRACE;
+        while std::time::Instant::now() < deadline {
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        signal("-KILL");
     }
     let _ = child.kill();
     let _ = child.wait();
