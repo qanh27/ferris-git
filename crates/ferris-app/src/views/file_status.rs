@@ -965,21 +965,76 @@ impl FileStatusView {
         });
     }
 
-    /// Stage or unstage what row `ix` of `side` stands for.
+    /// Unstage all or Stage all, or `None` when there is nothing to do.
+    ///
+    /// Unstage names its files: a bare `git reset` would also end a merge,
+    /// cherry-pick or revert in progress. Stage leaves conflicted files out:
+    /// staging one marks it resolved, markers and all, which only Mark
+    /// Resolved should do (it warns first).
+    fn all_op(&self, side: Side) -> Option<GitOp> {
+        let items = self.items(side);
+        if items.is_empty() {
+            return None;
+        }
+        Some(match side {
+            Side::Staged => GitOp::Unstage {
+                paths: items
+                    .iter()
+                    .flat_map(|i| std::iter::once(i.path.clone()).chain(i.from.clone()))
+                    .collect(),
+            },
+            Side::Unstaged if items.iter().all(|i| i.conflict.is_none()) => {
+                GitOp::Stage { paths: vec![] }
+            }
+            Side::Unstaged => {
+                let paths: Vec<PathBuf> = items
+                    .iter()
+                    .filter(|i| i.conflict.is_none())
+                    .map(|i| i.path.clone())
+                    .collect();
+                if paths.is_empty() {
+                    return None;
+                }
+                GitOp::Stage { paths }
+            }
+        })
+    }
+
+    /// Stage or unstage what row `ix` of `side` stands for. Conflicted files
+    /// are never staged here: see `all_op`.
     fn toggle(&mut self, side: Side, ix: usize, cx: &mut Context<Self>) {
         let Some(row) = self.row_list(side).get(ix) else {
             return;
         };
         let paths = match row {
-            Row::Folder { path, .. } => vec![path.clone()],
+            Row::Folder { path, .. } => {
+                let items = self.items(side);
+                let conflicted = |i: &Item| i.conflict.is_some() && i.path.starts_with(path);
+                if side == Side::Unstaged && items.iter().any(conflicted) {
+                    items
+                        .iter()
+                        .filter(|i| i.path.starts_with(path) && i.conflict.is_none())
+                        .map(|i| i.path.clone())
+                        .collect()
+                } else {
+                    vec![path.clone()]
+                }
+            }
             Row::File { item, .. } => {
                 let item = &self.items(side)[*item];
+                if item.conflict.is_some() {
+                    return;
+                }
                 // A staged rename unstages both of its paths.
                 std::iter::once(item.path.clone())
                     .chain(item.from.clone())
                     .collect()
             }
         };
+        if paths.is_empty() {
+            // An empty list would mean every file.
+            return;
+        }
         cx.emit(FileStatusEvent::Run(match side {
             Side::Staged => GitOp::Unstage { paths },
             Side::Unstaged => GitOp::Stage { paths },
@@ -1157,21 +1212,12 @@ impl FileStatusView {
             Side::Unstaged if loaded => untracked_hint(self.count_of(FileState::Untracked)),
             _ => None,
         };
-        let (head, button, empty, op) = match side {
-            Side::Staged => (
-                "STAGED FILES",
-                "Unstage all",
-                "No staged changes",
-                GitOp::Unstage { paths: vec![] },
-            ),
-            Side::Unstaged => (
-                "UNSTAGED FILES",
-                "Stage all",
-                "No unstaged changes",
-                GitOp::Stage { paths: vec![] },
-            ),
+        let (head, button, empty) = match side {
+            Side::Staged => ("STAGED FILES", "Unstage all", "No staged changes"),
+            Side::Unstaged => ("UNSTAGED FILES", "Stage all", "No unstaged changes"),
         };
-        let enabled = count > 0;
+        let op = self.all_op(side);
+        let enabled = op.is_some();
         div()
             .flex_1()
             .min_h_0()
@@ -1205,11 +1251,13 @@ impl FileStatusView {
                             .when(loaded, |d| d.child(thousands(count))),
                     )
                     .child(div().flex_1())
-                    .child(text_button(t, head, button, enabled).when(enabled, |d| {
-                        d.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                            cx.emit(FileStatusEvent::Run(op.clone()))
-                        }))
-                    })),
+                    .child(
+                        text_button(t, head, button, enabled).when_some(op, |d, op| {
+                            d.on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                                cx.emit(FileStatusEvent::Run(op.clone()))
+                            }))
+                        }),
+                    ),
             )
             .children(hint.map(|hint| {
                 div()
@@ -1917,6 +1965,44 @@ mod tests {
 
         std::fs::write(fx.path().join("both_modified.txt"), "fixed\n").unwrap();
         assert_eq!(show(cx).unwrap().1, Some(Vec::new()), "no markers left");
+    }
+
+    /// Stage all leaves conflicted files to Mark Resolved, and Unstage all
+    /// names its files so a merge in progress isn't ended by a bare reset.
+    #[gpui_kit::test]
+    fn bulk_staging_leaves_conflicts_and_merges_alone(cx: &mut TestAppContext) {
+        let conflicted = StatusEntry {
+            conflict: Some(ferris_core::ConflictKind::BothModified),
+            ..entry("c.txt", FileState::Conflicted, FileState::Conflicted)
+        };
+        let status = [
+            conflicted,
+            entry("m.txt", FileState::Unmodified, FileState::Modified),
+            entry("s.txt", FileState::Modified, FileState::Unmodified),
+        ];
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileStatusView::new(PathBuf::from("/repo"), Arc::new(|_| Ok(Vec::new())), cx)
+        });
+        view.update(cx, |v, cx| v.set_status(&status, cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(
+                v.all_op(super::Side::Unstaged),
+                Some(GitOp::Stage {
+                    paths: vec!["m.txt".into()]
+                })
+            );
+            assert_eq!(
+                v.all_op(super::Side::Staged),
+                Some(GitOp::Unstage {
+                    paths: vec!["s.txt".into()]
+                })
+            );
+        });
+        view.update(cx, |v, cx| v.set_status(&status[..1], cx));
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.all_op(super::Side::Unstaged), None, "only a conflict");
+            assert_eq!(v.all_op(super::Side::Staged), None);
+        });
     }
 
     #[gpui_kit::test]

@@ -852,11 +852,22 @@ impl RepoView {
             return;
         };
         let op = GitOp::Sequencer { sequence, action };
-        if action == SequencerAction::Abort {
-            let (question, note, button) = op_banner::abort_wording(sequence);
-            self.ask(question, note, button, op, cx);
-        } else {
-            self.service.run_op(op);
+        match action {
+            SequencerAction::Abort => {
+                let (question, note, button) = op_banner::abort_wording(sequence);
+                self.ask(question, note, button, op, cx);
+            }
+            // Skip resets the working tree to before this commit: conflict
+            // fixes made so far go with it.
+            SequencerAction::Skip => self.ask(
+                "Skip this commit?".to_owned(),
+                "Its changes are left out, and any conflicts you've fixed in it are lost."
+                    .to_owned(),
+                "Skip Commit",
+                op,
+                cx,
+            ),
+            SequencerAction::Continue => self.service.run_op(op),
         }
     }
 
