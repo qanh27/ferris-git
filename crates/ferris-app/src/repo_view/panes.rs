@@ -179,7 +179,21 @@ impl RepoView {
                             |this, _: &ClickEvent, _, cx| this.show_screen(Screen::Discarded, cx),
                         ))
                     })
-                    .child(nav_item(t, IconName::Search, "Search", false)),
+                    .child(
+                        nav_item(t, IconName::Search, "Search", self.screen == Screen::Search)
+                            .map(|row| {
+                                nav_button(
+                                    t,
+                                    "nav-search",
+                                    "Search",
+                                    row,
+                                    self.screen == Screen::Search,
+                                )
+                            })
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.open_search(window, cx)
+                            })),
+                    ),
             )
             .child(
                 div()

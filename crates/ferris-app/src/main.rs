@@ -27,6 +27,7 @@ mod op_banner;
 mod op_dialog;
 mod repo_view;
 mod resolve;
+mod search_view;
 mod settings;
 mod settings_window;
 mod side_menu;

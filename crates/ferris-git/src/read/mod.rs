@@ -5,5 +5,6 @@ pub mod file_log;
 pub mod log;
 pub(crate) mod promisor;
 pub mod refs;
+pub mod search;
 pub mod state;
 pub mod status;

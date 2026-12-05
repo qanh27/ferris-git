@@ -69,6 +69,21 @@ pub struct FileCommit {
     pub change: ChangeKind,
 }
 
+/// What a history search matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SearchMode {
+    /// The commit message contains the text (any case).
+    Message,
+    /// The author's name or email contains the text (any case).
+    Author,
+    /// A commit id, or a prefix of one.
+    Commit,
+    /// The commit changed a path matching the text (`src/`, `*.rs`).
+    Path,
+    /// The commit added or removed the text in a file (`log -S`).
+    Content,
+}
+
 /// Who last changed each line of a file (`git blame`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Blame {

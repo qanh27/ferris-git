@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
-use ferris_core::{DiffSpec, FileCommit, FileDiff, Oid, Result};
+use ferris_core::{CommitSummary, DiffSpec, FileCommit, FileDiff, Oid, Result};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
@@ -233,74 +233,84 @@ fn rows(commits: Rc<Vec<FileCommit>>) -> RowRenderer {
             .first()
             .filter(|newest| newest.path != c.path)
             .map(|_| format!("was {}", c.path.display()));
-        let author = &c.summary.author;
-        div()
-            .size_full()
+        let tag = div()
+            .size(px(18.))
+            .flex_none()
             .flex()
             .items_center()
-            .gap(px(10.))
-            .px(px(16.))
-            .child(
-                div()
-                    .size(px(18.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(metrics::PILL_RADIUS)
-                    .border_1()
-                    .border_color(ink)
-                    .text_color(ink)
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(letter),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .font(fonts::mono())
-                    .text_size(px(type_scale::SMALL_SIZE))
-                    .text_color(t.muted)
-                    .child(c.summary.id.to_hex_with_len(7).to_string()),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(t.text)
-                            .child(c.summary.summary.clone()),
-                    )
-                    .children(was.map(|was| {
-                        div()
-                            .flex_none()
-                            .font(fonts::mono())
-                            .text_size(px(type_scale::SMALL_SIZE))
-                            .text_color(t.faint)
-                            .child(was)
-                    })),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_color(t.muted)
-                    .child(author.name.clone()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .w(px(96.))
-                    .text_right()
-                    .text_color(t.faint)
-                    .child(relative_date(author.time.seconds, author.time.offset, now)),
-            )
-            .into_any_element()
+            .justify_center()
+            .rounded(metrics::PILL_RADIUS)
+            .border_1()
+            .border_color(ink)
+            .text_color(ink)
+            .text_size(px(11.))
+            .font_weight(FontWeight::BOLD)
+            .child(letter);
+        commit_row(&t, &c.summary, Some(tag), was, now).into_any_element()
     })
+}
+
+/// A commit as one list row: an optional lead (a change tag), the short id,
+/// the summary and a `note` after it, then the author and date.
+pub fn commit_row(
+    t: &Theme,
+    summary: &CommitSummary,
+    lead: Option<Div>,
+    note: Option<String>,
+    now: i64,
+) -> Div {
+    let author = &summary.author;
+    div()
+        .size_full()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .px(px(16.))
+        .children(lead)
+        .child(
+            div()
+                .flex_none()
+                .font(fonts::mono())
+                .text_size(px(type_scale::SMALL_SIZE))
+                .text_color(t.muted)
+                .child(summary.id.to_hex_with_len(7).to_string()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text)
+                        .child(summary.summary.clone()),
+                )
+                .children(note.map(|note| {
+                    div()
+                        .flex_none()
+                        .font(fonts::mono())
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(note)
+                })),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_color(t.muted)
+                .child(author.name.clone()),
+        )
+        .child(
+            div()
+                .flex_none()
+                .w(px(96.))
+                .text_right()
+                .text_color(t.faint)
+                .child(relative_date(author.time.seconds, author.time.offset, now)),
+        )
 }
 
 impl Render for FileHistoryView {

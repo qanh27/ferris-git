@@ -40,6 +40,7 @@ use crate::graph::{self, Station};
 use crate::job_progress::{self, job_progress};
 use crate::op_banner;
 use crate::op_dialog::{DialogKind, OpDialog, OpDialogEvent};
+use crate::search_view::{SearchEvent, SearchView};
 use crate::side_menu;
 use crate::sidebar::{self, Swatch};
 use crate::sign_in::Asker;
@@ -79,6 +80,8 @@ pub enum Screen {
     FileHistory,
     /// Who last changed each line of a file (Annotate Selected…).
     Blame,
+    /// Commits matching a message, author, id, path or content.
+    Search,
 }
 
 pub struct RepoView {
@@ -133,6 +136,8 @@ pub struct RepoView {
     _file_history_events: Subscription,
     blame: Entity<BlameView>,
     _blame_events: Subscription,
+    /// Made the first time Search opens (its field needs the window).
+    search: Option<(Entity<SearchView>, Subscription)>,
     name: SharedString,
     service: RepoService,
     /// The History filters.
@@ -326,6 +331,7 @@ impl RepoView {
                 _file_history_events: file_history_events,
                 blame,
                 _blame_events: blame_events,
+                search: None,
                 diff: cx.new(|cx| DiffView::new(read_blob, cx)),
                 path,
                 name,
@@ -403,6 +409,8 @@ impl RepoView {
             Screen::Discarded => None,
             Screen::FileHistory => Some(self.file_history.read(cx).list_focus(cx)),
             Screen::Blame => Some(self.blame.read(cx).list_focus(cx)),
+            // The field takes focus on show; see `render`.
+            Screen::Search => None,
         }
     }
 
@@ -1134,6 +1142,16 @@ impl RepoView {
         // `commit-<what>:<row>` sends a history menu action for that row,
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
+        // `search:<text>` opens Search and searches messages for the text.
+        if let Some(text) = command.strip_prefix("search:") {
+            self.dev_commanded = true;
+            self.open_search(window, cx);
+            if let Some((search, _)) = &self.search {
+                let text = text.to_owned();
+                search.update(cx, |v, cx| v.search_for(text, window, cx));
+            }
+            return;
+        }
         if let Some(rest) = command.strip_prefix("compare:") {
             let rows = rest
                 .split_once(',')
@@ -1441,6 +1459,20 @@ impl RepoView {
                 side,
             }),
         }
+    }
+
+    /// Show the Search screen, making it the first time.
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search.is_none() {
+            let read = Arc::new(self.service.search_reader());
+            let view = cx.new(|cx| SearchView::new(read, window, cx));
+            let sub = cx.subscribe(&view, |this: &mut Self, _, e: &SearchEvent, cx| match e {
+                SearchEvent::ShowCommit(id) => this.show_commit(*id, cx),
+                SearchEvent::Failed(message) => this.fail(message.clone(), cx),
+            });
+            self.search = Some((view, sub));
+        }
+        self.show_screen(Screen::Search, cx);
     }
 
     /// Where File history and Blame go back to: the screen they were
@@ -1986,6 +2018,13 @@ impl Render for RepoView {
                     window.focus(&focus, cx);
                 }
                 Screen::Discarded => self.show_pending = false,
+                Screen::Search => {
+                    self.show_pending = false;
+                    if let Some((search, _)) = &self.search {
+                        let input = search.read(cx).input();
+                        input.update(cx, |i, cx| i.focus(window, cx));
+                    }
+                }
                 Screen::FileHistory | Screen::Blame => {
                     self.show_pending = false;
                     if let Some(focus) = self.screen_focus(cx) {
@@ -2021,6 +2060,12 @@ impl Render for RepoView {
                 .flex()
                 .flex_col()
                 .child(self.blame.clone()),
+            Screen::Search => div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .children(self.search.as_ref().map(|(v, _)| v.clone())),
             Screen::History => div()
                 .flex_1()
                 .min_h_0()

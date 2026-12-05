@@ -9,7 +9,8 @@ use crate::repository::Repository;
 
 /// Record start, then fields: id, parents, author name, email, date,
 /// committer name, email, date, subject. Dates are raw (`<secs> <+hhmm>`).
-const FORMAT: &str = "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%ce%x1f%cd%x1f%s";
+pub(crate) const FORMAT: &str =
+    "--format=%x1e%H%x1f%P%x1f%an%x1f%ae%x1f%ad%x1f%cn%x1f%ce%x1f%cd%x1f%s";
 
 impl Repository {
     /// The commits that changed `path`, newest first, following it back
@@ -49,22 +50,27 @@ fn parse(text: &str) -> Result<Vec<FileCommit>> {
         .map(|v| v.into_iter().flatten().collect())
 }
 
-/// One commit; `None` when it lists no change to the file (a merge).
-fn parse_record(record: &str) -> Result<Option<FileCommit>> {
-    let (header, changes) = record.split_once("\0\n").unwrap_or((record, ""));
-    let header = header.trim_end_matches('\0');
+/// A commit as `FORMAT` prints it (without the leading record mark).
+pub(crate) fn parse_header(header: &str) -> Result<CommitSummary> {
+    let header = header.trim_end_matches(['\0', '\n']);
     let f: Vec<&str> = header.splitn(9, '\x1f').collect();
     let [id, parents, an, ae, ad, cn, ce, cd, subject] = f[..] else {
         return Err(bad("commit header"));
     };
     let oid = |hex: &str| Oid::from_hex(hex.as_bytes()).map_err(|_| bad("commit id"));
-    let summary = CommitSummary {
+    Ok(CommitSummary {
         id: oid(id)?,
         parents: parents.split_whitespace().map(oid).collect::<Result<_>>()?,
         author: signature(an, ae, ad),
         committer: signature(cn, ce, cd),
         summary: subject.to_owned(),
-    };
+    })
+}
+
+/// One commit; `None` when it lists no change to the file (a merge).
+fn parse_record(record: &str) -> Result<Option<FileCommit>> {
+    let (header, changes) = record.split_once("\0\n").unwrap_or((record, ""));
+    let summary = parse_header(header)?;
     let mut fields = changes.split('\0').filter(|s| !s.is_empty());
     let Some(status) = fields.next() else {
         return Ok(None);

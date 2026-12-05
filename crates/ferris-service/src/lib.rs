@@ -33,8 +33,8 @@ pub use ferris_git::askpass;
 pub use ferris_git::credential::{self, Login};
 pub use ferris_git::{
     CloneOptions, CommandLogEntry, CommitOptions, ConflictSide, Discard, GitEnv, GitOp, LogOptions,
-    LogScope, MergeMode, OpContext, PullMode, ResetMode, ResetRecord, Sequence, SequencerAction,
-    StashRef, ToolChange,
+    LogScope, MergeMode, OpContext, PullMode, ResetMode, ResetRecord, SEARCH_LIMIT, Sequence,
+    SequencerAction, StashRef, ToolChange,
 };
 
 use history::HistoryBuilder;
@@ -476,6 +476,17 @@ impl RepoService {
     {
         let inner = self.inner.clone();
         move |path| inner.repo.file_log(path)
+    }
+
+    /// Searches history from any thread (the Search screen).
+    pub fn search_reader(
+        &self,
+    ) -> impl Fn(ferris_core::SearchMode, &str) -> Result<Vec<ferris_core::CommitSummary>>
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |mode, text| inner.repo.search(mode, text)
     }
 
     /// Blames a file from any thread (Annotate Selected…); `None` blames

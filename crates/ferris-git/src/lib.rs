@@ -21,6 +21,7 @@ pub use cli::{CancelToken, LOG_CAPACITY, LogEntry as CommandLogEntry};
 pub use env::GitEnv;
 pub use progress::parse as parse_progress;
 pub use read::log::{LogOptions, LogScope};
+pub use read::search::SEARCH_LIMIT;
 pub use repository::Repository;
 pub use write::clone::{CloneOptions, clone_repo};
 pub use write::discard::Discard;
