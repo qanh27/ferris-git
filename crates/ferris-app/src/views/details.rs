@@ -253,6 +253,9 @@ fn linked(t: &Theme, id: &'static str, text: String, linker: &Linker) -> AnyElem
 
 /// The pane. `parent_in_list` says which parents are in the list (clickable);
 /// `on_parent` selects one. Issue references link through `linker`.
+/// Room CHANGED FILES always keeps, about five rows.
+const FILES_MIN_H: f32 = 160.;
+
 pub fn pane(
     t: &Theme,
     detail: Option<&CommitDetail>,
@@ -260,6 +263,7 @@ pub fn pane(
     on_parent: impl Fn(Oid, &mut Window, &mut App) + 'static,
     files: Entity<VirtualList>,
     linker: &Linker,
+    scroll: &ScrollHandle,
 ) -> Div {
     let on_parent = Rc::new(on_parent);
     let body = detail.map(|d| {
@@ -373,12 +377,25 @@ pub fn pane(
         .pt(px(16.))
         .border_r_1()
         .border_color(t.rule)
-        .when_some(body, |d, body| d.child(body))
+        // A long message scrolls on its own instead of pushing the changed
+        // files out of the pane.
+        .when_some(body, |d, body| {
+            d.child(
+                div()
+                    .id("detail-head")
+                    .flex_shrink(1.)
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(scroll)
+                    .child(crate::widgets::controls::scrollbar(t, scroll))
+                    .child(body),
+            )
+        })
         .when(detail.is_some(), |d| {
             d.child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_h(px(FILES_MIN_H))
                     .flex()
                     .flex_col()
                     .child(
@@ -430,6 +447,7 @@ mod tests {
                 move |id, _, _| clicked.borrow_mut().push(id),
                 self.files.clone(),
                 &crate::issue_links::Linker::default(),
+                &gpui_kit::ScrollHandle::new(),
             )
         }
     }
