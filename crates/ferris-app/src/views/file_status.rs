@@ -598,6 +598,12 @@ impl FileStatusView {
                 cx.emit(FileStatusEvent::Run(op.clone()))
             })
         };
+        // Taking a side overwrites hand edits: asked, and backed up first.
+        let discard = |what: Discard| {
+            cx.listener(move |_, _: &ClickEvent, _, cx: &mut Context<Self>| {
+                cx.emit(FileStatusEvent::Discard(what.clone()))
+            })
+        };
         let secondary = |id, label: String| {
             crate::widgets::controls::button(t, id, label, None)
                 .bg(t.panel)
@@ -605,7 +611,7 @@ impl FileStatusView {
                 .text_color(t.text)
                 .hover(|s| s.bg(t.rule))
         };
-        let take = |choice| GitOp::TakeSide {
+        let take = |choice| Discard::TakeSide {
             paths: vec![path.clone()],
             side: git_side(choice, self.rebasing),
         };
@@ -650,14 +656,14 @@ impl FileStatusView {
                             "resolve-mine",
                             button_label(Choice::Mine, item.conflict, self.rebasing),
                         )
-                        .on_click(run(take(Choice::Mine))),
+                        .on_click(discard(take(Choice::Mine))),
                     )
                     .child(
                         secondary(
                             "resolve-theirs",
                             button_label(Choice::Theirs, item.conflict, self.rebasing),
                         )
-                        .on_click(run(take(Choice::Theirs))),
+                        .on_click(discard(take(Choice::Theirs))),
                     )
                     .when(
                         self.read_merge.is_some()

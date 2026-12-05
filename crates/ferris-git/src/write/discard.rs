@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferris_core::{ApplyTarget, Backup, GitError, Oid, Patch, Result};
 
-use super::op::{GitOp, OpContext};
+use super::op::{ConflictSide, GitOp, OpContext};
 use crate::repository::{Repository, other};
 
 /// What to throw away.
@@ -26,6 +26,12 @@ pub enum Discard {
     FromCommit { path: PathBuf, source: Oid },
     /// A conflicted file replaced by the built-in merge's result, staged.
     Resolved { path: PathBuf, content: String },
+    /// Conflicted files replaced by one side's version (or removed, when
+    /// that side deleted them), staged. Hand edits made so far are lost.
+    TakeSide {
+        paths: Vec<PathBuf>,
+        side: ConflictSide,
+    },
 }
 
 impl Discard {
@@ -56,6 +62,10 @@ impl Discard {
                 path: path.clone(),
                 content: content.clone(),
             }],
+            Discard::TakeSide { paths, side } => vec![GitOp::TakeSide {
+                paths: paths.clone(),
+                side: *side,
+            }],
         }
     }
 }
@@ -76,7 +86,9 @@ impl Repository {
         let mut backups = Vec::new();
         for op in &what.ops() {
             let paths: Vec<PathBuf> = match op {
-                GitOp::Discard { paths } | GitOp::DeleteUntracked { paths } => paths.clone(),
+                GitOp::Discard { paths }
+                | GitOp::DeleteUntracked { paths }
+                | GitOp::TakeSide { paths, .. } => paths.clone(),
                 GitOp::ApplyPatch { patch, .. } => vec![patch.path.clone()],
                 GitOp::RestoreFile { path, .. } | GitOp::WriteResolved { path, .. } => {
                     vec![path.clone()]
@@ -216,6 +228,36 @@ mod tests {
 
     fn open(fx: &ferris_testutil::Fixture) -> Repository {
         Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn taking_a_side_backs_up_hand_edits_first() {
+        let fx = ferris_testutil::fixture("conflict");
+        let repo = open(&fx);
+        std::fs::write(
+            fx.path().join("both_modified.txt"),
+            "half resolved by hand\n",
+        )
+        .unwrap();
+        let backups = repo
+            .discard(
+                &Discard::TakeSide {
+                    paths: vec!["both_modified.txt".into()],
+                    side: crate::write::op::ConflictSide::Theirs,
+                },
+                &OpContext::default(),
+            )
+            .unwrap();
+        assert_eq!(backups.len(), 1);
+        assert_eq!(
+            fx.git(&["cat-file", "-p", &backups[0].blob.to_string()]),
+            "half resolved by hand"
+        );
+        assert_eq!(
+            fx.git(&["ls-files", "-u", "both_modified.txt"]),
+            "",
+            "resolved"
+        );
     }
 
     /// Bytes that filters or line-ending handling would change.

@@ -1438,10 +1438,13 @@ impl RepoView {
                         .map(|e| e.path.clone())
                 });
                 if let Some(path) = first {
-                    self.service.run_op(GitOp::TakeSide {
-                        paths: vec![path],
-                        side: crate::resolve::git_side(choice, rebasing),
-                    });
+                    self.ask_discard(
+                        Discard::TakeSide {
+                            paths: vec![path],
+                            side: crate::resolve::git_side(choice, rebasing),
+                        },
+                        cx,
+                    );
                 }
                 return;
             }
@@ -1666,10 +1669,14 @@ impl RepoView {
                 self.blame.update(cx, |v, cx| v.open(path, rev, cx));
                 self.show_screen(Screen::Blame, cx);
             }
-            FileAction::Resolve(path, side) => self.service.run_op(GitOp::TakeSide {
-                paths: vec![path],
-                side,
-            }),
+            // The hand edits so far go to Recently discarded first.
+            FileAction::Resolve(path, side) => self.ask_discard(
+                Discard::TakeSide {
+                    paths: vec![path],
+                    side,
+                },
+                cx,
+            ),
         }
     }
 
