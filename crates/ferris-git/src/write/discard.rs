@@ -51,9 +51,17 @@ impl Repository {
     /// Back up every file `what` touches, then discard. If the backup fails,
     /// nothing is discarded. Returns the backups to record.
     pub fn discard(&self, what: &Discard, ctx: &OpContext) -> Result<Vec<Backup>> {
-        let ops = what.ops();
+        let backups = self.back_up_for(what, ctx)?;
+        self.discard_backed_up(what, ctx)?;
+        Ok(backups)
+    }
+
+    /// The first half of `discard`: save every file `what` touches. Record
+    /// the backups before calling `discard_backed_up`, so a discard that
+    /// fails partway still leaves the files it got to recoverable.
+    pub fn back_up_for(&self, what: &Discard, ctx: &OpContext) -> Result<Vec<Backup>> {
         let mut backups = Vec::new();
-        for op in &ops {
+        for op in &what.ops() {
             let paths: Vec<PathBuf> = match op {
                 GitOp::Discard { paths } | GitOp::DeleteUntracked { paths } => paths.clone(),
                 GitOp::ApplyPatch { patch, .. } => vec![patch.path.clone()],
@@ -61,10 +69,15 @@ impl Repository {
             };
             backups.extend(self.back_up(&paths, &op.description(), ctx)?);
         }
-        for op in &ops {
+        Ok(backups)
+    }
+
+    /// The second half of `discard`. Only after `back_up_for`.
+    pub fn discard_backed_up(&self, what: &Discard, ctx: &OpContext) -> Result<()> {
+        for op in &what.ops() {
             self.run_op(op, ctx)?;
         }
-        Ok(backups)
+        Ok(())
     }
 
     /// Save the current bytes of `paths` as blobs. Only regular files are
@@ -312,6 +325,22 @@ mod tests {
         );
         assert_eq!(repo.blob(previous.blob).unwrap(), b"later edit\n");
         assert_eq!(previous.reason, "Before restoring n.txt");
+    }
+
+    #[test]
+    fn path_ops_refuse_an_empty_path_list() {
+        let fx = ferris_testutil::fixture("linear");
+        std::fs::write(fx.path().join("stray.txt"), "keep me\n").unwrap();
+        let repo = open(&fx);
+        for op in [
+            crate::GitOp::DeleteUntracked { paths: vec![] },
+            crate::GitOp::Discard { paths: vec![] },
+            crate::GitOp::BackUp { paths: vec![] },
+        ] {
+            assert!(repo.run_op(&op, &OpContext::default()).is_err(), "{op:?}");
+        }
+        // `git clean --` with no paths would have deleted it.
+        assert!(fx.path().join("stray.txt").exists());
     }
 
     #[test]

@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use ferris_core::{
     ChangeKind, DiffLine, DiffOptions, DiffSpec, FileDiff, GitError, Hunk, LineKind, Oid, Result,
@@ -62,8 +62,9 @@ impl Repository {
             DiffSpec::Unstaged { path } => working::unstaged(&repo, path.as_deref())?,
         };
         let mut files = Vec::with_capacity(described.len());
+        let mut filters = None;
         for d in described {
-            files.push(file_diff(&repo, d, opts)?);
+            files.push(file_diff(&repo, &mut filters, d, opts)?);
         }
         files.sort_by(|a, b| a.path().cmp(&b.path()));
         Ok(files)
@@ -74,18 +75,13 @@ impl Repository {
 /// repository configures it (`diff.renames`, on by default).
 pub(crate) fn tree_changes(repo: &gix::Repository, spec: &DiffSpec) -> Result<Vec<Change>> {
     let tree_of = |id: Oid| {
-        repo.find_commit(id)
-            .map_err(|_| GitError::NotFound {
-                what: format!("commit {id}"),
-            })?
+        crate::repository::find_commit(repo, id)?
             .tree()
             .map_err(|e| other("read tree", e))
     };
     let (old, new) = match spec {
         DiffSpec::Commit(id) => {
-            let commit = repo.find_commit(*id).map_err(|_| GitError::NotFound {
-                what: format!("commit {id}"),
-            })?;
+            let commit = crate::repository::find_commit(repo, *id)?;
             let parent = commit.parent_ids().next().map(|p| p.detach());
             (parent.map(tree_of).transpose()?, tree_of(*id)?)
         }
@@ -237,8 +233,48 @@ pub(crate) fn file_type(mode: gix::object::tree::EntryMode) -> EntryKind {
     }
 }
 
-fn file_diff(repo: &gix::Repository, d: Described, opts: &DiffOptions) -> Result<FileDiff> {
-    let bytes = |side: &Option<Side>| -> Result<Vec<u8>> {
+/// git's filters for working-tree files, set up on first use.
+type Filters<'r> = Option<(
+    gix::filter::Pipeline<'r>,
+    gix::worktree::IndexPersistedOrInMemory,
+)>;
+
+/// A working-tree file as git would store it: line endings converted
+/// (`eol=crlf`, autocrlf) and clean filters run, as `git diff` compares it.
+/// Raw bytes would show every line of a CRLF file as changed, and staging
+/// one of them would put its `\r` in the index.
+fn disk_as_git<'r>(
+    repo: &'r gix::Repository,
+    filters: &mut Filters<'r>,
+    path: &Path,
+) -> Result<Vec<u8>> {
+    let (pipeline, index) = match filters {
+        Some(f) => f,
+        None => filters.insert(
+            repo.filter_pipeline(None)
+                .map_err(|e| other("read filters", e))?,
+        ),
+    };
+    let rela = repo
+        .workdir()
+        .and_then(|w| path.strip_prefix(w).ok())
+        .unwrap_or(path);
+    let file = std::fs::File::open(path).map_err(|e| other("read file", e))?;
+    let mut converted = pipeline
+        .convert_to_git(file, rela, index)
+        .map_err(|e| other("filter file", e))?;
+    let mut out = Vec::new();
+    std::io::Read::read_to_end(&mut converted, &mut out).map_err(|e| other("filter file", e))?;
+    Ok(out)
+}
+
+fn file_diff<'r>(
+    repo: &'r gix::Repository,
+    filters: &mut Filters<'r>,
+    d: Described,
+    opts: &DiffOptions,
+) -> Result<FileDiff> {
+    let mut bytes = |side: &Option<Side>| -> Result<Vec<u8>> {
         let Some(side) = side else {
             return Ok(Vec::new());
         };
@@ -258,7 +294,7 @@ fn file_diff(repo: &gix::Repository, d: Described, opts: &DiffOptions) -> Result
                     .map(|t| t.as_os_str().as_bytes().to_vec())
                     .map_err(|e| other("read link", e))
             }
-            Source::Disk(path) => std::fs::read(path).map_err(|e| other("read file", e)),
+            Source::Disk(path) => disk_as_git(repo, filters, path),
         }
     };
     let old = bytes(&d.old)?;

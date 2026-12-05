@@ -265,15 +265,17 @@ fn kept_path(diff: &FileDiff, rule: Rule) -> Option<&std::path::PathBuf> {
 }
 
 /// A path as git writes it in a patch: C-quoted when it has a quote,
-/// backslash or control character.
+/// backslash or control character, or isn't UTF-8 (unquoted, its bytes
+/// would be replaced and the patch would name another file).
 fn quote(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
-    let bytes = path.as_os_str().as_bytes();
-    let needs = bytes
-        .iter()
-        .any(|b| *b == b'"' || *b == b'\\' || *b < 0x20 || *b == 0x7f);
-    if !needs {
-        return String::from_utf8_lossy(bytes).into_owned();
+    let bytes = path.as_os_str().as_encoded_bytes();
+    let plain = std::str::from_utf8(bytes).ok().filter(|text| {
+        !text
+            .bytes()
+            .any(|b| b == b'"' || b == b'\\' || b < 0x20 || b == 0x7f)
+    });
+    if let Some(text) = plain {
+        return text.to_owned();
     }
     let mut out = String::from("\"");
     for &b in bytes {

@@ -4,11 +4,13 @@
 
 mod diff;
 mod error;
+mod redact;
 mod tools;
 mod types;
 
 pub use diff::*;
 pub use error::{AuthProblem, GitError, Result};
+pub use redact::redact;
 pub use tools::{ExternalTool, ToolCommand};
 pub use types::*;
 

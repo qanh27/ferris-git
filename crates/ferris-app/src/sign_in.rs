@@ -17,7 +17,7 @@ use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
 use crate::commit_form::CommitForm;
 use crate::controls::check_mark;
 use crate::fonts;
-use crate::theme::{self, Theme, metrics};
+use crate::theme::{self, metrics};
 
 /// A prompt and where its answer goes (`None` cancels).
 type Ask = (Prompt, Sender<Option<String>>);
@@ -189,24 +189,6 @@ impl SignIn {
     }
 }
 
-fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
 impl Render for SignIn {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
@@ -237,7 +219,18 @@ impl Render for SignIn {
             .justify_center()
             .bg(t.bg.opacity(0.6))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancelled(cx)))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                let fields: Vec<_> = this
+                    .input
+                    .iter()
+                    .map(|i| i.read(cx).focus_handle(cx))
+                    .collect();
+                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
+                    crate::controls::Enter::Run => this.submit(cx),
+                    crate::controls::Enter::Cancel => this.cancelled(cx),
+                    crate::controls::Enter::Pass => cx.propagate(),
+                }
+            }))
             .child(
                 div()
                     .id("signin-card")
@@ -299,25 +292,19 @@ impl Render for SignIn {
                     })
                     .when(save_offered, |d| {
                         d.child(
-                            div()
-                                .id("signin-save")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .px(px(2.))
-                                .rounded(metrics::RADIUS)
-                                .tab_index(0)
-                                .border_2()
-                                .border_color(transparent_black())
-                                .focus_visible(|s| s.border_color(t.cobalt))
-                                .cursor_pointer()
-                                .text_color(t.text)
-                                .child(check_mark(&t, self.save))
-                                .child("Save to Keychain")
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            crate::controls::option_row(
+                                &t,
+                                "signin-save",
+                                (Role::CheckBox, self.save),
+                                check_mark(&t, self.save),
+                                "Save to Keychain".to_owned(),
+                            )
+                            .on_click(cx.listener(
+                                |this, _: &ClickEvent, _, cx| {
                                     this.save = !this.save;
                                     cx.notify();
-                                })),
+                                },
+                            )),
                         )
                     })
                     .child(
@@ -326,16 +313,21 @@ impl Render for SignIn {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                button(&t, "signin-cancel", &self.cancel, "Cancel")
-                                    .bg(t.raised)
-                                    .border_color(t.rule)
-                                    .text_color(t.text)
-                                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                                        this.cancelled(cx)
-                                    })),
+                                crate::controls::button(
+                                    &t,
+                                    "signin-cancel",
+                                    "Cancel",
+                                    Some(&self.cancel),
+                                )
+                                .bg(t.raised)
+                                .border_color(t.rule)
+                                .text_color(t.text)
+                                .on_click(
+                                    cx.listener(|this, _: &ClickEvent, _, cx| this.cancelled(cx)),
+                                ),
                             )
                             .child(
-                                button(&t, "signin-ok", &self.ok, w.action)
+                                crate::controls::button(&t, "signin-ok", w.action, Some(&self.ok))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .bg(t.primary_bg)
                                     .text_color(t.primary_fg)

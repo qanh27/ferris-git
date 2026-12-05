@@ -1,8 +1,7 @@
 //! The app's log: one file per launch in `<data dir>/logs/`, the last few
-//! kept. Every line passes through [`redact`] on its way to disk, so a
+//! kept. Every line passes through [`ferris_core::redact`] on its way to disk, so a
 //! token in a remote URL never lands in a file.
 
-use std::borrow::Cow;
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -54,35 +53,6 @@ pub fn rotate(dir: &Path, keep: usize) -> io::Result<()> {
     Ok(())
 }
 
-/// Masks the user part of every URL: `https://me:token@host/x` →
-/// `https://***@host/x`. Either half can be a token, so both go.
-pub fn redact(text: &str) -> Cow<'_, str> {
-    if !text.contains("://") {
-        return Cow::Borrowed(text);
-    }
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find("://") {
-        let (head, tail) = rest.split_at(at + 3);
-        out.push_str(head);
-        // The authority runs to the next '/', space, quote or end.
-        let end = tail
-            .find(|c: char| c == '/' || c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')'))
-            .unwrap_or(tail.len());
-        let authority = &tail[..end];
-        match authority.rfind('@') {
-            Some(user_end) => {
-                out.push_str("***");
-                out.push_str(&authority[user_end..]);
-            }
-            None => out.push_str(authority),
-        }
-        rest = &tail[end..];
-    }
-    out.push_str(rest);
-    Cow::Owned(out)
-}
-
 /// A file that redacts what is written to it. The formatter writes each
 /// event in one call, so a URL is never split across writes.
 struct Redacting(File);
@@ -90,7 +60,7 @@ struct Redacting(File);
 impl Write for Redacting {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let text = String::from_utf8_lossy(buf);
-        self.0.write_all(redact(&text).as_bytes())?;
+        self.0.write_all(ferris_core::redact(&text).as_bytes())?;
         Ok(buf.len())
     }
 
@@ -136,29 +106,7 @@ pub fn reveal() {
 
 #[cfg(test)]
 mod tests {
-    use super::{current, numbered, redact, rotate};
-
-    #[test]
-    fn urls_lose_their_credentials() {
-        for (input, want) in [
-            (
-                "push to https://me:ghp_s3cret@github.com/a/b.git failed",
-                "push to https://***@github.com/a/b.git failed",
-            ),
-            ("https://ghp_tokenonly@github.com", "https://***@github.com"),
-            (
-                "'http://u:p@127.0.0.1:8080/r' and ssh://git@host:22/x",
-                "'http://***@127.0.0.1:8080/r' and ssh://***@host:22/x",
-            ),
-            ("https://github.com/a/b.git", "https://github.com/a/b.git"),
-            (
-                "no urls here, user@example.com",
-                "no urls here, user@example.com",
-            ),
-        ] {
-            assert_eq!(redact(input), want, "{input}");
-        }
-    }
+    use super::{current, numbered, rotate};
 
     #[test]
     fn each_launch_starts_a_new_file_and_old_ones_age_out() {

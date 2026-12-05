@@ -1,0 +1,2 @@
+CONFLICT (rename/delete): a.txt renamed to b.txt in feat, but deleted in HEAD.
+Automatic merge failed; fix conflicts and then commit the result.

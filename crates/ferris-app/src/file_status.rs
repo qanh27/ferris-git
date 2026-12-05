@@ -227,6 +227,9 @@ pub struct FileStatusView {
     /// The shown conflicted file's clashes; `None` inside when it can't be
     /// read as text.
     clashes: Option<(PathBuf, Option<Vec<crate::resolve::Clash>>)>,
+    /// The clash read in flight. Replacing it drops (cancels) the older
+    /// one, so a slow read can't land over a newer one.
+    clash_read: Task<()>,
     staged: Rc<Vec<Item>>,
     unstaged: Rc<Vec<Item>>,
     staged_rows: Rc<Vec<Row>>,
@@ -287,6 +290,7 @@ impl FileStatusView {
         Self {
             workdir,
             clashes: None,
+            clash_read: Task::ready(()),
             staged: Rc::default(),
             unstaged: Rc::default(),
             staged_rows: Rc::default(),
@@ -350,12 +354,14 @@ impl FileStatusView {
 
     pub fn set_status(&mut self, status: &[StatusEntry], cx: &mut Context<Self>) {
         let (staged, unstaged) = split(status);
+        // Taken before the items change: the rows index into them.
+        let keep = self.selected_path(cx);
         self.loaded = true;
         self.staged = Rc::new(staged);
         self.unstaged = Rc::new(unstaged);
         // Untracked contents may have changed with the status.
         self.untracked_diffs.clear();
-        self.rebuild(cx);
+        self.rebuild(keep, cx);
         self.push_target(cx);
     }
 
@@ -379,7 +385,7 @@ impl FileStatusView {
             }
             _ => return,
         }
-        self.rebuild(cx);
+        self.rebuild(self.selected_path(cx), cx);
     }
 
     /// Called when the screen is shown: select the first file if nothing is
@@ -400,9 +406,14 @@ impl FileStatusView {
                 self.take_selection(side, cx);
             }
         }
-        let side = self.side.unwrap_or(Side::Unstaged);
-        let focus = self.list(side).read(cx).focus_handle(cx);
+        let focus = self.list_focus(cx);
         window.focus(&focus, cx);
+    }
+
+    /// The file list that has the selection (Unstaged when none does).
+    pub fn list_focus(&self, cx: &App) -> FocusHandle {
+        let side = self.side.unwrap_or(Side::Unstaged);
+        self.list(side).read(cx).focus_handle(cx)
     }
 
     /// Put the cursor in the commit form's Summary.
@@ -435,7 +446,6 @@ impl FileStatusView {
 
     /// Ways to settle the selected conflicted file.
     fn resolve_panel(&self, t: &Theme, item: &Item, cx: &mut Context<Self>) -> Div {
-        use crate::op_banner::button;
         use crate::resolve::{Choice, button_label, git_side, help_line};
         let path = item.path.clone();
         let run = |op: GitOp| {
@@ -444,7 +454,7 @@ impl FileStatusView {
             })
         };
         let secondary = |id, label: String| {
-            button(t, id, label)
+            crate::controls::button(t, id, label, None)
                 .bg(t.panel)
                 .border_color(t.rule)
                 .text_color(t.text)
@@ -513,7 +523,7 @@ impl FileStatusView {
                         )),
                     )
                     .child(
-                        button(t, "resolve-mark", "Mark Resolved")
+                        crate::controls::button(t, "resolve-mark", "Mark Resolved", None)
                             .bg(t.cobalt)
                             .text_color(t.on_cobalt)
                             .on_click(run(GitOp::Stage {
@@ -639,7 +649,28 @@ impl FileStatusView {
         self.show_selected(cx);
     }
 
-    fn rebuild(&mut self, cx: &mut Context<Self>) {
+    /// The selected row's side and path, to find it again after a rebuild.
+    fn selected_path(&self, cx: &App) -> Option<(Side, PathBuf)> {
+        let (side, _, row) = self.selected_row(cx)?;
+        let path = match row {
+            Row::Folder { path, .. } => path,
+            Row::File { item, .. } => self.items(side).get(item)?.path.clone(),
+        };
+        Some((side, path))
+    }
+
+    /// Where `path` is now in `side`'s rows.
+    fn row_of(&self, side: Side, path: &Path) -> Option<usize> {
+        self.row_list(side).iter().position(|row| match row {
+            Row::Folder { path: p, .. } => p == path,
+            Row::File { item, .. } => self.items(side).get(*item).is_some_and(|i| i.path == path),
+        })
+    }
+
+    /// `keep`: the row to keep selected, found by path, so a file added
+    /// above it (or a folder closed) doesn't move the selection to another
+    /// file. Gone from its list (just staged, say), the position holds.
+    fn rebuild(&mut self, keep: Option<(Side, PathBuf)>, cx: &mut Context<Self>) {
         self.staged_rows = Rc::new(rows(&self.staged, self.tree, &self.closed));
         self.unstaged_rows = Rc::new(rows(&self.unstaged, self.tree, &self.closed));
         for side in [Side::Staged, Side::Unstaged] {
@@ -655,6 +686,12 @@ impl FileStatusView {
                 l.set_renderer(renderer, cx);
                 l.set_a11y(name, spoken);
             });
+        }
+        if let Some((side, path)) = keep
+            && let Some(ix) = self.row_of(side, &path)
+        {
+            self.list(side)
+                .update(cx, |l, cx| l.keep_selection_at(Some(ix), cx));
         }
         if let Some(side) = self.side
             && self.list(side).read(cx).selected().is_none()
@@ -687,15 +724,14 @@ impl FileStatusView {
             let text = std::str::from_utf8(&bytes).ok()?;
             Some(crate::resolve::clashes(text))
         });
-        cx.spawn(async move |this, cx| {
+        self.clash_read = cx.spawn(async move |this, cx| {
             let found = job.await;
             this.update(cx, |this, cx| {
                 this.clashes = Some((path, found));
                 cx.notify();
             })
             .ok();
-        })
-        .detach();
+        });
     }
 
     fn show_selected(&mut self, cx: &mut Context<Self>) {
@@ -776,13 +812,13 @@ impl FileStatusView {
         if !self.closed.remove(&path) {
             self.closed.insert(path);
         }
-        self.rebuild(cx);
+        self.rebuild(self.selected_path(cx), cx);
     }
 
     fn set_tree(&mut self, tree: bool, cx: &mut Context<Self>) {
         if self.tree != tree {
             self.tree = tree;
-            self.rebuild(cx);
+            self.rebuild(self.selected_path(cx), cx);
         }
     }
 
@@ -1254,7 +1290,18 @@ impl Render for FileStatusView {
             .flex()
             .flex_col()
             .bg(t.panel)
-            .on_action(cx.listener(|this, _: &ToggleStage, _, cx| this.toggle_selected(None, cx)))
+            .on_action(cx.listener(|this, _: &ToggleStage, window, cx| {
+                // Only from a file list. Space in the diff (on its hunk
+                // buttons, say) belongs there, not to the selected file.
+                let from_list = [Side::Staged, Side::Unstaged]
+                    .into_iter()
+                    .any(|s| this.list(s).read(cx).focus_handle(cx).is_focused(window));
+                if from_list {
+                    this.toggle_selected(None, cx)
+                } else {
+                    cx.propagate()
+                }
+            }))
             .on_action(cx.listener(|this, _: &UnstageSelected, _, cx| {
                 this.toggle_selected(Some(Side::Staged), cx)
             }))
@@ -1686,6 +1733,57 @@ mod tests {
         // Backspace only unstages.
         cx.simulate_keystrokes("backspace");
         assert!(take(&host, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn space_in_the_diff_never_stages_the_selected_file(cx: &mut TestAppContext) {
+        let (host, cx) = host(cx);
+        cx.run_until_parked();
+        // A staged file is selected; its diff is read-only (whitespace
+        // ignored, say), and focus moves into it.
+        let diff = host.read_with(cx, |h, cx| h.view.read(cx).diff.clone());
+        diff.update(cx, |d, cx| {
+            d.set_stage(None, cx);
+            d.set_file(Some(Arc::new(crate::diff_view::tests::two_hunks())), cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            let focus = diff.read(cx).focus.clone();
+            window.focus(&focus, cx);
+        });
+        cx.simulate_keystrokes("space");
+        assert!(take(&host, cx).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_selection_follows_its_file_when_rows_shift(cx: &mut TestAppContext) {
+        use FileState::*;
+        let (view, cx) = cx.add_window_view(|_, cx| {
+            FileStatusView::new(PathBuf::new(), Arc::new(|_| Ok(Vec::new())), cx)
+        });
+        let status = |paths: &[&str]| -> Vec<StatusEntry> {
+            paths
+                .iter()
+                .map(|p| entry(p, Unmodified, Modified))
+                .collect()
+        };
+        let selected = |cx: &mut VisualTestContext| {
+            view.read_with(cx, |v, cx| v.selected_path(cx).map(|(_, p)| p))
+        };
+        view.update(cx, |v, cx| {
+            v.set_status(&status(&["b.txt", "c.txt"]), cx);
+            v.unstaged_list.update(cx, |l, cx| l.select(0, cx));
+            v.take_selection(super::Side::Unstaged, cx);
+        });
+        assert_eq!(selected(cx), Some(PathBuf::from("b.txt")));
+        // A new file sorts above it: still b.txt, not whatever is at row 0.
+        view.update(cx, |v, cx| {
+            v.set_status(&status(&["a.txt", "b.txt", "c.txt"]), cx)
+        });
+        assert_eq!(selected(cx), Some(PathBuf::from("b.txt")));
+        // Gone from the list (staged elsewhere): the position holds.
+        view.update(cx, |v, cx| v.set_status(&status(&["a.txt", "c.txt"]), cx));
+        assert_eq!(selected(cx), Some(PathBuf::from("c.txt")));
     }
 
     #[gpui_kit::test]

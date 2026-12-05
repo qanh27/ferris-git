@@ -207,6 +207,12 @@ pub struct SettingsWindow {
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
+    /// The git in use, for the setting it was found with: finding it looks
+    /// through every PATH folder, too much for every frame.
+    git_in_use: (Option<PathBuf>, String),
+    /// The git path check in flight. Replacing it drops (cancels) the older
+    /// one, so a slow check can't overwrite a newer path or its error.
+    git_check: Task<()>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
 }
@@ -313,6 +319,8 @@ impl SettingsWindow {
         Self {
             inputs,
             bad_git: false,
+            git_in_use: (s.git_path.clone(), git_in_use),
+            git_check: Task::ready(()),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -339,12 +347,45 @@ impl SettingsWindow {
 
     fn commit(&mut self, field: Field, cx: &mut Context<Self>) {
         let value = self.input(field).read(cx).value().to_string();
+        if field == Field::Git {
+            return self.commit_git(value, cx);
+        }
         let mut ok = true;
         settings::update(cx, |s| ok = apply_text(s, field, &value, GitEnv::is_git));
         if field == Field::Git && self.bad_git != !ok {
             self.bad_git = !ok;
             cx.notify();
         }
+    }
+
+    /// A new git path is checked by running it (`git --version`), so off the
+    /// UI thread, and only when it changed: this runs on every blur.
+    fn commit_git(&mut self, value: String, cx: &mut Context<Self>) {
+        let trimmed = value.trim();
+        let path = (!trimmed.is_empty()).then(|| PathBuf::from(trimmed));
+        if path == settings::get(cx).git_path {
+            // Back to the saved path: any check in flight is for another.
+            self.git_check = Task::ready(());
+            return;
+        }
+        let check = cx
+            .background_executor()
+            .spawn(async move { path.as_deref().is_none_or(GitEnv::is_git) });
+        self.git_check = cx.spawn(async move |this, cx| {
+            let ok = check.await;
+            this.update(cx, |this, cx| {
+                if ok {
+                    settings::update(cx, |s| {
+                        apply_text(s, Field::Git, &value, |_| true);
+                    });
+                }
+                if this.bad_git != !ok {
+                    this.bad_git = !ok;
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
     }
 
     fn on_pick(&mut self, a: &PickSetting, _: &mut Window, cx: &mut Context<Self>) {
@@ -448,7 +489,7 @@ impl Render for SettingsWindow {
         let t = theme::current(cx);
         let s = settings::get(cx).clone();
         let problem = cx
-            .try_global::<settings::LoadProblem>()
+            .try_global::<settings::FileProblem>()
             .and_then(|p| p.0.clone());
         let field = |this: &Self, f: Field, mono: bool, bad: bool, cx: &mut Context<Self>| {
             let input = this.input(f);
@@ -709,9 +750,16 @@ impl Render for SettingsWindow {
         let clone_field = field(self, Field::CloneInto, true, false, cx);
         let git_button = choose_button("choose-git", Field::Git, cx);
         let clone_button = choose_button("choose-clone", Field::CloneInto, cx);
-        let in_use = GitEnv::detect_with(s.git_path.as_deref())
-            .map(|e| e.git.display().to_string())
-            .unwrap_or_else(|_| "git".into());
+        if self.git_in_use.0 != s.git_path {
+            let found = GitEnv::detect_with(s.git_path.as_deref())
+                .map(|e| e.git.display().to_string())
+                .unwrap_or_default();
+            self.git_in_use = (s.git_path.clone(), found);
+        }
+        let in_use = match self.git_in_use.1.as_str() {
+            "" => "git".to_owned(),
+            found => found.to_owned(),
+        };
         let git = div()
             .flex()
             .flex_col()
@@ -766,11 +814,8 @@ impl Render for SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(20.))
-            .when_some(problem, |d, reason| {
-                d.child(div().text_size(px(12.)).text_color(t.del_fg).child(format!(
-                    "settings.toml couldn't be read: {reason}. Changing a setting here \
-                         rewrites it."
-                )))
+            .when_some(problem, |d, problem| {
+                d.child(div().text_size(px(12.)).text_color(t.del_fg).child(problem))
             })
             .child(appearance)
             .child(diffs)

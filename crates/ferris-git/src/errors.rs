@@ -44,11 +44,14 @@ pub fn classify(out: &Output) -> GitError {
             paths: indented_paths(stderr, "would be overwritten by"),
         };
     }
-    let conflicts: Vec<PathBuf> = lines()
-        .filter(|l| l.starts_with("CONFLICT ("))
-        .filter_map(|l| l.rsplit_once(" in ").map(|(_, p)| PathBuf::from(p.trim())))
+    // Every kind of conflict counts, even one whose paths can't be parsed
+    // (rename/delete, file/directory): the caller reads status for those.
+    let conflict_lines: Vec<&str> = lines().filter(|l| l.starts_with("CONFLICT (")).collect();
+    let conflicts: Vec<PathBuf> = conflict_lines
+        .iter()
+        .filter_map(|l| conflict_path(l))
         .collect();
-    if !conflicts.is_empty() || stderr.contains("error: could not apply ") {
+    if !conflict_lines.is_empty() || stderr.contains("error: could not apply ") {
         return GitError::Conflict { paths: conflicts };
     }
     if let Some(what) = not_found(stderr) {
@@ -147,6 +150,24 @@ fn declined_by_hook(stderr: &str) -> Option<String> {
     })
 }
 
+/// The path in one of git's `CONFLICT (…)` lines. Content and add/add
+/// conflicts end "Merge conflict in <path>"; modify/delete starts with it
+/// ("<path> deleted in HEAD and modified in feat. …"). Other kinds name
+/// several paths in free text; for those the caller reads status instead
+/// of trusting a guess.
+fn conflict_path(line: &str) -> Option<PathBuf> {
+    let (_, rest) = line.split_once("): ")?;
+    if let Some(path) = rest.strip_prefix("Merge conflict in ") {
+        return Some(PathBuf::from(path.trim_end()));
+    }
+    if line.starts_with("CONFLICT (modify/delete): ") {
+        return rest
+            .split_once(" deleted in ")
+            .map(|(path, _)| PathBuf::from(path));
+    }
+    None
+}
+
 /// What the remote printed (`remote: …` lines), without git's own lines.
 fn remote_output(stderr: &str) -> String {
     stderr
@@ -163,6 +184,8 @@ fn local_hook(out: &Output, stdout: &str) -> Option<&'static str> {
     let git_said_something = out.stderr.lines().any(|l| {
         (l.starts_with("fatal: ") || l.starts_with("error: "))
             && !l.starts_with("error: failed to push")
+            // git's own reason, without a prefix.
+            || l == "Aborting commit due to empty commit message."
     });
     match out.subcommand.as_str() {
         // Rejected by the remote would have a " ! [" line.
@@ -268,6 +291,21 @@ mod tests {
     fn every_sample_maps_to_its_variant() {
         use GitError::*;
         let mut cases: Vec<(&str, Output, GitError)> = vec![
+            (
+                // Its only conflict names its paths in free text: still a
+                // conflict, and the caller reads status for the paths.
+                "rename/delete",
+                out("merge", "", sample!("rename_delete_conflict.stdout")),
+                Conflict { paths: vec![] },
+            ),
+            (
+                // A path with " in " in it, and a modify/delete conflict.
+                "modify/delete",
+                out("merge", "", sample!("modify_delete_conflict.stdout")),
+                Conflict {
+                    paths: paths(&["f.txt", "in it.txt"]),
+                },
+            ),
             (
                 "merge",
                 out("merge", "", sample!("merge_conflict.stdout")),
@@ -441,6 +479,15 @@ mod tests {
                 Other {
                     command: "git commit".into(),
                     stderr: sample!("nothing_to_commit.stdout").trim().into(),
+                },
+            ),
+            (
+                // No "fatal:", but git's own reason: not a hook.
+                "empty message",
+                out("commit", sample!("empty_commit_message"), ""),
+                Other {
+                    command: "git commit".into(),
+                    stderr: sample!("empty_commit_message").trim().into(),
                 },
             ),
             (

@@ -38,6 +38,10 @@ const CLEARED_ENV: &[&str] = &[
 
 /// How often a running command checks for cancellation and exit.
 const POLL: Duration = Duration::from_millis(10);
+/// How long to wait for git's pipes to close after it exits. A hook that
+/// starts something in the background (`server &`) hands it the pipes, which
+/// then stay open as long as it runs; git's own output is in by then.
+const PIPE_GRACE: Duration = Duration::from_millis(500);
 
 /// Shared flag that stops a running command. Cloning shares the flag.
 #[derive(Debug, Clone, Default)]
@@ -167,6 +171,8 @@ fn log_output(stdout: &[u8], stderr: &str) -> String {
         text.push('\n');
     }
     text.push_str(stderr);
+    // git echoes remote URLs in its errors; the log is shown and copied.
+    let mut text = ferris_core::redact(&text).into_owned();
     if text.len() > LOG_OUTPUT_BYTES {
         let mut cut = LOG_OUTPUT_BYTES;
         while !text.is_char_boundary(cut) {
@@ -280,23 +286,32 @@ impl GitCommand {
                 let _ = pipe.write_all(&input);
             });
         }
+        // Shared, not returned by the threads: after git exits they may never
+        // end (see PIPE_GRACE), and what they read so far is still needed.
+        let out_buf = Arc::new(Mutex::new(Vec::new()));
+        let err_buf = Arc::new(Mutex::new(Vec::new()));
         let stdout = child.stdout.take().map(|mut pipe| {
+            let buf = out_buf.clone();
             std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = pipe.read_to_end(&mut buf);
-                buf
+                let mut chunk = [0u8; 8192];
+                while let Ok(n) = pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    lock(&buf).extend_from_slice(&chunk[..n]);
+                }
             })
         });
         let (line_tx, line_rx) = mpsc::channel::<String>();
         let stderr = child.stderr.take().map(|pipe| {
+            let buf = err_buf.clone();
             std::thread::spawn(move || {
-                let mut all = Vec::new();
                 split_lines(pipe, |line| {
+                    let mut all = lock(&buf);
                     all.extend_from_slice(line);
                     all.push(b'\n');
                     let _ = line_tx.send(String::from_utf8_lossy(line).into_owned());
                 });
-                String::from_utf8_lossy(&all).into_owned()
             })
         });
 
@@ -315,21 +330,34 @@ impl GitCommand {
             match line_rx.recv_timeout(POLL) {
                 Ok(line) => deliver(line),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
-                // stderr closed: git is exiting.
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    if let Some(status) = child.try_wait().map_err(spawn_failed)? {
-                        break status;
-                    }
-                    std::thread::sleep(POLL);
-                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+            }
+            // Every pass, not only when stderr is quiet or closed: a hook's
+            // background child can keep it open, and busy, long after git
+            // is done.
+            if let Some(status) = child.try_wait().map_err(spawn_failed)? {
+                break status;
             }
         };
-        let stdout = stdout.and_then(|t| t.join().ok()).unwrap_or_default();
-        let stderr = stderr.and_then(|t| t.join().ok()).unwrap_or_default();
+        // Let the pipes drain, but not for as long as a background child
+        // keeps them open.
+        let deadline = Instant::now() + PIPE_GRACE;
+        let finished =
+            |t: &Option<std::thread::JoinHandle<()>>| t.as_ref().is_none_or(|t| t.is_finished());
+        while !(finished(&stdout) && finished(&stderr)) && Instant::now() < deadline {
+            match line_rx.recv_timeout(POLL) {
+                Ok(line) => deliver(line),
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                // stderr is done; stdout may still be held open.
+                Err(mpsc::RecvTimeoutError::Disconnected) => std::thread::sleep(POLL),
+            }
+        }
         // Lines that arrived after the last poll.
         for line in line_rx.try_iter() {
             deliver(line);
         }
+        let stdout = std::mem::take(&mut *lock(&out_buf));
+        let stderr = String::from_utf8_lossy(&std::mem::take(&mut *lock(&err_buf))).into_owned();
         record(status.code(), false, log_output(&stdout, &stderr));
         Ok(Output {
             command_line,
@@ -362,15 +390,22 @@ pub(crate) fn command_line(args: &[OsString]) -> String {
     std::iter::once("git".to_owned())
         .chain(STANDARD_FLAGS.iter().map(|s| (*s).to_owned()))
         .chain(args.iter().map(|a| {
-            let a = a.to_string_lossy();
+            // A URL can carry a token (`https://x:ghp_…@github.com`), and this
+            // line goes in the command log and error details.
+            let a = ferris_core::redact(&a.to_string_lossy()).into_owned();
             if a.is_empty() || a.contains(char::is_whitespace) {
                 format!("'{a}'")
             } else {
-                a.into_owned()
+                a
             }
         }))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// A poisoned lock still holds the bytes read so far; keep them.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Call `f` for each line ending in `\n` or `\r` (a final unterminated line too).
@@ -424,6 +459,17 @@ mod tests {
 
     use super::{CancelToken, GitCommand, Request, split_lines};
     use crate::GitEnv;
+
+    #[test]
+    fn command_lines_hide_url_credentials() {
+        let args: Vec<std::ffi::OsString> = ["clone", "--", "https://x:ghp_s3cret@github.com/a/b"]
+            .iter()
+            .map(Into::into)
+            .collect();
+        let line = super::command_line(&args);
+        assert!(!line.contains("ghp_s3cret"), "{line}");
+        assert!(line.ends_with("https://***@github.com/a/b"), "{line}");
+    }
 
     fn git(fixture: &ferris_testutil::Fixture) -> GitCommand {
         GitCommand::new(GitEnv::detect().unwrap(), fixture.path())
@@ -502,6 +548,50 @@ mod tests {
         assert!(!marker.exists(), "the shell git started was killed too");
     }
 
+    /// A hook that leaves something running (`server &`) passes it git's
+    /// pipes; the run must end with git, keeping what git printed.
+    #[test]
+    fn a_background_child_holding_the_pipes_does_not_hold_up_the_run() {
+        let fx = ferris_testutil::fixture("linear");
+        let start = Instant::now();
+        let out = git(&fx)
+            .run_with(Request::new([
+                "-c",
+                "alias.bg=!echo out; echo err >&2; sleep 5 &",
+                "bg",
+            ]))
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(out.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+        assert_eq!(out.stderr, "err\n");
+    }
+
+    /// One that keeps writing to the inherited stderr must not hide git's
+    /// exit either.
+    #[test]
+    fn a_chatty_background_child_does_not_hold_up_the_run() {
+        let fx = ferris_testutil::fixture("linear");
+        let start = Instant::now();
+        let out = git(&fx)
+            .run_with(Request::new([
+                "-c",
+                "alias.bg=!yes x | head -n 30000000 >&2 &",
+                "bg",
+            ]))
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "took {:?}",
+            start.elapsed()
+        );
+        assert!(out.success());
+    }
+
     #[test]
     fn stderr_lines_stream_to_the_caller() {
         let fx = ferris_testutil::fixture("linear");
@@ -572,6 +662,11 @@ mod tests {
         assert!(text.len() <= 16 * 1024 + "\n… (cut)".len());
         assert!(text.ends_with("… (cut)"));
         assert_eq!(super::log_output(b"out", "err"), "out\nerr");
+        let text = super::log_output(
+            b"",
+            "fatal: unable to access 'https://me:s3cret@example.com/r.git/'",
+        );
+        assert!(!text.contains("s3cret"), "{text}");
     }
 
     #[test]

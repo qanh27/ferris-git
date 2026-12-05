@@ -8,9 +8,9 @@ use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
 use crate::commit_form::CommitForm;
-use crate::controls::check_mark;
+use crate::controls::{check_mark, option_row, radio_mark};
 use crate::fonts;
-use crate::theme::{self, Theme, metrics};
+use crate::theme::{self, metrics};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DialogKind {
@@ -483,70 +483,6 @@ impl OpDialog {
     }
 }
 
-fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
-/// A radio: the checkbox's 16px box, round, with a dot when chosen.
-fn radio_mark(t: &Theme, chosen: bool) -> Div {
-    div()
-        .size(px(16.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .border_1()
-        .when(chosen, |d| {
-            d.bg(t.cobalt)
-                .border_color(t.cobalt)
-                .child(div().size(px(6.)).rounded_full().bg(t.on_cobalt))
-        })
-        .when(!chosen, |d| d.bg(t.raised).border_color(t.rule))
-}
-
-/// A radio or checkbox row; `role` and `on` say which, and whether it is set.
-fn option_row(
-    t: &Theme,
-    id: impl Into<ElementId>,
-    (role, on): (Role, bool),
-    mark: Div,
-    label: String,
-) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(role)
-        .aria_label(label.clone())
-        .aria_toggled(if on { Toggled::True } else { Toggled::False })
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(2.))
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .tab_index(0)
-        .cursor_pointer()
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .text_color(t.text)
-        .child(mark)
-        .child(label)
-}
-
 impl Render for OpDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
@@ -589,7 +525,18 @@ impl Render for OpDialog {
             .justify_center()
             .bg(t.bg.opacity(0.6))
             .on_action(cx.listener(|_, _: &Cancel, _, cx| cx.emit(OpDialogEvent::Cancelled)))
-            .on_action(cx.listener(|this, _: &Confirm, _, cx| this.submit(cx)))
+            .on_action(cx.listener(|this, _: &Confirm, window, cx| {
+                let fields: Vec<_> = this
+                    .input
+                    .iter()
+                    .map(|i| i.read(cx).focus_handle(cx))
+                    .collect();
+                match crate::controls::enter(window, &fields, &this.root, &this.ok, &this.cancel) {
+                    crate::controls::Enter::Run => this.submit(cx),
+                    crate::controls::Enter::Cancel => cx.emit(OpDialogEvent::Cancelled),
+                    crate::controls::Enter::Pass => cx.propagate(),
+                }
+            }))
             .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled)))
             .child(
                 div()
@@ -720,16 +667,21 @@ impl Render for OpDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                button(&t, "op-cancel", &self.cancel, "Cancel")
-                                    .bg(t.raised)
-                                    .border_color(t.rule)
-                                    .text_color(t.text)
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(OpDialogEvent::Cancelled)
-                                    })),
+                                crate::controls::button(
+                                    &t,
+                                    "op-cancel",
+                                    "Cancel",
+                                    Some(&self.cancel),
+                                )
+                                .bg(t.raised)
+                                .border_color(t.rule)
+                                .text_color(t.text)
+                                .on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| cx.emit(OpDialogEvent::Cancelled),
+                                )),
                             )
                             .child(
-                                button(&t, "op-ok", &self.ok, action)
+                                crate::controls::button(&t, "op-ok", action, Some(&self.ok))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .map(|b| match (enabled, force) {
                                         // As the commit form's disabled Commit.
@@ -757,6 +709,61 @@ mod tests {
     use ferris_service::{GitOp, MergeMode, PullMode};
 
     use super::{DialogKind, Opt, build, choices, initial_choice, name_problem, options};
+
+    /// Enter presses what has focus: in the field it runs the op, on Cancel
+    /// it cancels (it used to run the op from anywhere).
+    #[gpui_kit::test]
+    fn enter_presses_the_focused_button(cx: &mut gpui_kit::TestAppContext) {
+        use super::{OpDialog, OpDialogEvent};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::actions::bind_keys(cx);
+        });
+        let (d, cx) = cx.add_window_view(|window, cx| {
+            OpDialog::new(DialogKind::Stash { changes: 2 }, window, cx)
+        });
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let sink = events.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(&d, move |_, e: &OpDialogEvent, _| {
+                sink.borrow_mut().push(e.clone())
+            })
+            .detach();
+        });
+        let focus = |cx: &mut gpui_kit::VisualTestContext, cancel: bool| {
+            cx.update(|window, cx| {
+                let h = if cancel {
+                    d.read(cx).cancel.clone()
+                } else {
+                    d.read(cx).initial_focus(cx)
+                };
+                window.focus(&h, cx);
+            });
+            cx.run_until_parked();
+        };
+        focus(cx, true);
+        cx.simulate_keystrokes("enter");
+        assert_eq!(*events.borrow(), [OpDialogEvent::Cancelled]);
+        // On the action button, Enter presses it.
+        cx.update(|window, cx| {
+            let ok = d.read(cx).ok.clone();
+            window.focus(&ok, cx);
+        });
+        cx.simulate_keystrokes("enter");
+        assert!(matches!(
+            events.borrow().last(),
+            Some(OpDialogEvent::Run(_))
+        ));
+        focus(cx, false);
+        cx.simulate_keystrokes("enter");
+        assert!(
+            matches!(events.borrow().last(), Some(OpDialogEvent::Run(_))),
+            "{:?}",
+            events.borrow()
+        );
+    }
 
     fn set(opts: &mut [(Opt, String, bool)], o: Opt, v: bool) {
         for x in opts.iter_mut().filter(|x| x.0 == o) {

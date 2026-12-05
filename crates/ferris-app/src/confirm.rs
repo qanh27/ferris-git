@@ -10,7 +10,7 @@ use gpui_kit::*;
 
 use crate::actions::{CONFIRM_CONTEXT, Cancel, Confirm};
 use crate::fonts;
-use crate::theme::{self, Theme, metrics};
+use crate::theme::{self, metrics};
 
 pub const BACKUP_NOTE: &str = "A copy is saved first. Restore it from Recently discarded.";
 
@@ -145,24 +145,6 @@ impl ConfirmDialog {
     }
 }
 
-fn button(t: &Theme, id: &'static str, focus: &FocusHandle, label: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(label)
-        .track_focus(focus)
-        .h(px(28.))
-        .px(px(14.))
-        .flex()
-        .items_center()
-        .rounded(metrics::RADIUS)
-        .border_2()
-        .border_color(transparent_black())
-        .focus_visible(|s| s.border_color(t.cobalt))
-        .cursor_pointer()
-        .child(label)
-}
-
 impl Render for ConfirmDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
@@ -220,26 +202,36 @@ impl Render for ConfirmDialog {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                button(&t, "confirm-cancel", &self.cancel, "Cancel")
-                                    .bg(t.raised)
-                                    .border_color(t.rule)
-                                    .text_color(t.text)
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(ConfirmEvent::Cancelled)
-                                    })),
+                                crate::controls::button(
+                                    &t,
+                                    "confirm-cancel",
+                                    "Cancel",
+                                    Some(&self.cancel),
+                                )
+                                .bg(t.raised)
+                                .border_color(t.rule)
+                                .text_color(t.text)
+                                .on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| cx.emit(ConfirmEvent::Cancelled),
+                                )),
                             )
                             .child(
-                                button(&t, "confirm-ok", &self.ok, self.action)
-                                    .bg(if self.danger { t.danger } else { t.primary_bg })
-                                    .text_color(if self.danger {
-                                        t.on_cobalt
-                                    } else {
-                                        t.primary_fg
-                                    })
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                                        cx.emit(ConfirmEvent::Confirmed)
-                                    })),
+                                crate::controls::button(
+                                    &t,
+                                    "confirm-ok",
+                                    self.action,
+                                    Some(&self.ok),
+                                )
+                                .bg(if self.danger { t.danger } else { t.primary_bg })
+                                .text_color(if self.danger {
+                                    t.on_cobalt
+                                } else {
+                                    t.primary_fg
+                                })
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .on_click(cx.listener(
+                                    |_, _: &ClickEvent, _, cx| cx.emit(ConfirmEvent::Confirmed),
+                                )),
                             ),
                     ),
             )
@@ -314,8 +306,19 @@ mod tests {
     fn every_discard_goes_through_the_dialog() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut calls = Vec::new();
-        for entry in std::fs::read_dir(&src).unwrap() {
-            let path = entry.unwrap().path();
+        let mut files = Vec::new();
+        let mut dirs = vec![src];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    files.push(path);
+                }
+            }
+        }
+        for path in files {
             let text = std::fs::read_to_string(&path).unwrap();
             // Split so this test does not match itself.
             for (at, _) in text.match_indices(concat!("service", ".discard(")) {
@@ -325,9 +328,10 @@ mod tests {
         assert_eq!(calls.len(), 1, "one discard call in the app");
         let (file, at, text) = &calls[0];
         assert_eq!(file, "repo_view.rs");
-        let body = text.find("fn ask_discard").unwrap();
+        // confirm_then runs every confirmed dialog's action.
+        let body = text.find("fn confirm_then").unwrap();
         let end = body + text[body..].find("\n    fn ").unwrap();
-        assert!((body..end).contains(at), "the call is in ask_discard");
+        assert!((body..end).contains(at), "the call is in confirm_then");
         let handler = &text[body..*at];
         assert!(
             handler.contains("ConfirmEvent::Confirmed"),
