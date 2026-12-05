@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use ferris_core::{ApplyTarget, Backup, GitError, Oid, Patch, Result};
+use ferris_core::{ApplyTarget, Backup, FileState, GitError, Oid, Patch, Result};
 
 use super::op::{ConflictSide, GitOp, OpContext};
 use crate::repository::{Repository, other};
@@ -96,6 +96,11 @@ impl Repository {
                 _ => Vec::new(),
             };
             backups.extend(self.back_up(&paths, &op.description(), ctx)?);
+            // Restoring from a commit replaces the index entry too.
+            if let GitOp::RestoreFile { path, .. } = op {
+                let staged = self.staged_apart(std::slice::from_ref(path))?;
+                backups.extend(self.back_up_staged(&staged, &op.description())?);
+            }
         }
         Ok(backups)
     }
@@ -151,6 +156,72 @@ impl Repository {
                 executable,
                 saved_at,
                 reason: reason.to_owned(),
+            })
+            .collect())
+    }
+
+    /// Of `paths`, those whose staged version is neither on disk nor in
+    /// HEAD, so an op that resets the index too would lose it: staged then
+    /// edited again (`MM`), or staged then deleted (`AD`).
+    pub(crate) fn staged_apart(&self, paths: &[PathBuf]) -> Result<Vec<PathBuf>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .status()?
+            .into_iter()
+            .filter(|e| {
+                paths.contains(&e.path)
+                    && !matches!(
+                        e.index,
+                        FileState::Unmodified
+                            | FileState::Deleted
+                            | FileState::Untracked
+                            | FileState::Conflicted
+                    )
+                    && e.worktree != FileState::Unmodified
+            })
+            .map(|e| e.path)
+            .collect())
+    }
+
+    /// Record the staged version of `paths` as backups. The blobs are
+    /// already in the object store (staging wrote them); this only keeps
+    /// their ids, labelled as the staged version.
+    pub(crate) fn back_up_staged(&self, paths: &[PathBuf], reason: &str) -> Result<Vec<Backup>> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut args: Vec<std::ffi::OsString> =
+            ["--literal-pathspecs", "ls-files", "-s", "-z", "--"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+        let out = self.cli.run(args)?;
+        if !out.success() {
+            return Err(crate::errors::classify(&out));
+        }
+        let saved_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // `<mode> <id> <stage>\t<path>`; only regular files at stage 0.
+        Ok(out
+            .stdout_str()
+            .split('\0')
+            .filter_map(|entry| {
+                let (meta, path) = entry.split_once('\t')?;
+                let mut meta = meta.split(' ');
+                let mode = meta.next()?;
+                let id = Oid::from_hex(meta.next()?.as_bytes()).ok()?;
+                (meta.next()? == "0" && matches!(mode, "100644" | "100755")).then(|| Backup {
+                    path: PathBuf::from(path),
+                    blob: id,
+                    executable: mode == "100755",
+                    saved_at,
+                    reason: format!("{reason} (staged version)"),
+                })
             })
             .collect())
     }
@@ -517,10 +588,14 @@ mod tests {
             std::fs::read_to_string(fx.path().join("f.txt")).unwrap(),
             "v1\n"
         );
-        assert_eq!(backups.len(), 1);
+        // The file on disk, and the staged version it was edited from.
+        assert_eq!(backups.len(), 2);
+        let reason = format!("Reset f.txt to {}", v1.to_hex_with_len(7));
+        assert_eq!(backups[0].reason, reason);
+        assert_eq!(backups[1].reason, format!("{reason} (staged version)"));
         assert_eq!(
-            backups[0].reason,
-            format!("Reset f.txt to {}", v1.to_hex_with_len(7))
+            fx.git(&["cat-file", "-p", &backups[1].blob.to_string()]),
+            "local edit"
         );
         // Recovery: the edit comes back from Recently discarded.
         repo.restore(&backups[0], &ctx).unwrap();

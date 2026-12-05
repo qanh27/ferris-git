@@ -23,10 +23,11 @@ pub struct ResetRecord {
 
 impl Repository {
     /// Reset the current branch to `target`. For a hard reset, every file
-    /// with staged or unstaged changes is backed up first, and so is every
-    /// untracked file `target` tracks (git overwrites those without
-    /// asking); if that fails, nothing is reset. Other untracked files are
-    /// left alone, as git does.
+    /// with staged or unstaged changes is backed up first (the staged
+    /// version too, when it differs from the file on disk), and so is every
+    /// file `target` tracks that the index doesn't, untracked or ignored
+    /// (git overwrites those without asking); if that fails, nothing is
+    /// reset. Other untracked files are left alone, as git does.
     pub fn reset_to(&self, target: Oid, mode: ResetMode, ctx: &OpContext) -> Result<ResetRecord> {
         let (from, branch) = match self.head()? {
             Head::Branch { target, name } => (target, Some(name)),
@@ -48,23 +49,21 @@ impl Repository {
                 })
                 .map(|e| e.path.clone())
                 .collect();
-            let untracked: Vec<&PathBuf> = status
-                .iter()
-                .filter(|e| e.worktree == FileState::Untracked)
-                .map(|e| &e.path)
-                .collect();
-            if !untracked.is_empty() {
-                let tracked = self.tree_paths(target)?;
-                changed.extend(
-                    untracked
-                        .into_iter()
-                        .filter(|p| tracked.contains(p.as_path()))
-                        .cloned(),
-                );
-            }
+            // Status leaves ignored files out, so compare the trees: a file
+            // `target` tracks and the index doesn't is overwritten if it is
+            // on disk (`back_up` skips the missing ones).
+            let indexed = self.index_paths()?;
+            changed.extend(
+                self.tree_paths(target)?
+                    .into_iter()
+                    .filter(|p| !indexed.contains(p)),
+            );
             changed.sort();
             changed.dedup();
-            self.back_up(&changed, &op.description(), ctx)?
+            let staged = self.staged_apart(&changed)?;
+            let mut backups = self.back_up(&changed, &op.description(), ctx)?;
+            backups.extend(self.back_up_staged(&staged, &op.description())?);
+            backups
         } else {
             Vec::new()
         };
@@ -100,6 +99,20 @@ impl Repository {
             });
         }
         self.reset_to(record.from, record.mode, ctx)
+    }
+
+    /// Every path in the index.
+    fn index_paths(&self) -> Result<std::collections::HashSet<PathBuf>> {
+        let out = self.cli.run(["ls-files", "-z"])?;
+        if !out.success() {
+            return Err(crate::errors::classify(&out));
+        }
+        Ok(out
+            .stdout_str()
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from)
+            .collect())
     }
 
     /// Every file path in `commit`'s tree.
@@ -171,6 +184,78 @@ mod tests {
         fx.git(&["reset", "-q", "--hard", "HEAD~1"]);
         repo.undo_reset_to(&record, &ctx).unwrap();
         assert_eq!(oid(&fx, "HEAD"), record.from);
+    }
+
+    /// Status leaves ignored files out, but git overwrites them too.
+    #[test]
+    fn a_hard_reset_backs_up_ignored_files_it_would_overwrite() {
+        let ctx = OpContext::default();
+        let fx = ferris_testutil::fixture("linear");
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        fx.git(&["rm", "-q", "--cached", "file1.txt"]);
+        std::fs::write(fx.path().join(".gitignore"), "file1.txt\n").unwrap();
+        fx.git(&["add", ".gitignore"]);
+        fx.git(&["commit", "-q", "-m", "Stop tracking file1"]);
+        std::fs::write(fx.path().join("file1.txt"), "local settings\n").unwrap();
+        assert!(
+            fx.git(&["status", "--porcelain", "--ignored"])
+                .contains("!! file1.txt")
+        );
+
+        let record = repo
+            .reset_to(oid(&fx, "HEAD~1"), ResetMode::Hard, &ctx)
+            .unwrap();
+        let saved: Vec<_> = record.backups.iter().map(|b| b.path.clone()).collect();
+        assert_eq!(saved, [std::path::PathBuf::from("file1.txt")]);
+        assert_eq!(
+            fx.git(&["cat-file", "-p", &record.backups[0].blob.to_string()]),
+            "local settings"
+        );
+    }
+
+    /// A file staged, then edited again: both versions are saved.
+    #[test]
+    fn a_hard_reset_backs_up_the_staged_version_too() {
+        let ctx = OpContext::default();
+        let fx = ferris_testutil::fixture("linear");
+        let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+        std::fs::write(fx.path().join("file1.txt"), "staged\n").unwrap();
+        fx.git(&["add", "file1.txt"]);
+        std::fs::write(fx.path().join("file1.txt"), "staged, then edited\n").unwrap();
+        std::fs::write(fx.path().join("new.txt"), "added\n").unwrap();
+        fx.git(&["add", "new.txt"]);
+        std::fs::remove_file(fx.path().join("new.txt")).unwrap();
+
+        let record = repo
+            .reset_to(oid(&fx, "HEAD"), ResetMode::Hard, &ctx)
+            .unwrap();
+        let mut saved: Vec<_> = record
+            .backups
+            .iter()
+            .map(|b| {
+                (
+                    b.path.to_string_lossy().into_owned(),
+                    fx.git(&["cat-file", "-p", &b.blob.to_string()]),
+                )
+            })
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                ("file1.txt".to_owned(), "staged".to_owned()),
+                ("file1.txt".to_owned(), "staged, then edited".to_owned()),
+                ("new.txt".to_owned(), "added".to_owned()),
+            ]
+        );
+        assert!(
+            record
+                .backups
+                .iter()
+                .filter(|b| b.reason.ends_with("(staged version)"))
+                .count()
+                == 2
+        );
     }
 
     /// git overwrites an untracked file the target tracks without asking:
