@@ -30,6 +30,24 @@ pub struct CommitSummary {
     pub summary: String,
 }
 
+/// Conflict marker length for the built-in merge: long enough that no real
+/// line starts like a marker.
+pub const MERGE_MARKER_SIZE: usize = 31;
+
+/// A stretch of a conflicted file, as the built-in merge shows it. Text
+/// keeps its line endings. `mine` is git's "ours" (stage 2), `theirs`
+/// stage 3; during a rebase the app swaps the labels, not the data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MergeRegion {
+    /// The same on both sides (or merged cleanly).
+    Same(String),
+    Conflict {
+        mine: String,
+        base: String,
+        theirs: String,
+    },
+}
+
 /// The identity settings a repository can override.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentityKey {

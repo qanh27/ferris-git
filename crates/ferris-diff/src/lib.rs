@@ -10,6 +10,7 @@
 //!
 //! Context lines are always kept; patches never need `--unidiff-zero`.
 
+pub mod merge;
 mod words;
 pub use words::{MAX_LINE as WORD_DIFF_MAX_LINE, changed_words};
 

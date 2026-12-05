@@ -132,6 +132,13 @@ pub enum GitOp {
     RemoveRemote {
         name: String,
     },
+    /// Write `content` to a conflicted file and stage it (the built-in
+    /// merge's Save). Goes through `Discard::Resolved`, which backs the
+    /// file up first.
+    WriteResolved {
+        path: PathBuf,
+        content: String,
+    },
     /// Set `user.name` or `user.email` in this repository's own config, or
     /// with `None` remove it so the global one applies.
     SetIdentity {
@@ -634,6 +641,9 @@ impl GitOp {
             GitOp::SetIdentity { key, value: None } => {
                 format!("Use the global {} in this repository", key.config_key())
             }
+            GitOp::WriteResolved { path, .. } => {
+                format!("Save the merged {} and stage it", path.display())
+            }
             GitOp::Push {
                 remote,
                 branch,
@@ -1065,6 +1075,10 @@ impl GitOp {
                 plain(&["config", "--local", "--unset-all", key.config_key()]),
                 None,
             ),
+            // The file is written by `run_op`; git only stages it.
+            GitOp::WriteResolved { path, .. } => {
+                (with_paths(&["add"], std::slice::from_ref(path)), None)
+            }
             // The todo and the editor are set up by `run_op`.
             GitOp::RebaseInteractive { base, .. } => {
                 (plain(&["rebase", "-i", &base.to_string()]), None)
@@ -1149,6 +1163,11 @@ impl GitOp {
     /// The command line it runs, as the command log shows it.
     pub fn command_line(&self) -> String {
         match self {
+            GitOp::WriteResolved { path, .. } => format!(
+                "write {}; {}",
+                path.display(),
+                crate::cli::command_line(&self.invocation().0)
+            ),
             GitOp::Ignore { pattern, untrack } => {
                 let append = format!("append {pattern} to .gitignore");
                 if untrack.is_empty() {
@@ -1292,6 +1311,13 @@ impl Repository {
         }
         if let GitOp::Ignore { pattern, untrack } = op {
             return self.ignore(pattern, untrack, ctx);
+        }
+        if let GitOp::WriteResolved { path, content } = op {
+            let workdir = self.require_workdir()?;
+            std::fs::write(workdir.join(path), content).map_err(|e| GitError::Other {
+                command: op.command_line(),
+                stderr: format!("couldn't write {}: {e}", path.display()),
+            })?;
         }
         if let GitOp::RebaseInteractive { steps, .. } = op {
             return self.rebase_interactive(op, steps, ctx);
@@ -1768,6 +1794,10 @@ mod tests {
             GitOp::SetIdentity {
                 key: IdentityKey::Email,
                 value: Some("ada@example.com".into()),
+            },
+            GitOp::WriteResolved {
+                path: "src/a.rs".into(),
+                content: "x\n".into(),
             },
             GitOp::SetIdentity {
                 key: IdentityKey::Name,

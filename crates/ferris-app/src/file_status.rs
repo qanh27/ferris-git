@@ -20,6 +20,7 @@ use crate::controls::{check_mark, segment};
 use crate::diff_view::{BlobReader, DiffEvent, DiffView, StageSide};
 use crate::fonts;
 use crate::format::thousands;
+use crate::merge_view::{MergeEvent, MergeReader, MergeView};
 use crate::theme::{self, Theme, fonts as type_scale, metrics};
 use crate::virtual_list::{ListEvent, RowMenu, RowRenderer, VirtualList};
 
@@ -215,6 +216,12 @@ pub enum FileStatusEvent {
     },
     Discard(Discard),
     LoadDiff(DiffSpec),
+    /// The built-in merge's Save: back up, write and stage, without asking.
+    SaveResolved {
+        path: PathBuf,
+        content: String,
+    },
+    Failed(String),
 }
 
 impl EventEmitter<FileStatusEvent> for FileStatusView {}
@@ -256,6 +263,12 @@ pub struct FileStatusView {
     target: CommitTarget,
     /// The first status read has arrived.
     loaded: bool,
+    /// Re-merges a conflicted file for the built-in merge; `None` hides it.
+    read_merge: Option<MergeReader>,
+    /// The built-in merge, while open, for its file.
+    merge: Option<(Entity<MergeView>, Subscription)>,
+    /// Dev aid (snapshot builds): select this file and merge it once loaded.
+    dev_merge: Option<PathBuf>,
     _subs: [Subscription; 3],
 }
 
@@ -313,6 +326,9 @@ impl FileStatusView {
             tree: false,
             closed: HashSet::new(),
             resolve_scroll: ScrollHandle::new(),
+            read_merge: None,
+            merge: None,
+            dev_merge: None,
             staged_diffs: Rc::default(),
             unstaged_diffs: Rc::default(),
             untracked_diffs: HashMap::new(),
@@ -453,6 +469,62 @@ impl FileStatusView {
         }
     }
 
+    /// Dev aid: select the unstaged `path` and open the built-in merge on it.
+    pub fn dev_merge(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.dev_merge = Some(path);
+        cx.notify();
+    }
+
+    fn run_dev_merge(&mut self, cx: &mut Context<Self>) {
+        if !self.loaded {
+            return;
+        }
+        let Some(path) = self.dev_merge.take() else {
+            return;
+        };
+        let ix = self.unstaged_rows.iter().position(|r| {
+            matches!(r, Row::File { item, .. } if self.unstaged.get(*item).is_some_and(|i| i.path == path))
+        });
+        if let Some(ix) = ix {
+            self.side = Some(Side::Unstaged);
+            self.unstaged_list.update(cx, |l, cx| l.select(ix, cx));
+            self.open_merge(path, cx);
+        }
+    }
+
+    /// Offer the built-in merge, reading with `read`.
+    pub fn with_merge(mut self, read: MergeReader) -> Self {
+        self.read_merge = Some(read);
+        self
+    }
+
+    fn open_merge(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let Some(read) = self.read_merge.clone() else {
+            return;
+        };
+        let rebasing = self.rebasing;
+        let view = cx.new(|cx| MergeView::new(path, rebasing, read, cx));
+        let sub = cx.subscribe(&view, |this: &mut Self, _, e: &MergeEvent, cx| {
+            match e {
+                MergeEvent::Save(path, content) => {
+                    cx.emit(FileStatusEvent::SaveResolved {
+                        path: path.clone(),
+                        content: content.clone(),
+                    });
+                    this.merge = None;
+                }
+                MergeEvent::Cancel => this.merge = None,
+                MergeEvent::Failed(message) => {
+                    cx.emit(FileStatusEvent::Failed(message.clone()));
+                    this.merge = None;
+                }
+            }
+            cx.notify();
+        });
+        self.merge = Some((view, sub));
+        cx.notify();
+    }
+
     pub fn set_rebasing(&mut self, rebasing: bool, cx: &mut Context<Self>) {
         if self.rebasing != rebasing {
             self.rebasing = rebasing;
@@ -529,6 +601,23 @@ impl FileStatusView {
                             button_label(Choice::Theirs, item.conflict, self.rebasing),
                         )
                         .on_click(run(take(Choice::Theirs))),
+                    )
+                    .when(
+                        self.read_merge.is_some()
+                            && matches!(
+                                item.conflict,
+                                None | Some(ConflictKind::BothModified | ConflictKind::BothAdded)
+                            ),
+                        |d| {
+                            let path = path.clone();
+                            d.child(
+                                secondary("resolve-merge", "Merge Here…".to_owned()).on_click(
+                                    cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                        this.open_merge(path.clone(), cx)
+                                    }),
+                                ),
+                            )
+                        },
                     )
                     .child(
                         secondary("resolve-tool", "Open in Merge Tool".to_owned()).on_click(run(
@@ -1294,6 +1383,9 @@ impl Render for FileStatusView {
             let focus = form.read(cx).summary_focus(cx);
             window.focus(&focus, cx);
         }
+        if cfg!(feature = "snapshot") {
+            self.run_dev_merge(cx);
+        }
         let form = self.commit.as_ref().map(|(f, _)| f.clone());
         let selected = self.selected_row(cx);
         let has_selection = selected.is_some();
@@ -1306,7 +1398,18 @@ impl Render for FileStatusView {
             _ => None,
         };
         let conflicted_selected = conflicted_item.is_some();
-        let resolve = conflicted_item.map(|item| self.resolve_panel(&t, &item, cx));
+        // The merge view shows only while its file is the one selected.
+        if let Some((view, _)) = &self.merge
+            && conflicted_item
+                .as_ref()
+                .is_none_or(|i| i.path != view.read(cx).path())
+        {
+            self.merge = None;
+        }
+        let merging = self.merge.as_ref().map(|(v, _)| v.clone());
+        let resolve = conflicted_item
+            .filter(|_| merging.is_none())
+            .map(|item| self.resolve_panel(&t, &item, cx));
         let clean = self.loaded && self.staged.is_empty() && self.unstaged.is_empty();
         let conflicts = conflict_text(self.count_of(FileState::Conflicted));
         let clean_line = if self.target.ink.is_some() && !self.target.branch.is_empty() {
@@ -1399,6 +1502,7 @@ impl Render for FileStatusView {
                                 .when(has_selection && !conflicted_selected, |d| {
                                     d.child(self.diff.clone())
                                 })
+                                .children(merging)
                                 .when_some(resolve, |d, panel| {
                                     d.child(
                                         div()

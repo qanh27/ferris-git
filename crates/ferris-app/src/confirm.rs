@@ -333,7 +333,8 @@ mod tests {
         );
     }
 
-    /// The app has one call that discards, and it is the dialog's Confirmed.
+    /// The app discards only from the dialog's Confirmed, or from the
+    /// built-in merge's Save, which can only write a merged file.
     #[test]
     fn every_discard_goes_through_the_dialog() {
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -357,9 +358,17 @@ mod tests {
                 calls.push((path.file_name().unwrap().to_owned(), at, text.clone()));
             }
         }
-        assert_eq!(calls.len(), 1, "one discard call in the app");
-        let (file, at, text) = &calls[0];
-        assert_eq!(file, "repo_view.rs");
+        assert_eq!(calls.len(), 2, "two discard calls in the app");
+        assert!(calls.iter().all(|(file, ..)| file == "repo_view.rs"));
+        let text = &calls[0].2;
+        let merge = text.find("fn save_resolved").unwrap();
+        let merge_end = merge + text[merge..].find("\n    }").unwrap();
+        let (merged, confirmed): (Vec<_>, Vec<_>) = calls
+            .iter()
+            .partition(|(_, at, _)| (merge..merge_end).contains(at));
+        assert_eq!(merged.len(), 1, "one in save_resolved");
+        assert!(text[merge..merge_end].contains("Discard::Resolved"));
+        let (_, at, _) = &confirmed[0];
         // confirm_then runs every confirmed dialog's action.
         let body = text.find("fn confirm_then").unwrap();
         let end = body + text[body..].find("\n    fn ").unwrap();

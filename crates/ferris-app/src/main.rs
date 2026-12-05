@@ -23,6 +23,7 @@ mod graph;
 mod highlight;
 mod job_progress;
 mod logs;
+mod merge_view;
 mod op_banner;
 mod op_dialog;
 mod rebase_dialog;

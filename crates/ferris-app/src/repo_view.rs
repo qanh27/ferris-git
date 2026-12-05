@@ -264,7 +264,10 @@ impl RepoView {
                     }
                 });
             let read_blob = Arc::new(service.blob_reader());
-            let file_status = cx.new(|cx| FileStatusView::new(path.clone(), read_blob.clone(), cx));
+            let read_merge = Arc::new(service.conflict_merge_reader());
+            let file_status = cx.new(|cx| {
+                FileStatusView::new(path.clone(), read_blob.clone(), cx).with_merge(read_merge)
+            });
             let file_status_events = cx.subscribe(
                 &file_status,
                 |this: &mut Self, _, event: &FileStatusEvent, cx| match event {
@@ -274,6 +277,10 @@ impl RepoView {
                         this.service.run_op(GitOp::Commit(options.clone()));
                     }
                     FileStatusEvent::Discard(what) => this.ask_discard(what.clone(), cx),
+                    FileStatusEvent::SaveResolved { path, content } => {
+                        this.save_resolved(path.clone(), content.clone())
+                    }
+                    FileStatusEvent::Failed(message) => this.fail(message.clone(), cx),
                     FileStatusEvent::LoadDiff(spec) => this.load_diff(spec.clone(), cx),
                 },
             );
@@ -446,6 +453,13 @@ impl RepoView {
     }
 
     /// Show a confirm dialog; only its Confirmed runs `pending`.
+    /// The built-in merge's Save. The one discard without a dialog: the
+    /// person chose a side for every conflict, and the file as it was goes
+    /// to Recently discarded first.
+    fn save_resolved(&self, path: PathBuf, content: String) {
+        self.service.discard(Discard::Resolved { path, content });
+    }
+
     fn confirm_then(
         &mut self,
         dialog: Entity<ConfirmDialog>,
@@ -1167,6 +1181,14 @@ impl RepoView {
         // through the window as the native menu does, once history loaded.
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
+        // `merge:<path>` opens the built-in merge on a conflicted file.
+        if let Some(path) = command.strip_prefix("merge:") {
+            self.dev_commanded = true;
+            self.show_screen(Screen::FileStatus, cx);
+            self.file_status
+                .update(cx, |v, cx| v.dev_merge(path.into(), cx));
+            return;
+        }
         // `settings:` opens Repository Settings.
         if command == "settings:" {
             self.dev_commanded = true;

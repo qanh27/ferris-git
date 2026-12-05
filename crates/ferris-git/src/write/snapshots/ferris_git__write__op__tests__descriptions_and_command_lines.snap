@@ -116,6 +116,8 @@ Rebase onto main
     git -c color.ui=false -c core.quotePath=false rebase main
 Set user.email for this repository to ada@example.com
     git -c color.ui=false -c core.quotePath=false config --local -- user.email ada@example.com
+Save the merged src/a.rs and stage it
+    write src/a.rs; git -c color.ui=false -c core.quotePath=false --literal-pathspecs add -- src/a.rs
 Use the global user.name in this repository
     git -c color.ui=false -c core.quotePath=false config --local --unset-all user.name
 Rebase 0 commits interactively onto 1111111

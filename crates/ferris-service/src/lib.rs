@@ -502,6 +502,15 @@ impl RepoService {
         move |mode, text| inner.repo.search(mode, text)
     }
 
+    /// Re-merges a conflicted file from its three stages, for the built-in
+    /// merge, from any thread.
+    pub fn conflict_merge_reader(
+        &self,
+    ) -> impl Fn(&std::path::Path) -> Result<String> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move |path| inner.repo.conflict_merge(path)
+    }
+
     /// Resolves an id, branch, tag or revision to a commit from any thread
     /// (Jump to Commit).
     pub fn resolve_reader(
