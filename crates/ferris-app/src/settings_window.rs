@@ -206,6 +206,7 @@ fn apply_text(
 pub struct SettingsWindow {
     /// The window's scroll position, which its scrollbar follows.
     scroll: ScrollHandle,
+    custom: Entity<crate::custom_actions::CustomActionsEditor>,
     inputs: Vec<(Field, Entity<InputState>)>,
     /// The git path field holds a path that isn't a git.
     bad_git: bool,
@@ -324,6 +325,7 @@ impl SettingsWindow {
             git_in_use: (s.git_path.clone(), git_in_use),
             git_check: Task::ready(()),
             scroll: ScrollHandle::new(),
+            custom: cx.new(|cx| crate::custom_actions::CustomActionsEditor::new(window, cx)),
             focus: cx.focus_handle(),
             _subs: subs,
         }
@@ -490,6 +492,11 @@ fn set(change: impl Fn(&mut Settings) + 'static) -> Box<dyn Fn(&mut App)> {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme::current(cx);
+        // Dev aid (snapshot builds): FERRIS_SETTINGS_BOTTOM=1 shows the last
+        // sections, below the window's height.
+        if cfg!(feature = "snapshot") && std::env::var_os("FERRIS_SETTINGS_BOTTOM").is_some() {
+            self.scroll.scroll_to_bottom();
+        }
         let s = settings::get(cx).clone();
         let problem = cx
             .try_global::<settings::FileProblem>()
@@ -827,6 +834,14 @@ impl Render for SettingsWindow {
             .child(fetching)
             .child(tools)
             .child(git)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.))
+                    .child(section_head(&t, "CUSTOM ACTIONS"))
+                    .child(self.custom.clone()),
+            )
     }
 }
 

@@ -165,6 +165,27 @@ impl CommandLog {
         entries.push_back(entry);
     }
 
+    /// Record a command that isn't git (a custom action), so the log shows
+    /// it beside git's. Its output is cut and redacted as git's is.
+    pub fn record(
+        &self,
+        command_line: String,
+        started: SystemTime,
+        duration: Duration,
+        exit_code: Option<i32>,
+        stdout: &[u8],
+        stderr: &str,
+    ) {
+        self.push(LogEntry {
+            started,
+            command_line: ferris_core::redact(&command_line).into_owned(),
+            duration,
+            exit_code,
+            cancelled: false,
+            output: log_output(stdout, stderr),
+        });
+    }
+
     /// A copy of the log, oldest first.
     pub fn entries(&self) -> Vec<LogEntry> {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,6 +489,26 @@ mod tests {
     use ferris_core::GitError;
 
     use super::{CancelToken, GitCommand, Request, split_lines};
+
+    #[test]
+    fn other_commands_are_recorded_redacted() {
+        let log = super::CommandLog::default();
+        log.record(
+            "Deploy: curl https://me:secret@ci.example.com".into(),
+            std::time::SystemTime::now(),
+            std::time::Duration::from_millis(5),
+            Some(1),
+            b"out",
+            "push to https://me:secret@ci.example.com failed",
+        );
+        let entries = log.entries();
+        assert_eq!(entries.len(), 1);
+        let e = &entries[0];
+        assert!(!e.command_line.contains("secret"), "{}", e.command_line);
+        assert!(!e.output.contains("secret"), "{}", e.output);
+        assert!(e.output.starts_with("out\n"));
+        assert_eq!(e.exit_code, Some(1));
+    }
     use crate::GitEnv;
 
     #[test]

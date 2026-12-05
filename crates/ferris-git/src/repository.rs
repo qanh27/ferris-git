@@ -60,6 +60,11 @@ impl Repository {
         self.cli.log().entries()
     }
 
+    /// Where a non-git command run for this repository is recorded.
+    pub fn command_log_sink(&self) -> &crate::CommandLog {
+        self.cli.log()
+    }
+
     /// The working tree, or `None` for a bare repository.
     pub fn workdir(&self) -> Option<&Path> {
         self.workdir.as_deref()

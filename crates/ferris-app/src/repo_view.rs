@@ -258,7 +258,7 @@ impl RepoView {
             let this = cx.weak_entity();
             let file_menu: crate::virtual_list::RowMenu = Rc::new(move |ix, cx: &App| {
                 this.upgrade()
-                    .map(|v| v.read(cx).file_menu(ix))
+                    .map(|v| v.read(cx).file_menu(ix, cx))
                     .unwrap_or_default()
             });
             let files = cx.new(|cx| {
@@ -631,7 +631,13 @@ impl RepoView {
             busy: self.repo_state != RepoState::Clean,
             branch,
         };
-        commit_menu::show(&target, position, window, cx);
+        let mut entries = commit_menu::entries(&target);
+        entries.extend(crate::custom_actions::entries(
+            &crate::settings::get(cx).custom_actions,
+            Some(target.id.to_string()),
+            None,
+        ));
+        crate::side_menu::show_entries(entries, position, window, cx);
     }
 
     /// The Merge dialog into `into`, offering every other branch.
@@ -1195,6 +1201,23 @@ impl RepoView {
         // `compare:<a>,<b>` selects row a and ⌘-clicks row b.
         // `search:<text>` opens Search and searches messages for the text.
         // `add-submodule:` opens the Add Submodule dialog.
+        // `custom:<name>` runs that custom action on HEAD.
+        if let Some(name) = command.strip_prefix("custom:") {
+            self.dev_commanded = true;
+            let sha = match &self.head {
+                Some(Head::Branch { target, .. } | Head::Detached { target }) => {
+                    Some(target.to_string())
+                }
+                _ => None,
+            };
+            let action = crate::actions::RunCustomAction {
+                name: name.to_owned(),
+                sha,
+                file: None,
+            };
+            self.run_custom_action(&action, cx);
+            return;
+        }
         // `git-flow:` opens Git Flow (set up, or its next step).
         if command == "git-flow:" {
             self.dev_commanded = true;
@@ -1825,6 +1848,86 @@ impl RepoView {
 
     /// Git Flow: set it up, or take the next step (start a branch, or
     /// finish the one checked out).
+    /// Run custom action `a` off the UI thread; its output goes to the
+    /// command log, and a failure to the banner.
+    pub fn run_custom_action(
+        &mut self,
+        a: &crate::actions::RunCustomAction,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(action) = crate::settings::get(cx)
+            .custom_actions
+            .iter()
+            .find(|c| c.name == a.name)
+            .cloned()
+        else {
+            self.fail(
+                format!(
+                    "There's no custom action named {} now. Add it again in Settings.",
+                    a.name
+                ),
+                cx,
+            );
+            return;
+        };
+        let repo = self.path().to_path_buf();
+        let (sha, file) = (a.sha.clone(), a.file.clone());
+        let record = self.service.command_recorder();
+        let job = cx.background_executor().spawn(async move {
+            let started = std::time::SystemTime::now();
+            let clock = std::time::Instant::now();
+            let out = crate::custom_actions::process(
+                &action.command,
+                &repo,
+                sha.as_deref(),
+                file.as_deref(),
+            )
+            .output();
+            let line = format!("{}: {}", action.name, action.command);
+            let result = match out {
+                Ok(o) => {
+                    let stderr = String::from_utf8_lossy(&o.stderr).into_owned();
+                    record(
+                        line,
+                        started,
+                        clock.elapsed(),
+                        o.status.code(),
+                        &o.stdout,
+                        &stderr,
+                    );
+                    match o.status.success() {
+                        true => Ok(()),
+                        false => Err(stderr
+                            .lines()
+                            .rev()
+                            .find(|l| !l.trim().is_empty())
+                            .map_or_else(|| o.status.to_string(), |l| l.trim().to_owned())),
+                    }
+                }
+                Err(err) => {
+                    record(line, started, clock.elapsed(), None, &[], &err.to_string());
+                    Err(err.to_string())
+                }
+            };
+            (action.name, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (name, result) = job.await;
+            this.update(cx, |this, cx| {
+                if let Err(why) = result {
+                    tracing::warn!("custom action {name} failed: {why}");
+                    this.fail(
+                        format!("{name} failed: {why}. The command log has its output."),
+                        cx,
+                    );
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub fn git_flow(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let existing = self.names_of(RefKind::LocalBranch);
         let kind = match self.service.flow_config() {
@@ -1976,21 +2079,27 @@ impl RepoView {
     }
 
     /// The context menu of the selected commit's file `ix`.
-    fn file_menu(&self, ix: usize) -> Vec<crate::side_menu::Entry> {
+    fn file_menu(&self, ix: usize, cx: &App) -> Vec<crate::side_menu::Entry> {
         let (Some(detail), Some(diff)) = (self.detail.as_ref(), self.diffs.get(ix)) else {
             return Vec::new();
         };
         let Some(path) = diff.path() else {
             return Vec::new();
         };
-        crate::file_menu::commit_entries(&crate::file_menu::CommitFile {
+        let mut entries = crate::file_menu::commit_entries(&crate::file_menu::CommitFile {
             path: path.clone(),
             commit: detail.summary.id,
             parent: detail.summary.parents.first().copied(),
             comparing: self.compare.is_some(),
             busy: self.repo_state != RepoState::Clean,
             on_disk: self.path.join(path).exists(),
-        })
+        });
+        entries.extend(crate::custom_actions::entries(
+            &crate::settings::get(cx).custom_actions,
+            Some(detail.summary.id.to_string()),
+            Some(path.clone()),
+        ));
+        entries
     }
 
     fn show_file(&mut self, ix: usize, cx: &mut Context<Self>) {

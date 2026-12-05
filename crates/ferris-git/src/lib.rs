@@ -17,7 +17,7 @@ mod write;
 #[cfg(test)]
 mod special_repos_tests;
 
-pub use cli::{CancelToken, LOG_CAPACITY, LogEntry as CommandLogEntry};
+pub use cli::{CancelToken, CommandLog, LOG_CAPACITY, LogEntry as CommandLogEntry};
 pub use env::GitEnv;
 pub use progress::parse as parse_progress;
 pub use read::log::{LogOptions, LogScope};

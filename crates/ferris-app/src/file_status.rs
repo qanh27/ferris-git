@@ -287,7 +287,7 @@ impl FileStatusView {
             let this = this.clone();
             Rc::new(move |ix, cx: &App| {
                 this.upgrade()
-                    .map(|v| v.read(cx).menu_for(side, ix))
+                    .map(|v| v.read(cx).menu_for(side, ix, cx))
                     .unwrap_or_default()
             })
         };
@@ -786,21 +786,27 @@ impl FileStatusView {
     }
 
     /// The context menu of row `ix` in `side`'s list; none for folders.
-    fn menu_for(&self, side: Side, ix: usize) -> Vec<crate::side_menu::Entry> {
+    fn menu_for(&self, side: Side, ix: usize, cx: &App) -> Vec<crate::side_menu::Entry> {
         let Some(Row::File { item, .. }) = self.row_list(side).get(ix) else {
             return Vec::new();
         };
         let Some(item) = self.items(side).get(*item) else {
             return Vec::new();
         };
-        crate::file_menu::status_entries(&crate::file_menu::StatusFile {
+        let mut entries = crate::file_menu::status_entries(&crate::file_menu::StatusFile {
             path: item.path.clone(),
             staged: side == Side::Staged,
             state: item.state,
             rebasing: self.rebasing,
             on_disk: self.workdir.join(&item.path).exists(),
             lfs: self.lfs.contains(&item.path),
-        })
+        });
+        entries.extend(crate::custom_actions::entries(
+            &crate::settings::get(cx).custom_actions,
+            None,
+            Some(item.path.clone()),
+        ));
+        entries
     }
 
     fn row_list(&self, side: Side) -> &Rc<Vec<Row>> {

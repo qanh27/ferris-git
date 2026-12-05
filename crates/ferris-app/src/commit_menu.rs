@@ -1,8 +1,6 @@
 //! The history's right-click menu for a commit. Each item is an action from
 //! `actions.rs`, shown in a native menu.
 
-use gpui_kit::{App, Pixels, Point, Window};
-
 use ferris_core::Oid;
 use ferris_service::ResetMode;
 
@@ -10,7 +8,7 @@ use crate::actions::{
     BranchHere, CheckoutCommit, CherryPickCommit, CopyMessage, CopyText, CreateCommitPatch,
     RebaseInteractively, RebaseOnto, ResetHere, RevertCommit, TagHere,
 };
-use crate::side_menu::{Entry, item, show_entries};
+use crate::side_menu::{Entry, item};
 
 /// The commit that was right-clicked, and what the repository allows.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,10 +95,6 @@ pub fn entries(t: &Target) -> Vec<Entry> {
         item("Copy SHA", CopyText { text: id.clone() }),
         item("Copy Message", CopyMessage { id }),
     ]
-}
-
-pub fn show(target: &Target, position: Point<Pixels>, window: &mut Window, cx: &mut App) {
-    show_entries(entries(target), position, window, cx);
 }
 
 #[cfg(test)]

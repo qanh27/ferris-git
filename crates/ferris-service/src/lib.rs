@@ -498,6 +498,23 @@ impl RepoService {
         self.inner.repo.command_log()
     }
 
+    /// Records non-git commands (custom actions) in the command log, from
+    /// any thread.
+    pub fn command_recorder(
+        &self,
+    ) -> impl Fn(String, std::time::SystemTime, std::time::Duration, Option<i32>, &[u8], &str)
+    + Send
+    + Sync
+    + 'static {
+        let inner = self.inner.clone();
+        move |line, started, duration, code, stdout, stderr| {
+            inner
+                .repo
+                .command_log_sink()
+                .record(line, started, duration, code, stdout, stderr)
+        }
+    }
+
     /// Reads commit messages from any thread (Copy Message, off the UI thread).
     pub fn message_reader(&self) -> impl Fn(Oid) -> Result<String> + Send + Sync + 'static {
         let inner = self.inner.clone();

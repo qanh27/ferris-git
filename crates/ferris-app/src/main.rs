@@ -10,6 +10,7 @@ mod commit_form;
 mod commit_menu;
 mod confirm;
 mod controls;
+mod custom_actions;
 mod details;
 mod diff_view;
 mod discarded;
@@ -69,7 +70,11 @@ fn main() {
         gpui_kit::init(cx);
         settings::init(cx);
         actions::bind_keys(cx);
-        cx.set_menus(actions::menus());
+        cx.set_menus(actions::menus(&settings::get(cx).custom_actions));
+        cx.observe_global::<settings::Settings>(|cx| {
+            cx.set_menus(actions::menus(&settings::get(cx).custom_actions))
+        })
+        .detach();
         if let Err(err) = fonts::load(cx) {
             eprintln!("failed to load bundled fonts: {err:#}");
         }

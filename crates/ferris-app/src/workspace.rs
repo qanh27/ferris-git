@@ -853,6 +853,11 @@ impl Render for Workspace {
                     repo.update(cx, |repo, cx| repo.push_lfs(cx));
                 }
             }))
+            .on_action(cx.listener(|this, a: &actions::RunCustomAction, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| repo.run_custom_action(a, cx));
+                }
+            }))
             .on_action(cx.listener(|this, _: &actions::GitFlow, w, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.git_flow(w, cx));

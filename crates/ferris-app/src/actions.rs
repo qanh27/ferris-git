@@ -289,6 +289,15 @@ pub struct StopTrackingFile {
     pub path: std::path::PathBuf,
 }
 
+/// Run a custom action by name, on a commit and a file when given.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct RunCustomAction {
+    pub name: String,
+    pub sha: Option<String>,
+    pub file: Option<std::path::PathBuf>,
+}
+
 /// Save a commit as a patch file.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]
@@ -448,7 +457,8 @@ pub fn repo_command(command: Command) -> &'static RepoCommand {
 }
 
 /// The menu bar: the app menu and Repository, built from the same table.
-pub fn menus() -> Vec<Menu> {
+/// The menu bar; the Repository menu lists `custom` actions.
+pub fn menus(custom: &[crate::custom_actions::CustomAction]) -> Vec<Menu> {
     vec![
         Menu::new("ferris-git").items([
             MenuItem::action("About ferris-git", About),
@@ -472,21 +482,28 @@ pub fn menus() -> Vec<Menu> {
             MenuItem::action("Command Log", ToggleCommandLog),
             MenuItem::action("Refresh", Refresh),
         ]),
-        Menu::new("Repository").items(repo_menu_items().into_iter().chain([
-            MenuItem::separator(),
-            MenuItem::action("Create Patch from Changes…", CreateChangesPatch),
-            MenuItem::action("Apply Patch…", ApplyPatchFile),
-            MenuItem::separator(),
-            MenuItem::action("Git Flow…", GitFlow),
-            MenuItem::action("Add Submodule…", AddSubmodule),
-            MenuItem::action("Download LFS Files", PullLfs),
-            MenuItem::action("Upload LFS Files", PushLfs),
-            MenuItem::action("Repository Settings…", ShowRepoSettings),
-            MenuItem::separator(),
-            MenuItem::action("Open in Terminal", OpenTerminal),
-            MenuItem::action("Open in Editor", OpenInEditor),
-            MenuItem::action("Reveal in Finder", RevealInFinder),
-        ])),
+        Menu::new("Repository").items(
+            repo_menu_items()
+                .into_iter()
+                .chain([
+                    MenuItem::separator(),
+                    MenuItem::action("Create Patch from Changes…", CreateChangesPatch),
+                    MenuItem::action("Apply Patch…", ApplyPatchFile),
+                    MenuItem::separator(),
+                    MenuItem::action("Git Flow…", GitFlow),
+                ])
+                .chain(custom_actions_menu(custom))
+                .chain([
+                    MenuItem::action("Add Submodule…", AddSubmodule),
+                    MenuItem::action("Download LFS Files", PullLfs),
+                    MenuItem::action("Upload LFS Files", PushLfs),
+                    MenuItem::action("Repository Settings…", ShowRepoSettings),
+                    MenuItem::separator(),
+                    MenuItem::action("Open in Terminal", OpenTerminal),
+                    MenuItem::action("Open in Editor", OpenInEditor),
+                    MenuItem::action("Reveal in Finder", RevealInFinder),
+                ]),
+        ),
         Menu::new("Help").items([MenuItem::action("Reveal Logs", RevealLogs)]),
     ]
 }
@@ -566,6 +583,26 @@ pub fn bind_keys(cx: &mut App) {
     cx.on_action(|_: &OpenSettings, cx| crate::settings_window::open(cx));
     cx.on_action(|_: &About, cx| crate::about_window::open(cx));
     cx.on_action(|_: &RevealLogs, _| crate::logs::reveal());
+}
+
+/// "Custom Actions", a submenu of every action run on the repository;
+/// none until one is added in Settings.
+fn custom_actions_menu(custom: &[crate::custom_actions::CustomAction]) -> Option<MenuItem> {
+    if custom.is_empty() {
+        return None;
+    }
+    Some(MenuItem::submenu(Menu::new("Custom Actions").items(
+        custom.iter().map(|a| {
+            MenuItem::action(
+                a.name.clone(),
+                RunCustomAction {
+                    name: a.name.clone(),
+                    sha: None,
+                    file: None,
+                },
+            )
+        }),
+    )))
 }
 
 #[cfg(test)]
@@ -684,7 +721,7 @@ mod tests {
     #[test]
     fn every_app_action_is_in_a_menu() {
         let mut in_menus = Vec::new();
-        for menu in menus() {
+        for menu in menus(&[]) {
             menu_actions(&menu.items, &mut in_menus);
         }
         let contextual = [
