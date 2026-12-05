@@ -19,6 +19,8 @@ impl Repository {
         let out = self.cli.run([
             std::ffi::OsStr::new("--literal-pathspecs"),
             "log".as_ref(),
+            // log.showSignature would print signature text before records.
+            "--no-show-signature".as_ref(),
             "--follow".as_ref(),
             "-z".as_ref(),
             "--name-status".as_ref(),

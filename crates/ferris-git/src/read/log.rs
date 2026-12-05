@@ -140,7 +140,9 @@ fn first_parent_walk(
     }
     while let Some((_, id)) = queue.pop() {
         let commit = repo.find_commit(id).map_err(|e| other("read commit", e))?;
-        let first = commit.parent_ids().next().map(|p| p.detach());
+        let first = crate::repository::parent_ids(repo, &commit)
+            .first()
+            .copied();
         if visit(summarize(id, first.into_iter().collect(), &commit)).is_break() {
             break;
         }

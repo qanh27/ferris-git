@@ -1107,3 +1107,34 @@ fn a_hard_reset_reports_its_backups_and_where_it_came_from() {
         "edited\n"
     );
 }
+
+#[test]
+fn a_linked_worktree_sees_a_branch_moved_from_the_main_checkout() {
+    let fx = ferris_testutil::fixture("branches");
+    let side = ferris_testutil::TempDir::new().unwrap();
+    let wt = side.path().join("wt");
+    fx.git(&[
+        "worktree",
+        "add",
+        "-q",
+        "-b",
+        "wt-branch",
+        wt.to_str().unwrap(),
+    ]);
+    let env = GitEnv::detect().unwrap();
+    let (mut svc, rx) = RepoService::open(&wt, &env).unwrap();
+    svc.start_watching().unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    while rx.try_recv().is_ok() {}
+
+    // Only the shared git directory changes: refs/heads/moved.
+    fx.git(&["branch", "moved", "HEAD"]);
+
+    let seen = std::iter::from_fn(|| rx.recv_timeout(Duration::from_millis(3_000)).ok())
+        .find_map(|e| match e {
+            Event::RefsChanged(refs) => Some(refs),
+            _ => None,
+        })
+        .expect("RefsChanged from the shared git directory");
+    assert!(seen.iter().any(|r| r.name.contains("moved")), "{seen:?}");
+}

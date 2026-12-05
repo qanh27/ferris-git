@@ -24,17 +24,34 @@ pub fn finish_steps(
     let s = |a: &[&str]| a.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
     let mut steps = Vec::new();
     if kind.releases() {
-        steps.push(s(&["checkout", production]));
+        steps.push(s(&["checkout", production, "--"]));
         steps.push(s(&["merge", "--no-ff", "--no-edit", branch]));
         if let Some(tag) = tag {
             let message = format!("Tag {tag}");
             steps.push(s(&["tag", "-a", "-m", &message, "--", tag]));
         }
     }
-    steps.push(s(&["checkout", development]));
+    steps.push(s(&["checkout", development, "--"]));
     steps.push(s(&["merge", "--no-ff", "--no-edit", branch]));
     steps.push(s(&["branch", "-d", "--", branch]));
     steps
+}
+
+/// The paths in `status --porcelain -z`: `XY path`, where a rename or copy
+/// is followed by a field with the old path alone.
+fn dirty_paths(status: &str) -> Vec<PathBuf> {
+    let mut fields = status.split('\0');
+    let mut paths = Vec::new();
+    while let Some(entry) = fields.next() {
+        let Some(path) = entry.get(3..).filter(|p| !p.is_empty()) else {
+            continue;
+        };
+        if entry.starts_with(['R', 'C']) {
+            fields.next();
+        }
+        paths.push(PathBuf::from(path));
+    }
+    paths
 }
 
 /// How the command log shows several steps.
@@ -108,7 +125,7 @@ impl Repository {
                 production.into(),
             ]);
         }
-        steps.push(vec!["checkout".into(), development.into()]);
+        steps.push(vec!["checkout".into(), development.into(), "--".into()]);
         self.run_steps(op, &steps, ctx, started)
     }
 
@@ -128,12 +145,7 @@ impl Repository {
         if !out.success() {
             return Err(classify(&out));
         }
-        let changed: Vec<PathBuf> = out
-            .stdout_str()
-            .split('\0')
-            .filter(|e| e.len() > 3)
-            .map(|e| PathBuf::from(&e[3..]))
-            .collect();
+        let changed = dirty_paths(&out.stdout_str());
         if !changed.is_empty() {
             return Err(GitError::DirtyWorktree { paths: changed });
         }
@@ -232,7 +244,18 @@ fn parse_flow_config(text: &str) -> Option<FlowConfig> {
 
 #[cfg(test)]
 mod tests {
-    use super::{finish_steps, parse_flow_config, steps_line};
+    use super::{dirty_paths, finish_steps, parse_flow_config, steps_line};
+
+    #[test]
+    fn dirty_paths_skip_a_renames_old_path() {
+        // `git mv abü.txt x.txt`, plus an edit: the old path has no XY.
+        let status = "R  x.txt\0abü.txt\0 M src/main.rs\0";
+        assert_eq!(
+            dirty_paths(status),
+            [std::path::PathBuf::from("x.txt"), "src/main.rs".into()]
+        );
+        assert!(dirty_paths("").is_empty());
+    }
     use ferris_core::{FlowConfig, FlowKind};
 
     #[test]
@@ -267,7 +290,7 @@ mod tests {
         let feature = finish_steps(FlowKind::Feature, "feature/a", "main", "develop", None);
         assert_eq!(
             line(&feature),
-            "git checkout develop; git merge --no-ff --no-edit feature/a; git branch -d -- feature/a"
+            "git checkout develop --; git merge --no-ff --no-edit feature/a; git branch -d -- feature/a"
         );
         let release = finish_steps(
             FlowKind::Release,
@@ -278,7 +301,7 @@ mod tests {
         );
         assert_eq!(
             line(&release),
-            "git checkout main; git merge --no-ff --no-edit release/1.2; git tag -a -m 'Tag v1.2' -- v1.2; git checkout develop; git merge --no-ff --no-edit release/1.2; git branch -d -- release/1.2"
+            "git checkout main --; git merge --no-ff --no-edit release/1.2; git tag -a -m 'Tag v1.2' -- v1.2; git checkout develop --; git merge --no-ff --no-edit release/1.2; git branch -d -- release/1.2"
         );
     }
 }

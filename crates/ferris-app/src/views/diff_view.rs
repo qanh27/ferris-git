@@ -224,6 +224,9 @@ pub struct DiffView {
     pub(crate) focus: FocusHandle,
     /// The settings that shape the rows, as last applied.
     words: bool,
+    /// The file was given while whitespace was ignored: its hunks don't
+    /// apply, even after the setting goes off and until the plain diff comes.
+    file_ignores_whitespace: bool,
     _settings: Subscription,
 }
 
@@ -247,6 +250,7 @@ impl DiffView {
         });
         Self {
             words: crate::settings::get(cx).diff.highlight_words,
+            file_ignores_whitespace: crate::settings::get(cx).diff.ignore_whitespace,
             _settings: settings,
             stage: None,
             selection: BTreeSet::new(),
@@ -266,6 +270,9 @@ impl DiffView {
 
     /// Show `file`, or nothing.
     pub fn set_file(&mut self, file: Option<Arc<FileDiff>>, cx: &mut Context<Self>) {
+        // Content equal to a plain diff's is a plain diff, so this is set
+        // before the same-content return below.
+        self.file_ignores_whitespace = crate::settings::get(cx).diff.ignore_whitespace;
         // A reload with the same content keeps the scroll and selection.
         let same = match (&self.file, &file) {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a == b,
@@ -294,7 +301,9 @@ impl DiffView {
     /// Whether lines and hunks can be staged now: not while whitespace is
     /// ignored, since those hunks don't apply as patches.
     fn stageable(&self, cx: &App) -> bool {
-        self.stage.is_some() && !crate::settings::get(cx).diff.ignore_whitespace
+        self.stage.is_some()
+            && !self.file_ignores_whitespace
+            && !crate::settings::get(cx).diff.ignore_whitespace
     }
 
     /// Make the diff stageable for `side`, or read-only.
@@ -1312,6 +1321,22 @@ pub(crate) mod tests {
         });
         cx.update(|_, cx| cx.set_global(Settings::default()));
         v.read_with(cx, |v, cx| assert!(v.stageable(cx) && v.words));
+
+        // A diff made while whitespace was ignored stays read-only after the
+        // setting goes off, until the plain diff replaces it.
+        let mut ws = Settings::default();
+        ws.diff.ignore_whitespace = true;
+        cx.update(|_, cx| cx.set_global(ws));
+        let ignored = v.read_with(cx, |v, _| {
+            let mut f = (**v.file.as_ref().unwrap()).clone();
+            f.new_path = Some("other.txt".into());
+            Arc::new(f)
+        });
+        v.update(cx, |v, cx| v.set_file(Some(ignored.clone()), cx));
+        cx.update(|_, cx| cx.set_global(Settings::default()));
+        v.read_with(cx, |v, cx| assert!(!v.stageable(cx), "old -w diff"));
+        v.update(cx, |v, cx| v.set_file(Some(ignored), cx));
+        v.read_with(cx, |v, cx| assert!(v.stageable(cx), "same content: plain"));
     }
 
     /// Arrows walk the changed lines only; Shift grows the span from where

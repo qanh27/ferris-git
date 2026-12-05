@@ -133,6 +133,7 @@ pub fn state(command: Command, facts: Option<&RepoFacts>) -> ToolState {
         Command::Merge => on(0),
         Command::Branch if unborn => off("Make a first commit first"),
         Command::Branch => on(0),
+        Command::Stash if unborn => off("Make a first commit first"),
         Command::Stash if f.changes == 0 => off("No changes to stash"),
         Command::Stash => on(0),
     }

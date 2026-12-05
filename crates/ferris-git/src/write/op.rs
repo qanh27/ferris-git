@@ -421,7 +421,7 @@ pub fn rebase_todo(steps: &[RebaseStep], message_file: impl Fn(usize) -> PathBuf
         if step.action == RebaseAction::Reword {
             let file = shell_quote(&message_file(i).to_string_lossy());
             todo.push_str(&format!(
-                "exec git commit --amend --allow-empty --cleanup=strip -F {file}\n"
+                "exec git commit --amend --allow-empty --cleanup=whitespace -F {file}\n"
             ));
         }
     }
@@ -1284,7 +1284,20 @@ impl GitOp {
                         None,
                     )
                 }
-                PatchSource::WorkingCopy => (plain(&["diff", "--binary", "HEAD"]), None),
+                // Plain a/ b/ prefixes and real bytes, whatever the user's diff
+                // config says, so `git apply` takes the patch back.
+                PatchSource::WorkingCopy => (
+                    plain(&[
+                        "diff",
+                        "--binary",
+                        "--no-ext-diff",
+                        "--no-textconv",
+                        "--src-prefix=a/",
+                        "--dst-prefix=b/",
+                        "HEAD",
+                    ]),
+                    None,
+                ),
             },
             GitOp::ApplyPatchFile { file, to } => {
                 let base: &[&str] = match to {
@@ -1828,6 +1841,25 @@ impl Repository {
                 && s.message.as_deref().is_none_or(|m| m.trim().is_empty())
         }) {
             return Err(fail("a reworded commit needs a message".to_owned()));
+        }
+        // The plan was read when the dialog opened. If HEAD has moved since
+        // (a commit made elsewhere, another branch checked out), running it
+        // would drop the new commits or rewrite the wrong branch.
+        if let GitOp::RebaseInteractive { base, .. } = op {
+            let out = self.cli.run(["rev-list", &format!("{base}..HEAD")])?;
+            if !out.success() {
+                return Err(classify(&out));
+            }
+            let now: std::collections::HashSet<String> =
+                out.stdout_str().lines().map(str::to_owned).collect();
+            let planned: std::collections::HashSet<String> =
+                steps.iter().map(|s| s.id.to_string()).collect();
+            if now != planned {
+                return Err(fail(
+                    "the branch changed since the plan was made. Open Interactive Rebase again to see its commits now."
+                        .to_owned(),
+                ));
+            }
         }
         let dir = self.git_dir().join("ferris-rebase");
         // Left from a finished rebase; an `exec` may still need them until
@@ -3221,6 +3253,37 @@ done
     }
 
     #[test]
+    fn an_interactive_rebase_refuses_a_plan_made_before_head_moved() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let base = Oid::from_hex(fx.git(&["rev-parse", "HEAD~2"]).as_bytes()).unwrap();
+        let plan: Vec<RebaseStep> = repo
+            .rebase_plan(base)
+            .unwrap()
+            .into_iter()
+            .map(|c| RebaseStep {
+                action: RebaseAction::Pick,
+                id: c.summary.id,
+                message: None,
+            })
+            .collect();
+        // A commit made after the plan was read.
+        std::fs::write(fx.path().join("late.txt"), "late\n").unwrap();
+        fx.git(&["add", "late.txt"]);
+        fx.git(&["commit", "-qm", "Late"]);
+        let head = fx.git(&["rev-parse", "HEAD"]);
+        let refused = repo.run_op(
+            &GitOp::RebaseInteractive { base, steps: plan },
+            &OpContext::default(),
+        );
+        assert!(
+            matches!(&refused, Err(GitError::Other { stderr, .. }) if stderr.contains("changed since")),
+            "{refused:?}"
+        );
+        assert_eq!(fx.git(&["rev-parse", "HEAD"]), head, "nothing rewritten");
+    }
+
+    #[test]
     fn interactive_rebase_reorders_rewords_folds_and_can_be_undone() {
         let fx = ferris_testutil::fixture("linear");
         let base = fx.git(&["rev-parse", "HEAD"]);
@@ -3251,7 +3314,11 @@ done
                 base: base_id,
                 steps: vec![
                     step(RebaseAction::Pick, three, None),
-                    step(RebaseAction::Reword, one, Some("One's new message\n\nBody")),
+                    step(
+                        RebaseAction::Reword,
+                        one,
+                        Some("#42 One's new message\n\nBody"),
+                    ),
                     step(RebaseAction::Fixup, two, None),
                     step(RebaseAction::Drop, four, None),
                 ],
@@ -3261,7 +3328,7 @@ done
         .unwrap();
         assert_eq!(
             fx.git(&["log", "--format=%s", &format!("{base}..HEAD")]),
-            "One's new message\nthree.txt"
+            "#42 One's new message\nthree.txt"
         );
         assert_eq!(fx.git(&["log", "-1", "--format=%b"]), "Body");
         assert_eq!(
@@ -3284,6 +3351,8 @@ done
                 steps: vec![
                     step(RebaseAction::Edit, one, None),
                     step(RebaseAction::Pick, two, None),
+                    step(RebaseAction::Pick, three, None),
+                    step(RebaseAction::Pick, four, None),
                 ],
             },
             &ctx,
@@ -4501,6 +4570,10 @@ done
         let dir = ferris_testutil::TempDir::new().unwrap();
         let tip = Oid::from_hex(fx.git(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
         let tree = fx.git(&["rev-parse", "HEAD^{tree}"]);
+        // Common user settings that change `git diff`'s output: patches
+        // must still apply.
+        fx.git(&["config", "diff.noprefix", "true"]);
+        fx.git(&["config", "diff.mnemonicPrefix", "true"]);
 
         // A commit as mail, applied back as a commit by `git am`.
         let mail = dir.path().join("commit.patch");

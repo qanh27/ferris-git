@@ -99,6 +99,8 @@ impl FileHistoryView {
     pub fn open(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.path = path.clone();
         self.load = Load::Reading;
+        // A diff still loading for the previous file must not land here.
+        self.diff_read = Task::ready(());
         self.list.update(cx, |l, cx| l.set_len(0, cx));
         self.diff.update(cx, |d, cx| d.set_file(None, cx));
         let read = self.read_log.clone();

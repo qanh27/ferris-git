@@ -384,6 +384,15 @@ impl FileStatusView {
     }
 
     /// Number of changed files (a file in both lists counts once).
+    /// The old path of a staged rename to `path`, so unstaging it takes
+    /// both paths out together.
+    pub fn staged_rename_source(&self, path: &std::path::Path) -> Option<PathBuf> {
+        self.items(Side::Staged)
+            .iter()
+            .find(|i| i.path == path)
+            .and_then(|i| i.from.clone())
+    }
+
     pub fn changed_files(&self) -> usize {
         let paths: HashSet<&Path> = self
             .staged

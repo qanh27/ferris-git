@@ -720,3 +720,39 @@ fn ignoring_whitespace_matches_git() {
         );
     }
 }
+
+#[test]
+fn a_path_with_glob_characters_is_taken_literally() {
+    let fx = ferris_testutil::fixture("linear");
+    std::fs::write(fx.path().join("a1.txt"), "one\n").unwrap();
+    fx.git(&["add", "a1.txt"]);
+    fx.git(&["commit", "-qm", "a1"]);
+    std::fs::write(fx.path().join("a1.txt"), "changed\n").unwrap();
+    std::fs::write(fx.path().join("a[1].txt"), "new\n").unwrap();
+    let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
+    for spec in [
+        DiffSpec::Unstaged {
+            path: Some("a[1].txt".into()),
+        },
+        DiffSpec::Staged {
+            path: Some("a[1].txt".into()),
+        },
+    ] {
+        let files = repo.diff(&spec, &DiffOptions::default()).unwrap();
+        let names: Vec<_> = files.iter().filter_map(|f| f.path()).collect();
+        assert!(
+            names.iter().all(|p| p.to_str() == Some("a[1].txt")),
+            "{spec:?}: {names:?}"
+        );
+    }
+    fx.git(&["add", "a1.txt"]);
+    let staged = repo
+        .diff(
+            &DiffSpec::Staged {
+                path: Some("a[1].txt".into()),
+            },
+            &DiffOptions::default(),
+        )
+        .unwrap();
+    assert!(staged.is_empty(), "a1.txt is not a[1].txt");
+}

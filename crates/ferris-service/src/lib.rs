@@ -133,6 +133,12 @@ struct Inner {
     /// Bumped as each status load starts; the newest published one is kept so
     /// an older load that finishes late never replaces a newer result.
     status_latest: Latest,
+    /// The whole staged and unstaged diffs, numbered as they are asked for:
+    /// they reload with every status change (and option change), and an
+    /// older one that finishes late must not replace what lines are staged
+    /// from.
+    staged_diff_latest: Latest,
+    unstaged_diff_latest: Latest,
     refs_latest: Latest,
     /// Cancels the network op that is running, if any.
     job_cancel: Mutex<Option<CancelToken>>,
@@ -171,6 +177,8 @@ impl RepoService {
             history_opts: Mutex::default(),
             status: RwLock::default(),
             status_latest: Latest::default(),
+            staged_diff_latest: Latest::default(),
+            unstaged_diff_latest: Latest::default(),
             refs_latest: Latest::default(),
             writes_pending: AtomicUsize::new(0),
             job_cancel: Mutex::new(None),
@@ -262,7 +270,7 @@ impl RepoService {
     /// Walk history from scratch with `opts`, publishing each page as it fills.
     /// A newer reload cancels this one.
     pub fn reload_history(&self, opts: LogOptions) {
-        reload_history(&self.inner, opts);
+        reload_history(&self.inner, Some(opts));
     }
 
     /// Read one commit's message and changed files off the UI thread. The UI
@@ -283,12 +291,27 @@ impl RepoService {
             DiffSpec::Staged { .. } | DiffSpec::Unstaged { .. } => "working diff",
             _ => "diff",
         };
+        fn latest<'a>(inner: &'a Inner, spec: &DiffSpec) -> Option<&'a Latest> {
+            match spec {
+                DiffSpec::Staged { path: None } => Some(&inner.staged_diff_latest),
+                DiffSpec::Unstaged { path: None } => Some(&inner.unstaged_diff_latest),
+                _ => None,
+            }
+        }
+        // Numbered when asked for, not when the pool gets to it.
+        let generation = latest(&self.inner, &spec).map(Latest::begin);
         run(&self.inner, job, move |inner| {
             let files = inner.repo.diff(&spec, &opts)?;
-            inner.send(Event::DiffLoaded {
-                spec,
-                files: Arc::new(files),
-            });
+            let send = || {
+                inner.send(Event::DiffLoaded {
+                    spec: spec.clone(),
+                    files: Arc::new(files),
+                })
+            };
+            match (latest(inner, &spec), generation) {
+                (Some(latest), Some(g)) => latest.publish(g, send),
+                _ => send(),
+            }
             Ok(())
         });
     }
@@ -343,7 +366,7 @@ impl RepoService {
             };
             // Through `reset_to`, so a hard undo backs up what was edited
             // since the reset instead of overwriting it.
-            let undo = inner.repo.reset_to(record.from, record.mode, &ctx)?;
+            let undo = inner.repo.undo_reset_to(&record, &ctx)?;
             if !undo.backups.is_empty() {
                 inner.send(Event::Discarded(undo.backups));
             }
@@ -629,9 +652,11 @@ impl RepoService {
     pub fn start_watching(&mut self) -> std::result::Result<(), notify::Error> {
         let inner = self.inner.clone();
         let git_dir = self.inner.repo.git_dir().to_path_buf();
+        let common_dir = self.inner.repo.common_dir();
         let workdir = self.inner.repo.workdir().map(Path::to_path_buf);
         self.watcher = Some(watcher::start(
             &git_dir,
+            &common_dir,
             workdir.as_deref(),
             move |changes| {
                 // Our own writes reload status as they finish; the echo they
@@ -644,8 +669,9 @@ impl RepoService {
                 }
                 if changes.refs {
                     reload_refs(&inner);
-                    let opts = inner.history_opts.lock().clone();
-                    reload_history(&inner, opts);
+                    // The saved filter, read under the same lock that numbers
+                    // the walk, so a filter the UI sets meanwhile wins.
+                    reload_history(&inner, None);
                 }
             },
         )?);
@@ -738,12 +764,18 @@ fn reload_refs(inner: &Arc<Inner>) {
     });
 }
 
-fn reload_history(inner: &Arc<Inner>, opts: LogOptions) {
+/// Walk the history again with `opts`, or with the saved filter (`None`).
+fn reload_history(inner: &Arc<Inner>, opts: Option<LogOptions>) {
     // Numbered and saved together, so the saved filter is the newest walk's.
-    let generation = {
+    let (opts, generation) = {
         let mut saved = inner.history_opts.lock();
-        *saved = opts.clone();
-        inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1
+        if let Some(opts) = opts {
+            *saved = opts;
+        }
+        (
+            saved.clone(),
+            inner.history_generation.fetch_add(1, Ordering::SeqCst) + 1,
+        )
     };
     run(inner, "history", move |inner| {
         let current = || inner.history_generation.load(Ordering::SeqCst) == generation;
@@ -946,6 +978,24 @@ impl Inner {
         // Sent under the lock (the channel is unbounded, so this never blocks)
         // so events arrive in the same order as the snapshots were stored.
         self.send(Event::HistoryChanged(snapshot));
+    }
+}
+
+#[cfg(test)]
+mod latest_tests {
+    use super::Latest;
+
+    #[test]
+    fn a_load_asked_for_earlier_that_finishes_later_is_dropped() {
+        let latest = Latest::default();
+        let (old, new) = (latest.begin(), latest.begin());
+        let mut sent = Vec::new();
+        latest.publish(new, || sent.push("new"));
+        latest.publish(old, || sent.push("old"));
+        assert_eq!(sent, ["new"]);
+        let newest = latest.begin();
+        latest.publish(newest, || sent.push("newest"));
+        assert_eq!(sent, ["new", "newest"]);
     }
 }
 

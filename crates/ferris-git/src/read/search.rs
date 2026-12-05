@@ -40,10 +40,17 @@ impl Repository {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let mut args: Vec<OsString> = ["log", "-z", "--date=raw", "--no-color", FORMAT]
-            .into_iter()
-            .map(OsString::from)
-            .collect();
+        let mut args: Vec<OsString> = [
+            "log",
+            "--no-show-signature",
+            "-z",
+            "--date=raw",
+            "--no-color",
+            FORMAT,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
         match mode {
             SearchMode::Commit => {
                 // Only hex: anything else would be read as revision syntax.

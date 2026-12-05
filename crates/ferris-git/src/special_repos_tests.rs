@@ -283,3 +283,105 @@ fn an_lfs_repo_without_git_lfs_shows_pointer_files() {
         "Notes without git-lfs"
     );
 }
+
+/// With `log.showSignature` on, `git log` prints signature text before each
+/// signed commit's record; the log readers must not see it.
+#[test]
+fn signed_commits_read_cleanly_with_log_show_signature_on() {
+    let fx = fixture("linear");
+    let keys = TempDir::new().unwrap();
+    let key = keys.path().join("key");
+    let made = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let public = std::fs::read_to_string(key.with_extension("pub")).unwrap();
+    let allowed = keys.path().join("allowed");
+    std::fs::write(&allowed, format!("* {public}")).unwrap();
+    let base = fx.git(&["rev-parse", "HEAD"]);
+    fx.git(&["config", "gpg.format", "ssh"]);
+    fx.git(&[
+        "config",
+        "user.signingkey",
+        key.with_extension("pub").to_str().unwrap(),
+    ]);
+    fx.git(&[
+        "config",
+        "gpg.ssh.allowedSignersFile",
+        allowed.to_str().unwrap(),
+    ]);
+    for n in 1..=2 {
+        std::fs::write(fx.path().join("signed.txt"), format!("{n}\n")).unwrap();
+        fx.git(&["add", "signed.txt"]);
+        fx.git(&["commit", "-q", "-S", "-m", &format!("Signed {n}")]);
+    }
+    fx.git(&["config", "log.showSignature", "true"]);
+    assert!(fx.git(&["log", "-1"]).contains("Good"), "signatures show");
+
+    let repo = open(fx.path());
+    let history = repo.file_log(Path::new("signed.txt")).unwrap();
+    assert_eq!(history.len(), 2);
+    let found = repo
+        .search(ferris_core::SearchMode::Message, "Signed")
+        .unwrap();
+    assert_eq!(found.len(), 2);
+    let base = ferris_core::Oid::from_hex(base.as_bytes()).unwrap();
+    let plan = repo.rebase_plan(base).unwrap();
+    let messages: Vec<&str> = plan.iter().map(|c| c.message.trim()).collect();
+    assert_eq!(messages, ["Signed 1", "Signed 2"]);
+}
+
+#[test]
+fn a_shallow_clone_reads_up_to_its_boundary() {
+    let fx = fixture("linear");
+    let dir = TempDir::new().unwrap();
+    let clone = dir.path().join("shallow");
+    let out = Command::new("git")
+        .args(["clone", "-q", "--depth", "2"])
+        .arg(format!("file://{}", fx.path().display()))
+        .arg(&clone)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let repo = open(&clone);
+    for first_parent_only in [false, true] {
+        let opts = crate::LogOptions {
+            first_parent_only,
+            ..Default::default()
+        };
+        let mut seen = Vec::new();
+        repo.walk_log(&opts, |c| {
+            seen.push(c);
+            std::ops::ControlFlow::Continue(())
+        })
+        .unwrap();
+        assert_eq!(seen.len(), 2, "first_parent_only {first_parent_only}");
+        assert!(seen[1].parents.is_empty(), "no line to a missing parent");
+    }
+    // The boundary commit shows as git shows it: everything added.
+    let boundary = ferris_core::Oid::from_hex(
+        Command::new("git")
+            .current_dir(&clone)
+            .args(["rev-parse", "HEAD~1"])
+            .output()
+            .unwrap()
+            .stdout
+            .trim_ascii(),
+    )
+    .unwrap();
+    let files = repo
+        .diff(
+            &ferris_core::DiffSpec::Commit(boundary),
+            &ferris_core::DiffOptions::default(),
+        )
+        .unwrap();
+    assert!(!files.is_empty());
+    assert!(
+        files
+            .iter()
+            .all(|f| f.status == ferris_core::ChangeKind::Added)
+    );
+    repo.commit(boundary).unwrap();
+}

@@ -30,7 +30,13 @@ impl Repository {
         if [&base, &mine, &theirs].iter().any(|b| b.contains(&0)) {
             return Err(fail("this file is binary".into()));
         }
-        let dir = self.git_dir().join("ferris-merge");
+        // A folder per call: two loads at once (open one file's merge, then
+        // another's) must not read or delete each other's inputs.
+        static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = self
+            .git_dir()
+            .join(format!("ferris-merge-{}-{call}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| fail(format!("couldn't prepare: {e}")))?;
         let files = [("mine", &mine), ("base", &base), ("theirs", &theirs)];
         for (name, bytes) in files {

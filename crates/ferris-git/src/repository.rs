@@ -74,6 +74,13 @@ impl Repository {
         &self.git_dir
     }
 
+    /// The git directory shared by every worktree: where branches, tags and
+    /// remote refs live. The same as [`Self::git_dir`] outside a linked
+    /// worktree.
+    pub fn common_dir(&self) -> PathBuf {
+        self.local().common_dir().to_path_buf()
+    }
+
     /// The repository's config file (shared by its worktrees).
     pub fn config_path(&self) -> PathBuf {
         self.local().common_dir().join("config")
@@ -100,6 +107,20 @@ pub(crate) fn find_commit(repo: &gix::Repository, id: Oid) -> Result<gix::Commit
     repo.find_commit(id).map_err(|_| GitError::NotFound {
         what: format!("commit {id}"),
     })
+}
+
+/// The parents git uses for `commit`: none at a shallow clone's boundary,
+/// whose recorded parents were never fetched.
+pub(crate) fn parent_ids(repo: &gix::Repository, commit: &gix::Commit<'_>) -> Vec<Oid> {
+    let boundary = repo
+        .shallow_commits()
+        .ok()
+        .flatten()
+        .is_some_and(|b| b.iter().any(|c| *c == commit.id));
+    if boundary {
+        return Vec::new();
+    }
+    commit.parent_ids().map(|p| p.detach()).collect()
 }
 
 /// Map any gix error into our error type, keeping its message.

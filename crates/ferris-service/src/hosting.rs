@@ -111,6 +111,10 @@ fn request(
     };
     let mut child = Command::new("/usr/bin/curl")
         .args([
+            // First, or curl reads ~/.curlrc: `verbose` there would print
+            // the token in the error text, `location-trusted` send it on
+            // redirects to other hosts.
+            "-q",
             "--silent",
             "--show-error",
             "--max-time",

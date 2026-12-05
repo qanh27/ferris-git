@@ -222,6 +222,45 @@ mod tests {
     const TRICKY: &[u8] = b"crlf\r\nno final newline\x00\xff";
 
     #[test]
+    fn file_names_with_glob_characters_touch_only_themselves() {
+        let fx = ferris_testutil::fixture("linear");
+        let file = |p: &str| fx.path().join(p);
+        for name in ["a1.txt", "a[1].txt"] {
+            std::fs::write(file(name), "one\n").unwrap();
+        }
+        fx.git(&["add", "."]);
+        fx.git(&["commit", "-qm", "both"]);
+        for name in ["a1.txt", "a[1].txt"] {
+            std::fs::write(file(name), "edit\n").unwrap();
+        }
+        let repo = open(&fx);
+        let ctx = OpContext::default();
+        repo.run_op(
+            &crate::GitOp::Stage {
+                paths: vec!["a[1].txt".into()],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(fx.git(&["diff", "--cached", "--name-only"]), "a[1].txt");
+        fx.git(&["reset", "-q"]);
+        repo.discard(
+            &Discard::Files {
+                tracked: vec!["a[1].txt".into()],
+                untracked: vec![],
+            },
+            &ctx,
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(file("a[1].txt")).unwrap(), "one\n");
+        assert_eq!(
+            std::fs::read_to_string(file("a1.txt")).unwrap(),
+            "edit\n",
+            "a1.txt is not a[1].txt"
+        );
+    }
+
+    #[test]
     fn discard_files_then_restore_byte_for_byte() {
         let fx = ferris_testutil::fixture("linear");
         // autocrlf would change the bytes if the backup went through filters.

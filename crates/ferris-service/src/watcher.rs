@@ -80,11 +80,36 @@ pub(crate) fn classify(git_dir: &Path, path: &Path) -> Changes {
     }
 }
 
-/// Classify a path from either watch: inside the git directory as above;
-/// anywhere else in the working tree, status is stale.
-fn classify_any(git_dir: &Path, workdir: Option<&Path>, path: &Path) -> Changes {
+/// Classify a path in the shared git directory of a linked worktree:
+/// branches, tags and remote refs live there, not in its own git directory.
+fn classify_common(common: &Path, path: &Path) -> Changes {
+    let Ok(rel) = path.strip_prefix(common) else {
+        return Changes::default();
+    };
+    if rel.extension().is_some_and(|e| e == "lock") {
+        return Changes::default();
+    }
+    let first = rel.components().next().map(|c| c.as_os_str());
+    Changes {
+        refs: rel == Path::new("packed-refs") || first.is_some_and(|c| c == "refs"),
+        ..Changes::default()
+    }
+}
+
+/// Classify a path from any watch: inside the git directory as above; in
+/// a linked worktree's shared git directory, its refs; anywhere else in
+/// the working tree, status is stale.
+fn classify_any(
+    git_dir: &Path,
+    common: Option<&Path>,
+    workdir: Option<&Path>,
+    path: &Path,
+) -> Changes {
     if path.starts_with(git_dir) {
         return classify(git_dir, path);
+    }
+    if let Some(common) = common.filter(|c| path.starts_with(c)) {
+        return classify_common(common, path);
     }
     Changes {
         worktree: workdir.is_some_and(|w| path.starts_with(w)),
@@ -92,10 +117,12 @@ fn classify_any(git_dir: &Path, workdir: Option<&Path>, path: &Path) -> Changes 
     }
 }
 
-/// Watch `git_dir` and `workdir`; `on_change` runs on the debounce thread
-/// after each quiet period.
+/// Watch `git_dir`, the shared `common_dir` (when it differs, in a linked
+/// worktree) and `workdir`; `on_change` runs on the debounce thread after
+/// each quiet period.
 pub(crate) fn start(
     git_dir: &Path,
+    common_dir: &Path,
     workdir: Option<&Path>,
     on_change: impl Fn(Changes) + Send + 'static,
 ) -> notify::Result<Watcher> {
@@ -104,13 +131,14 @@ pub(crate) fn start(
     let canonical = |p: &Path| -> PathBuf { p.canonicalize().unwrap_or_else(|_| p.to_path_buf()) };
     let git_root = canonical(git_dir);
     let work_root = workdir.map(canonical);
+    let common_root = Some(canonical(common_dir)).filter(|c| *c != git_root);
     let (tx, rx) = unbounded::<Changes>();
-    let (g, w) = (git_root.clone(), work_root.clone());
+    let (g, c, w) = (git_root.clone(), common_root.clone(), work_root.clone());
     let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         let Ok(event) = res else { return };
         let mut changes = Changes::default();
         for path in &event.paths {
-            changes.add(classify_any(&g, w.as_deref(), path));
+            changes.add(classify_any(&g, c.as_deref(), w.as_deref(), path));
         }
         if changes.any() {
             let _ = tx.send(changes);
@@ -120,8 +148,22 @@ pub(crate) fn start(
     if let Some(work) = &work_root {
         inner.watch(work, RecursiveMode::Recursive)?;
     }
-    if !work_root.as_ref().is_some_and(|w| git_root.starts_with(w)) {
-        inner.watch(&git_root, RecursiveMode::Recursive)?;
+    let watched = |p: &Path| work_root.as_ref().is_some_and(|w| p.starts_with(w));
+    match &common_root {
+        // A linked worktree's git directory is inside the shared one.
+        Some(common) => {
+            if !watched(common) {
+                inner.watch(common, RecursiveMode::Recursive)?;
+            }
+            if !git_root.starts_with(common) && !watched(&git_root) {
+                inner.watch(&git_root, RecursiveMode::Recursive)?;
+            }
+        }
+        None => {
+            if !watched(&git_root) {
+                inner.watch(&git_root, RecursiveMode::Recursive)?;
+            }
+        }
     }
 
     thread::Builder::new()
@@ -150,6 +192,21 @@ pub(crate) fn start(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_worktree_sees_shared_ref_changes() {
+        let common = Path::new("/r/.git");
+        let own = common.join("worktrees/topic");
+        let c = |p: &Path| classify_any(&own, Some(common), Some(Path::new("/r-topic")), p);
+        assert!(c(&common.join("refs/heads/topic")).refs);
+        assert!(c(&common.join("packed-refs")).refs);
+        assert!(!c(&common.join("refs/heads/topic.lock")).any());
+        assert!(!c(&common.join("objects/ab/cd")).any());
+        // Its own HEAD and index, from its own git directory.
+        assert!(c(&own.join("HEAD")).refs);
+        assert!(c(&own.join("index")).index);
+        assert!(c(Path::new("/r-topic/src/a.rs")).worktree);
+    }
 
     #[test]
     fn classifies_git_dir_paths() {
@@ -182,13 +239,13 @@ mod tests {
     fn working_tree_paths_mark_status_stale() {
         let g = Path::new("/r/.git");
         let w = Some(Path::new("/r"));
-        let c = |p: &str| classify_any(g, w, Path::new(p));
+        let c = |p: &str| classify_any(g, None, w, Path::new(p));
         assert!(c("/r/src/main.rs").worktree);
         assert!(c("/r/.git/index").index && !c("/r/.git/index").worktree);
         assert!(!c("/r/.git/objects/ab/cd").any());
         assert!(!c("/other/file").any());
         assert!(
-            !classify_any(g, None, Path::new("/r/src/main.rs")).any(),
+            !classify_any(g, None, None, Path::new("/r/src/main.rs")).any(),
             "bare"
         );
     }

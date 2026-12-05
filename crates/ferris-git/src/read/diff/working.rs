@@ -12,11 +12,16 @@ use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
 use super::{Described, Side, file_type, path};
 use crate::repository::other;
 
-/// Limit status to one file or folder.
+/// Limit status to one file or folder. Taken literally: a pathspec is a
+/// glob, so `a[1].txt` would otherwise match `a1.txt` and not itself.
 fn patterns(limit: Option<&Path>) -> Vec<BString> {
     use std::os::unix::ffi::OsStrExt;
     limit
-        .map(|p| BString::from(p.as_os_str().as_bytes()))
+        .map(|p| {
+            let mut spec = BString::from(":(literal)");
+            spec.extend_from_slice(p.as_os_str().as_bytes());
+            spec
+        })
         .into_iter()
         .collect()
 }

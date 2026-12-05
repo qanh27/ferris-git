@@ -59,7 +59,8 @@ pub fn entries(t: &Target) -> Vec<Entry> {
                 format!("Cherry-pick onto {onto}"),
                 CherryPickCommit { id: id.clone() },
             ),
-            t.is_head || t.busy,
+            // A merge needs -m to say which side; git refuses without.
+            t.is_head || t.is_merge || t.busy,
         ),
         disabled_if(
             item("Revert Commit", RevertCommit { id: id.clone() }),
@@ -187,7 +188,10 @@ mod tests {
             is_merge: true,
             ..target()
         };
-        assert_eq!(off(&merge), ["Revert Commit", "Create Patch…"]);
+        assert_eq!(
+            off(&merge),
+            ["Cherry-pick onto main", "Revert Commit", "Create Patch…"]
+        );
         let busy = Target {
             busy: true,
             ..target()

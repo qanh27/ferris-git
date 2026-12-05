@@ -34,6 +34,11 @@ const CLEARED_ENV: &[&str] = &[
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
     "GIT_NAMESPACE",
     "GIT_CEILING_DIRECTORIES",
+    // Git refuses any of these alongside --literal-pathspecs, which stage,
+    // discard, blame and file history pass: every one would fail.
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
 ];
 
 /// How often a running command checks for cancellation and exit.

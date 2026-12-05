@@ -161,11 +161,12 @@ impl SignIn {
         }
     }
 
-    /// The field, or the action button for a yes/no question.
+    /// The field, or Cancel for a yes/no question: a stray Enter must not
+    /// trust an unknown host key.
     pub fn initial_focus(&self, cx: &App) -> FocusHandle {
         match &self.input {
             Some(input) => input.read(cx).focus_handle(cx),
-            None => self.ok.clone(),
+            None => self.cancel.clone(),
         }
     }
 

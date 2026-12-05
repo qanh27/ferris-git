@@ -101,7 +101,9 @@ pub(crate) fn tree_changes(
     let (old, new) = match spec {
         DiffSpec::Commit(id) => {
             let commit = crate::repository::find_commit(repo, *id)?;
-            let parent = commit.parent_ids().next().map(|p| p.detach());
+            let parent = crate::repository::parent_ids(repo, &commit)
+                .first()
+                .copied();
             (parent.map(tree_of).transpose()?, tree_of(*id)?)
         }
         DiffSpec::Range { from, to } => (Some(tree_of(*from)?), tree_of(*to)?),
