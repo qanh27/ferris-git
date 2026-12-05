@@ -183,7 +183,17 @@ pub struct RepoView {
     toggled: HashSet<String>,
     /// Scroll positions of the sidebar's refs, the error banner's details
     /// and Recently discarded, which their scrollbars follow.
-    sidebar_scroll: ScrollHandle,
+    /// The sidebar's refs: only rows in view are built (4,726 remote
+    /// branches cost ~170 MB when every row was).
+    sidebar_list: ListState,
+    /// The rows the list was last told about, to splice only what changed
+    /// and keep the scroll position.
+    sidebar_rows: Rc<Vec<sidebar::Row>>,
+    /// One per row; `None` for rows that aren't Tab stops (headings,
+    /// stashes). Kept so Tab can reach rows that aren't drawn yet.
+    sidebar_row_focus: Vec<Option<FocusHandle>>,
+    /// What `sidebar_rows` was built from.
+    sidebar_key: Option<panes::SidebarKey>,
     banner_scroll: ScrollHandle,
     discarded_scroll: ScrollHandle,
     /// The history walk failed (cleared by a reload).
@@ -396,7 +406,11 @@ impl RepoView {
                 linker: Default::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
-                sidebar_scroll: ScrollHandle::new(),
+                // One extra item: the space under the last row.
+                sidebar_list: ListState::new(1, ListAlignment::Top, px(260.)),
+                sidebar_rows: Rc::default(),
+                sidebar_row_focus: Vec::new(),
+                sidebar_key: None,
                 banner_scroll: ScrollHandle::new(),
                 discarded_scroll: ScrollHandle::new(),
                 history_error: None,

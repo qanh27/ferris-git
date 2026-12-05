@@ -356,6 +356,44 @@ mod tests {
         ]
     }
 
+    /// Timing aid: `cargo test --release -p ferris-app sidebar_rows_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn sidebar_rows_timing() {
+        let refs: Vec<RefInfo> = (0..5000)
+            .map(|i| {
+                r(
+                    &format!("origin/team{}/user/feature-{i}", i % 40),
+                    RefKind::RemoteBranch {
+                        remote: "origin".into(),
+                    },
+                    (i % 200) as u8,
+                )
+            })
+            .collect();
+        let ink = |_: &Oid| Some(1);
+        let toggled = HashSet::new();
+        let build = || {
+            rows(&Refs {
+                refs: &refs,
+                stashes: &[],
+                worktrees: &[],
+                lfs_locks: &[],
+                submodules: &[],
+                head_branch: Some("main"),
+                ink_of: &ink,
+                toggled: &toggled,
+            })
+        };
+        let t = std::time::Instant::now();
+        let a = build();
+        let built = t.elapsed();
+        let b = build();
+        let t = std::time::Instant::now();
+        assert!(a == b);
+        println!("rows={} build={built:?} compare={:?}", a.len(), t.elapsed());
+    }
+
     #[test]
     fn sections_folders_and_notes() {
         let refs = refs();
