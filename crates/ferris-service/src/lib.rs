@@ -561,6 +561,15 @@ impl RepoService {
         move |paths| inner.repo.lfs_paths(paths)
     }
 
+    /// The files locked on the LFS server, from any thread (it asks the
+    /// server, so not on every refresh).
+    pub fn lfs_locks_reader(
+        &self,
+    ) -> impl Fn() -> Result<Vec<ferris_core::LfsLock>> + Send + Sync + 'static {
+        let inner = self.inner.clone();
+        move || inner.repo.lfs_locks()
+    }
+
     /// Re-merges a conflicted file from its three stages, for the built-in
     /// merge, from any thread.
     pub fn conflict_merge_reader(

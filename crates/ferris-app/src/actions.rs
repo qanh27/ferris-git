@@ -329,6 +329,14 @@ pub struct LockFile {
     pub lock: bool,
 }
 
+/// Ask, then break someone else's LFS lock on a file.
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct ForceUnlockFile {
+    pub path: std::path::PathBuf,
+    pub owner: String,
+}
+
 /// Ask, then remove a linked work tree.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]

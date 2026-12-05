@@ -69,6 +69,7 @@ impl RepoView {
             stashes: &self.stashes,
             submodules: &self.submodules,
             worktrees: &self.worktrees,
+            lfs_locks: &self.lfs_locks,
             head_branch,
             ink_of: &ink_of,
             toggled: &self.toggled,
@@ -460,6 +461,33 @@ impl RepoView {
                         .truncate()
                         .text_color(if missing { t.faint } else { t.text })
                         .child(name),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(px(type_scale::SMALL_SIZE))
+                        .text_color(t.faint)
+                        .child(note),
+                )
+                .into_any_element()
+            }
+            sidebar::Row::LfsLock(lock) => {
+                let note = sidebar::lock_note(&lock);
+                let path = lock.path.display().to_string();
+                menu(
+                    interactive(
+                        ElementId::NamedInteger("side-lfs-lock".into(), ix as u64),
+                        0,
+                    ),
+                    side_menu::Target::LfsLock(lock),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.text)
+                        .child(path),
                 )
                 .child(
                     div()

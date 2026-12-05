@@ -47,6 +47,7 @@ pub enum Row {
         state: SubmoduleState,
     },
     Worktree(WorktreeInfo),
+    LfsLock(ferris_core::LfsLock),
 }
 
 /// What double-clicking a ref row does.
@@ -83,6 +84,8 @@ pub struct Refs<'a> {
     pub submodules: &'a [SubmoduleInfo],
     /// Every work tree; the section shows only with linked ones.
     pub worktrees: &'a [WorktreeInfo],
+    /// Files locked on the LFS server.
+    pub lfs_locks: &'a [ferris_core::LfsLock],
     /// Short name of the checked-out branch.
     pub head_branch: Option<&'a str>,
     /// Line ink index for a commit in the list, if it is loaded.
@@ -246,7 +249,21 @@ pub fn rows(input: &Refs<'_>) -> Vec<Row> {
         out.push(Row::Section("WORKTREES"));
         out.extend(input.worktrees.iter().cloned().map(Row::Worktree));
     }
+
+    if !input.lfs_locks.is_empty() {
+        out.push(Row::Section("LFS LOCKS"));
+        out.extend(input.lfs_locks.iter().cloned().map(Row::LfsLock));
+    }
     out
+}
+
+/// A lock row's note: who holds it (the section says it's a lock).
+pub fn lock_note(lock: &ferris_core::LfsLock) -> String {
+    if lock.owner.is_empty() {
+        "unknown owner".to_owned()
+    } else {
+        lock.owner.clone()
+    }
 }
 
 /// A work tree row's note: why it can't be removed, or its branch.
@@ -311,6 +328,7 @@ mod tests {
                 Row::Stash { index, message } => format!("stash@{{{index}}} {message}"),
                 Row::Submodule { path, state } => format!("{} [{state:?}]", path.display()),
                 Row::Worktree(w) => format!("{} ({})", w.path.display(), super::worktree_note(w)),
+                Row::LfsLock(l) => format!("{} ({})", l.path.display(), super::lock_note(l)),
             })
             .collect()
     }
@@ -353,6 +371,7 @@ mod tests {
             refs: &refs,
             stashes: &stashes,
             worktrees: &[],
+            lfs_locks: &[],
             submodules: &[SubmoduleInfo {
                 path: "vendor/lib".into(),
                 commit: oid(7),
@@ -396,6 +415,7 @@ mod tests {
             stashes: &[],
             submodules: &[],
             worktrees: &[],
+            lfs_locks: &[],
             head_branch: None,
             ink_of: &ink,
             toggled: &HashSet::new(),
@@ -410,6 +430,34 @@ mod tests {
             ]
         );
         assert!(matches!(&out[2], Row::Folder { key, .. } if key == "b/feature"));
+    }
+
+    #[test]
+    fn locks_show_with_who_holds_them() {
+        use ferris_core::LfsLock;
+        let lock = |path: &str, owner: &str| LfsLock {
+            id: "1".into(),
+            path: path.into(),
+            owner: owner.into(),
+            locked_at: String::new(),
+        };
+        let ink = |_: &Oid| Some(0);
+        let locks = [lock("art/hero.psd", "Ada"), lock("b.bin", "")];
+        let shown = render(&rows(&Refs {
+            refs: &[],
+            stashes: &[],
+            submodules: &[],
+            worktrees: &[],
+            lfs_locks: &locks,
+            head_branch: None,
+            ink_of: &ink,
+            toggled: &HashSet::new(),
+        }));
+        let from = shown.iter().position(|r| r == "LFS LOCKS").unwrap();
+        assert_eq!(
+            shown[from..],
+            ["LFS LOCKS", "art/hero.psd (Ada)", "b.bin (unknown owner)"]
+        );
     }
 
     #[test]
@@ -438,6 +486,7 @@ mod tests {
                 stashes: &[],
                 submodules: &[],
                 worktrees,
+                lfs_locks: &[],
                 head_branch: None,
                 ink_of: &ink,
                 toggled: &HashSet::new(),

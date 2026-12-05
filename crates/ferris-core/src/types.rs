@@ -652,3 +652,13 @@ pub struct Account {
     pub hosting: Hosting,
     pub username: String,
 }
+
+/// A file locked on the LFS server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LfsLock {
+    pub id: String,
+    pub path: std::path::PathBuf,
+    pub owner: String,
+    /// As the server sent it (RFC 3339).
+    pub locked_at: String,
+}

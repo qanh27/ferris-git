@@ -869,6 +869,13 @@ impl Render for Workspace {
                     repo.update(cx, |repo, cx| repo.add_worktree(w, cx));
                 }
             }))
+            .on_action(cx.listener(|this, a: &actions::ForceUnlockFile, _, cx| {
+                if let Some(repo) = this.active_repo().cloned() {
+                    repo.update(cx, |repo, cx| {
+                        repo.ask_force_unlock(a.path.clone(), a.owner.clone(), cx)
+                    });
+                }
+            }))
             .on_action(cx.listener(|this, a: &actions::RemoveWorktree, _, cx| {
                 if let Some(repo) = this.active_repo().cloned() {
                     repo.update(cx, |repo, cx| repo.ask_remove_worktree(a.path.clone(), cx));

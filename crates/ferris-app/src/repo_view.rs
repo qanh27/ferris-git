@@ -167,6 +167,11 @@ pub struct RepoView {
     stashes: Arc<Vec<StashInfo>>,
     submodules: Arc<Vec<ferris_core::SubmoduleInfo>>,
     worktrees: Arc<Vec<ferris_core::WorktreeInfo>>,
+    /// Files locked on the LFS server; asked for on open and after lock,
+    /// fetch and pull ops, not on every refresh.
+    lfs_locks: Arc<Vec<ferris_core::LfsLock>>,
+    locks_asked: bool,
+    locks_task: Task<()>,
     /// This repository's issue-link rules, compiled; rebuilt when they change.
     linker: std::cell::RefCell<(
         Vec<crate::issue_links::IssueLink>,
@@ -385,6 +390,9 @@ impl RepoView {
                 stashes: Arc::default(),
                 submodules: Arc::default(),
                 worktrees: Arc::default(),
+                lfs_locks: Arc::default(),
+                locks_asked: false,
+                locks_task: Task::ready(()),
                 linker: Default::default(),
                 tip_inks: HashMap::new(),
                 toggled: HashSet::new(),
@@ -2006,6 +2014,66 @@ impl RepoView {
         self.confirm_then(dialog, Pending::Run(GitOp::WorktreeRemove { path }), cx);
     }
 
+    /// Ask the LFS server for its locks, off the UI thread. Without git-lfs
+    /// there are none to show; other failures keep the last list.
+    fn load_lfs_locks(&mut self, cx: &mut Context<Self>) {
+        // Dev aid (snapshot builds): `FERRIS_SNAPSHOT_LOCKS=path:owner,…`
+        // shows those locks, as if the server sent them.
+        if cfg!(feature = "snapshot")
+            && let Ok(spec) = std::env::var("FERRIS_SNAPSHOT_LOCKS")
+        {
+            let locks = spec
+                .split(',')
+                .filter_map(|l| l.split_once(':'))
+                .enumerate()
+                .map(|(ix, (path, owner))| ferris_core::LfsLock {
+                    id: ix.to_string(),
+                    path: path.into(),
+                    owner: owner.to_owned(),
+                    locked_at: String::new(),
+                })
+                .collect();
+            self.lfs_locks = Arc::new(locks);
+            self.refresh_rows(cx);
+            return;
+        }
+        let read = self.service.lfs_locks_reader();
+        let job = cx.background_executor().spawn(async move { read() });
+        self.locks_task = cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |this, cx| {
+                match result {
+                    Ok(locks) => this.lfs_locks = Arc::new(locks),
+                    Err(ferris_core::GitError::LfsNotInstalled) => this.lfs_locks = Arc::default(),
+                    Err(err) => tracing::warn!("listing LFS locks failed: {err}"),
+                }
+                this.refresh_rows(cx);
+            })
+            .ok();
+        });
+    }
+
+    pub fn ask_force_unlock(&mut self, path: PathBuf, owner: String, cx: &mut Context<Self>) {
+        let whose = if owner.is_empty() {
+            "the".to_owned()
+        } else {
+            format!("{owner}'s")
+        };
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::danger(
+                format!("Break {whose} lock on {}?", path.display()),
+                "Their files aren't changed, but they lose the lock and may find their work conflicts with yours. Ask them first if you can.".to_owned(),
+                "Force Unlock",
+                cx,
+            )
+        });
+        self.confirm_then(
+            dialog,
+            Pending::Run(GitOp::LfsUnlock { path, force: true }),
+            cx,
+        );
+    }
+
     pub fn prune_worktrees(&mut self, cx: &mut Context<Self>) {
         self.start(GitOp::WorktreePrune, cx);
     }
@@ -2190,6 +2258,9 @@ impl RepoView {
                 self.stashes = self.service.stashes();
                 self.submodules = self.service.submodules();
                 self.worktrees = Arc::new(self.service.worktrees());
+                if !std::mem::replace(&mut self.locks_asked, true) {
+                    self.load_lfs_locks(cx);
+                }
                 self.head = self.service.head();
                 self.refresh_rows(cx);
                 self.dev_open();
@@ -2319,6 +2390,16 @@ impl RepoView {
                 // The next write after a reset ends the offer to undo it.
                 if !matches!(op, GitOp::Reset { .. }) {
                     self.last_reset = None;
+                }
+                if matches!(
+                    op,
+                    GitOp::LfsLock { .. }
+                        | GitOp::LfsUnlock { .. }
+                        | GitOp::LfsPull
+                        | GitOp::Fetch { .. }
+                        | GitOp::Pull { .. }
+                ) {
+                    self.load_lfs_locks(cx);
                 }
                 if self.job.as_ref().is_some_and(|(running, _)| *running == op) {
                     self.job = None;

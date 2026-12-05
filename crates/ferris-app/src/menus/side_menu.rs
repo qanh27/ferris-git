@@ -6,8 +6,8 @@ use gpui_kit::{Action, App, Pixels, Point, Window};
 
 use crate::actions::{
     ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteTag, DropStash,
-    FetchRemote, MergeBranch, OpenInNewTab, PopStash, PruneWorktrees, Push, PushTag, RebaseOnto,
-    RemoveWorktree, SyncSubmodule, TrackBranch, UpdateSubmodule,
+    FetchRemote, ForceUnlockFile, LockFile, MergeBranch, OpenInNewTab, PopStash, PruneWorktrees,
+    Push, PushTag, RebaseOnto, RemoveWorktree, SyncSubmodule, TrackBranch, UpdateSubmodule,
 };
 use crate::views::sidebar::Open;
 
@@ -40,6 +40,7 @@ pub enum Target {
         state: ferris_core::SubmoduleState,
     },
     Worktree(ferris_core::WorktreeInfo),
+    LfsLock(ferris_core::LfsLock),
 }
 
 pub enum Entry {
@@ -194,6 +195,29 @@ pub fn entries(target: &Target) -> Vec<Entry> {
             item("Pop", PopStash { index: *index }),
             Entry::Separator,
             item("Drop…", DropStash { index: *index }),
+        ],
+        Target::LfsLock(l) => vec![
+            item(
+                "Unlock",
+                LockFile {
+                    path: l.path.clone(),
+                    lock: false,
+                },
+            ),
+            item(
+                "Force Unlock…",
+                ForceUnlockFile {
+                    path: l.path.clone(),
+                    owner: l.owner.clone(),
+                },
+            ),
+            Entry::Separator,
+            item(
+                "Copy Path",
+                CopyText {
+                    text: l.path.display().to_string(),
+                },
+            ),
         ],
         Target::Worktree(w) => vec![
             disabled_if(
