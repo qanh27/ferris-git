@@ -77,7 +77,10 @@ pub(crate) fn classify(git_dir: &Path, path: &Path) -> Changes {
     let submodule = first.is_some_and(|c| c == "modules")
         && (rel.file_name().is_some_and(|n| n == "HEAD" || n == "index")
             || rel.components().any(|c| c.as_os_str() == "refs"));
-    let index = rel == Path::new("index") || submodule;
+    // `info/exclude` and `info/sparse-checkout` change which files status
+    // lists, though no file changed.
+    let info = rel == Path::new("info/exclude") || rel == Path::new("info/sparse-checkout");
+    let index = rel == Path::new("index") || submodule || info;
     let state = first.is_some_and(|c| STATE_MARKERS.iter().any(|m| c == *m));
     Changes {
         refs,
@@ -97,8 +100,12 @@ fn classify_common(common: &Path, path: &Path) -> Changes {
         return Changes::default();
     }
     let first = rel.components().next().map(|c| c.as_os_str());
+    // Remotes are in the shared `config`; `info/` is shared as well.
     Changes {
-        refs: rel == Path::new("packed-refs") || first.is_some_and(|c| c == "refs"),
+        refs: rel == Path::new("packed-refs")
+            || rel == Path::new("config")
+            || first.is_some_and(|c| c == "refs"),
+        index: rel == Path::new("info/exclude") || rel == Path::new("info/sparse-checkout"),
         ..Changes::default()
     }
 }
@@ -142,16 +149,21 @@ pub(crate) fn start(
     let (tx, rx) = unbounded::<Changes>();
     let (g, c, w) = (git_root.clone(), common_root.clone(), work_root.clone());
     let mut inner = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
-        // An error (an overflow, a rescan) may have dropped events: assume
-        // everything changed rather than show stale lists.
-        let Ok(event) = res else {
-            let _ = tx.send(Changes {
-                refs: true,
-                index: true,
-                worktree: true,
-                state: true,
-            });
-            return;
+        // An error or a rescan notice (FSEvents dropped events under load)
+        // means changes were missed: assume everything changed rather than
+        // show stale lists.
+        let everything = Changes {
+            refs: true,
+            index: true,
+            worktree: true,
+            state: true,
+        };
+        let event = match res {
+            Ok(event) if !event.need_rescan() => event,
+            _ => {
+                let _ = tx.send(everything);
+                return;
+            }
         };
         let mut changes = Changes::default();
         for path in &event.paths {
@@ -254,6 +266,19 @@ mod tests {
         }
         assert!(!c("MERGE_MSG").state);
         assert!(!classify(g, Path::new("/elsewhere/HEAD")).any());
+        assert!(c("info/exclude").index, "ignored files changed");
+        assert!(c("info/sparse-checkout").index);
+    }
+
+    #[test]
+    fn a_linked_worktree_hears_the_shared_config() {
+        let g = Path::new("/r/.git/worktrees/w");
+        let common = Some(Path::new("/r/.git"));
+        let c = |p: &str| classify_any(g, common, Some(Path::new("/w")), Path::new(p));
+        assert!(c("/r/.git/config").refs, "a remote added from the terminal");
+        assert!(c("/r/.git/refs/heads/main").refs);
+        assert!(c("/r/.git/info/exclude").index);
+        assert!(!c("/r/.git/objects/ab/cd").any());
     }
 
     #[test]

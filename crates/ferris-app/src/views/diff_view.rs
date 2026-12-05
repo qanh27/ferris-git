@@ -245,10 +245,12 @@ pub struct DiffView {
     selection: BTreeSet<At>,
     /// The row shift-click and drags extend from.
     anchor: Option<usize>,
-    /// Lines were staged or unstaged from this diff and it hasn't been
-    /// replaced yet. Acting again would build a patch from stale lines,
-    /// which `git apply` can land on an identical block elsewhere.
-    acted: bool,
+    /// The diff lines were staged, unstaged or discarded from, until a new
+    /// one replaces it. Acting on it again would build a patch from stale
+    /// lines, which `git apply` can land on an identical block elsewhere.
+    /// Kept by identity, so showing another file and coming back to the
+    /// same (stale) diff still refuses.
+    acted: Option<Arc<FileDiff>>,
     /// The row the keys move from: the last line pressed or moved to.
     cursor: Option<usize>,
     dragging: bool,
@@ -286,7 +288,7 @@ impl DiffView {
             stage: None,
             selection: BTreeSet::new(),
             anchor: None,
-            acted: false,
+            acted: None,
             cursor: None,
             dragging: false,
             focus: cx.focus_handle(),
@@ -317,7 +319,6 @@ impl DiffView {
         let words = self.words;
         self.rows = Arc::new(file.as_deref().map(|f| rows(f, words)).unwrap_or_default());
         self.file = file;
-        self.acted = false;
         self.clear_selection(cx);
         if let (Some(_), Some((a, b))) = (self.stage, dev_select()) {
             self.selection = span(&self.rows, a, b);
@@ -332,9 +333,11 @@ impl DiffView {
     }
 
     /// Whether lines and hunks can be staged now: not while whitespace is
-    /// ignored, since those hunks don't apply as patches.
+    /// ignored, since those hunks don't apply as patches, nor for a file
+    /// that became a symlink (or back), staged only whole.
     fn stageable(&self, cx: &App) -> bool {
         self.stage.is_some()
+            && self.file.as_ref().is_none_or(|f| f.line_stageable())
             && !self.file_ignores_whitespace
             && !crate::settings::get(cx).diff.ignore_whitespace
     }
@@ -450,7 +453,7 @@ impl DiffView {
         let (Some(file), Some(side)) = (self.file.clone(), self.stage) else {
             return;
         };
-        if self.acted {
+        if self.acted.as_ref().is_some_and(|a| Arc::ptr_eq(a, &file)) {
             return;
         }
         let event = match (side, act) {
@@ -471,9 +474,9 @@ impl DiffView {
         };
         match event {
             Ok(event) => {
-                // A discard asks first, and that dialog is modal; stage and
-                // unstage run at once, so wait for the new diff.
-                self.acted = matches!(event, DiffEvent::Apply { .. });
+                // Wait for the new diff. (A discard asks first; cancelling
+                // it calls `op_failed`.)
+                self.acted = Some(file);
                 cx.emit(event)
             }
             Err(e) => tracing::warn!("no patch: {e}"),
@@ -483,7 +486,7 @@ impl DiffView {
 
     /// The op from the last action failed, so this diff is still current.
     pub fn op_failed(&mut self) {
-        self.acted = false;
+        self.acted = None;
     }
 
     fn act_on_selection(&mut self, act: Act, cx: &mut Context<Self>) {

@@ -384,11 +384,16 @@ impl FileStatusView {
         }
     }
 
-    /// A write failed: the commit form and the diff can be used again.
+    /// The commit failed: the commit form can be used again.
     pub fn commit_failed(&mut self, cx: &mut Context<Self>) {
         if let Some((form, _)) = &self.commit {
             form.update(cx, |f, cx| f.failed(cx));
         }
+    }
+
+    /// A write failed or a discard was cancelled: the diff shown is still
+    /// current, so its lines can be acted on again.
+    pub fn diff_still_current(&mut self, cx: &mut Context<Self>) {
         self.diff.update(cx, |d, _| d.op_failed());
     }
 
@@ -1021,7 +1026,7 @@ impl FileStatusView {
         let Some(row) = self.row_list(side).get(ix) else {
             return;
         };
-        let paths = match row {
+        let paths: Vec<PathBuf> = match row {
             Row::Folder { path, .. } => {
                 let items = self.items(side);
                 let conflicted = |i: &Item| i.conflict.is_some() && i.path.starts_with(path);
@@ -1032,7 +1037,14 @@ impl FileStatusView {
                         .map(|i| i.path.clone())
                         .collect()
                 } else {
-                    vec![path.clone()]
+                    // A staged rename under it unstages both of its paths,
+                    // as its own row does, or half of it stays staged.
+                    let renamed_from = items
+                        .iter()
+                        .filter(|i| side == Side::Staged && i.path.starts_with(path))
+                        .filter_map(|i| i.from.clone())
+                        .filter(|from| !from.starts_with(path));
+                    std::iter::once(path.clone()).chain(renamed_from).collect()
                 }
             }
             Row::File { item, .. } => {
@@ -1054,6 +1066,13 @@ impl FileStatusView {
             Side::Staged => GitOp::Unstage { paths },
             Side::Unstaged => GitOp::Stage { paths },
         }));
+    }
+
+    /// The file list that has the keyboard, if one does.
+    fn focused_list(&self, window: &Window, cx: &App) -> Option<Side> {
+        [Side::Staged, Side::Unstaged]
+            .into_iter()
+            .find(|s| self.list(*s).read(cx).focus_handle(cx).is_focused(window))
     }
 
     fn toggle_selected(&mut self, only: Option<Side>, cx: &mut Context<Self>) {
@@ -1575,19 +1594,20 @@ impl Render for FileStatusView {
             .flex_col()
             .bg(t.panel)
             .on_action(cx.listener(|this, _: &ToggleStage, window, cx| {
-                // Only from a file list. Space in the diff (on its hunk
-                // buttons, say) belongs there, not to the selected file.
-                let from_list = [Side::Staged, Side::Unstaged]
-                    .into_iter()
-                    .any(|s| this.list(s).read(cx).focus_handle(cx).is_focused(window));
-                if from_list {
-                    this.toggle_selected(None, cx)
-                } else {
-                    cx.propagate()
+                // Only from a file list, and on its own selection (the
+                // other list's may be what was picked last). Space in the
+                // diff (on its hunk buttons, say) belongs there.
+                match this.focused_list(window, cx) {
+                    Some(side) => this.toggle_selected(Some(side), cx),
+                    None => cx.propagate(),
                 }
             }))
-            .on_action(cx.listener(|this, _: &UnstageSelected, _, cx| {
-                this.toggle_selected(Some(Side::Staged), cx)
+            .on_action(cx.listener(|this, _: &UnstageSelected, window, cx| {
+                // From the unstaged list, the staged selection isn't what
+                // the keys are on.
+                if this.focused_list(window, cx) != Some(Side::Unstaged) {
+                    this.toggle_selected(Some(Side::Staged), cx)
+                }
             }))
             .child(self.view_bar(&t, cx))
             .children(conflicts.map(|text| {

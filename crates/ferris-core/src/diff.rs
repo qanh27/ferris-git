@@ -95,6 +95,21 @@ impl FileDiff {
         self.new_path.as_ref().or(self.old_path.as_ref())
     }
 
+    /// A file became a symlink or the other way round. Its lines can't be
+    /// staged apart (as `git add -p` offers no hunks for it): a patch either
+    /// changes the type, which `git apply` refuses with the old mode
+    /// unchanged, or edits one kind of object with the other's text.
+    pub fn type_changed(&self) -> bool {
+        const TYPE: u32 = 0o170000;
+        matches!(self.status, ChangeKind::TypeChanged)
+            || matches!((self.old_mode, self.new_mode), (Some(a), Some(b)) if a & TYPE != b & TYPE)
+    }
+
+    /// Lines and hunks can be staged, unstaged or discarded on their own.
+    pub fn line_stageable(&self) -> bool {
+        !self.binary && !self.type_changed()
+    }
+
     pub fn additions(&self) -> usize {
         self.lines_of(LineKind::Add)
     }

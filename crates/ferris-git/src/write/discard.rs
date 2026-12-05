@@ -115,10 +115,12 @@ impl Repository {
 
     /// Save the current bytes of `paths` as blobs. Only regular files are
     /// saved: a missing file has nothing to lose, and a symlink's target is
-    /// one line the diff already shows.
+    /// one line the diff already shows. Git also clears what is in a
+    /// path's way, so that is saved too: the files of a folder where the
+    /// path's file goes, and a file where one of its folders goes.
     pub fn back_up(&self, paths: &[PathBuf], reason: &str, ctx: &OpContext) -> Result<Vec<Backup>> {
         let workdir = self.require_workdir()?;
-        let files: Vec<(PathBuf, bool)> = paths
+        let files: Vec<(PathBuf, bool)> = in_the_way(workdir, paths)
             .iter()
             .filter_map(|p| {
                 let meta = std::fs::symlink_metadata(workdir.join(p)).ok()?;
@@ -287,6 +289,46 @@ fn write_file(path: &Path, bytes: &[u8], executable: bool) -> std::io::Result<()
     std::fs::set_permissions(path, perms)
 }
 
+/// `paths` plus what restoring them would remove: every file under a path
+/// that is a folder on disk (not following symlinks), and any file standing
+/// where one of a path's parent folders goes. Each once, in order.
+fn in_the_way(workdir: &Path, paths: &[PathBuf]) -> Vec<PathBuf> {
+    fn files_under(workdir: &Path, rel: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(workdir.join(rel)) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let child = rel.join(entry.file_name());
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => files_under(workdir, &child, out),
+                Ok(_) => out.push(child),
+                Err(_) => {}
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for path in paths {
+        for ancestor in path.ancestors().skip(1) {
+            if ancestor.as_os_str().is_empty() {
+                break;
+            }
+            if std::fs::symlink_metadata(workdir.join(ancestor)).is_ok_and(|m| !m.is_dir()) {
+                out.push(ancestor.to_path_buf());
+            }
+        }
+        out.push(path.clone());
+        // A nested repository (a submodule) is never removed by git.
+        let full = workdir.join(path);
+        if std::fs::symlink_metadata(&full).is_ok_and(|m| m.is_dir()) && !full.join(".git").exists()
+        {
+            files_under(workdir, path, &mut out);
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|p| seen.insert(p.clone()));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -370,6 +412,55 @@ mod tests {
             std::fs::read_to_string(file("a1.txt")).unwrap(),
             "edit\n",
             "a1.txt is not a[1].txt"
+        );
+    }
+
+    /// Git clears what is in the way of a file it puts back: an untracked
+    /// folder where the file goes, a file where its folder goes. Both are
+    /// saved first.
+    #[test]
+    fn what_is_in_the_way_is_backed_up() {
+        let fx = ferris_testutil::fixture("linear");
+        let file = |p: &str| fx.path().join(p);
+        std::fs::create_dir(file("d")).unwrap();
+        std::fs::write(file("d/x"), "x\n").unwrap();
+        fx.git(&["add", "d/x"]);
+        fx.git(&["commit", "-qm", "d/x"]);
+        // file2.txt is now a folder of notes; d is now a file.
+        std::fs::remove_file(file("file2.txt")).unwrap();
+        std::fs::create_dir_all(file("file2.txt/deep")).unwrap();
+        std::fs::write(file("file2.txt/deep/notes"), "my notes\n").unwrap();
+        std::fs::remove_dir_all(file("d")).unwrap();
+        std::fs::write(file("d"), "a file now\n").unwrap();
+        let repo = open(&fx);
+        let backups = repo
+            .discard(
+                &Discard::Files {
+                    tracked: vec!["file2.txt".into(), "d/x".into()],
+                    untracked: vec![],
+                },
+                &OpContext::default(),
+            )
+            .unwrap();
+        let saved: Vec<_> = backups
+            .iter()
+            .map(|b| {
+                (
+                    b.path.clone(),
+                    fx.git(&["cat-file", "-p", &b.blob.to_string()]),
+                )
+            })
+            .collect();
+        assert_eq!(
+            saved,
+            [
+                (PathBuf::from("file2.txt/deep/notes"), "my notes".to_owned()),
+                (PathBuf::from("d"), "a file now".to_owned()),
+            ]
+        );
+        assert!(
+            file("file2.txt").is_file() && file("d/x").is_file(),
+            "put back"
         );
     }
 

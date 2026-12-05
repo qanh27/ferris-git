@@ -35,7 +35,12 @@ impl Repository {
     /// Commits on any branch matching `text` as `mode` says, newest first,
     /// at most `SEARCH_LIMIT + 1` (one more than shown, to tell a full list
     /// from a cut one). Empty text finds nothing.
-    pub fn search(&self, mode: SearchMode, text: &str) -> Result<Vec<CommitSummary>> {
+    pub fn search(
+        &self,
+        mode: SearchMode,
+        text: &str,
+        include_remotes: bool,
+    ) -> Result<Vec<CommitSummary>> {
         let text = text.trim();
         if text.is_empty() {
             return Ok(Vec::new());
@@ -63,12 +68,17 @@ impl Repository {
                 args.extend(["-1".into(), "--no-walk".into(), id.to_string().into()]);
             }
             _ => {
-                // What History shows: not the stash's or notes' commits,
-                // which have no row to jump to.
+                // What History walks, so every result has a row to jump
+                // to: not `--all`, which takes in the stash, notes,
+                // `git maintenance`'s prefetch refs, `refs/original` and
+                // hidden remotes. (HEAD may not exist yet.)
+                args.extend(["--branches".into(), "--tags".into()]);
+                if include_remotes {
+                    args.push("--remotes".into());
+                }
                 args.extend([
-                    "--exclude=refs/stash".into(),
-                    "--exclude=refs/notes/*".into(),
-                    "--all".into(),
+                    "--ignore-missing".into(),
+                    "HEAD".into(),
                     format!("-n{}", SEARCH_LIMIT + 1).into(),
                 ]);
                 match mode {
@@ -145,7 +155,7 @@ mod tests {
         fx.git(&["checkout", "-q", "-"]);
         let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
         let ids = |mode, text: &str| -> Vec<String> {
-            repo.search(mode, text)
+            repo.search(mode, text, true)
                 .unwrap()
                 .into_iter()
                 .map(|c| c.id.to_string())
@@ -178,8 +188,22 @@ mod tests {
         assert!(ids(SearchMode::Message, "  ").is_empty());
         // Regex characters are plain text.
         assert!(ids(SearchMode::Message, "N.EDLE").is_empty());
-        let found = repo.search(SearchMode::Message, "needle").unwrap();
+        let found = repo.search(SearchMode::Message, "needle", true).unwrap();
         assert_eq!(found[0].summary, "Add the NEEDLE function");
         assert_eq!(found[0].author.name, "Grace Hopper");
+        // A commit only a hidden ref has (`git maintenance` prefetch, or a
+        // remote while History hides remotes) has no row: not found.
+        fx.git(&["update-ref", "refs/prefetch/remotes/origin/x", &notes]);
+        fx.git(&["update-ref", "refs/remotes/origin/y", &notes]);
+        fx.git(&["branch", "-qD", "side"]);
+        assert!(
+            repo.search(SearchMode::Path, "*.md", false)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            repo.search(SearchMode::Path, "*.md", true).unwrap().len(),
+            1
+        );
     }
 }

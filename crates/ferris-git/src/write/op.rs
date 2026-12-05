@@ -146,8 +146,9 @@ pub enum GitOp {
         branch: String,
         new_branch: bool,
     },
-    /// Remove a linked work tree. Git refuses when it has changes or is
-    /// locked, so nothing uncommitted is lost.
+    /// Remove a linked work tree. Git refuses when it has changes,
+    /// untracked files or is locked; ignored files (`.env`, build output)
+    /// are deleted with it, which the confirm dialog says.
     WorktreeRemove {
         path: PathBuf,
     },
@@ -1059,7 +1060,11 @@ impl GitOp {
         match self {
             GitOp::Stage { paths } if paths.is_empty() => (plain(&["add", "-A"]), None),
             GitOp::Stage { paths } => (with_paths(&["add"], paths), None),
-            GitOp::Unstage { paths } if paths.is_empty() => (plain(&["reset", "-q"]), None),
+            // Path-limited, so a merge, cherry-pick or revert in progress
+            // stays in progress (a bare `reset` ends it).
+            GitOp::Unstage { paths } if paths.is_empty() => {
+                (plain(&["reset", "-q", "--", "."]), None)
+            }
             GitOp::Unstage { paths } => (with_paths(&["reset", "-q"], paths), None),
             GitOp::StopTracking { paths } if paths.is_empty() => {
                 (plain(&["rm", "--cached", "-r", "-q", "--", "."]), None)
@@ -1260,16 +1265,17 @@ impl GitOp {
                 None,
             ),
             GitOp::DiffTool { path, change, tool } => {
-                // `<id>^!` is the commit against its parents: the first
-                // parent's side, for the file's change in it.
-                let range = match change {
-                    ToolChange::Commit(id) => format!("{id}^!"),
-                    _ => String::new(),
+                // Against the first parent, as the diff view shows it.
+                // (`<id>^!` would exclude every parent of a merge, asking
+                // for a combined diff, and difftool then opens nothing.)
+                let (parent, commit) = match change {
+                    ToolChange::Commit(id) => (format!("{id}^1"), id.to_string()),
+                    _ => (String::new(), String::new()),
                 };
                 let extra: &[&str] = match change {
                     ToolChange::Unstaged => &[],
                     ToolChange::Staged => &["--cached"],
-                    ToolChange::Commit(_) => &[range.as_str()],
+                    ToolChange::Commit(_) => &[parent.as_str(), commit.as_str()],
                 };
                 (
                     tool_args("difftool", tool.diff_command(), extra, path),
@@ -1309,6 +1315,8 @@ impl GitOp {
                         "--src-prefix=a/",
                         "--dst-prefix=b/",
                         "HEAD",
+                        // Or a file named HEAD makes the argument ambiguous.
+                        "--",
                     ]),
                     None,
                 ),
@@ -1996,7 +2004,9 @@ impl Repository {
             command: op.command_line(),
             stderr,
         };
-        let pattern = pattern.trim();
+        // Only the start and line ends: a trailing space escaped as `\ `
+        // is part of the pattern.
+        let pattern = pattern.trim_start().trim_end_matches(['\n', '\r']);
         if pattern.is_empty() || pattern.contains('\n') {
             return Err(fail("the pattern must be one line".to_owned()));
         }
@@ -3593,6 +3603,11 @@ done
             &ctx,
         );
         assert!(bad.is_err(), "one line only");
+
+        // A name ending in a space, escaped as git wants: the space stays.
+        std::fs::write(fx.path().join("foo "), "x").unwrap();
+        ignore("/foo\\ ", vec![]);
+        assert_eq!(fx.git(&["status", "--porcelain", "--", "foo "]), "");
     }
 
     #[test]

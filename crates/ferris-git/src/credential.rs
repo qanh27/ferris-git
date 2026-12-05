@@ -56,9 +56,10 @@ pub fn split_user(url: &str) -> (String, Option<String>) {
 
 impl Repository {
     /// The credential helper git uses here (the last one set; an empty value
-    /// clears those before it), or `None`.
-    pub fn credential_helper(&self) -> Result<Option<String>> {
-        helper_with(&self.cli)
+    /// clears those before it), or `None`. With `url`, the one set for it
+    /// (`credential.<url>.helper`, as `gh auth setup-git` sets) wins.
+    pub fn credential_helper(&self, url: Option<&str>) -> Result<Option<String>> {
+        helper_with(&self.cli, url)
     }
 
     /// Save `login` with `helper` only (`osxkeychain` in the app), as git
@@ -70,8 +71,8 @@ impl Repository {
 
 /// [`Repository::credential_helper`] outside any repository (run from
 /// `dir`), for a clone that has no repository yet.
-pub fn helper_in(env: &GitEnv, dir: &Path) -> Result<Option<String>> {
-    helper_with(&GitCommand::new(env.clone(), dir))
+pub fn helper_in(env: &GitEnv, dir: &Path, url: Option<&str>) -> Result<Option<String>> {
+    helper_with(&GitCommand::new(env.clone(), dir), url)
 }
 
 /// [`Repository::store_login`] outside any repository (run from `dir`).
@@ -161,8 +162,11 @@ pub fn erase_login_in(
     }
 }
 
-fn helper_with(cli: &GitCommand) -> Result<Option<String>> {
-    let out = cli.run(["config", "--get-all", "credential.helper"])?;
+fn helper_with(cli: &GitCommand, url: Option<&str>) -> Result<Option<String>> {
+    let out = match url {
+        Some(url) => cli.run(["config", "--get-urlmatch", "credential.helper", url])?,
+        None => cli.run(["config", "--get-all", "credential.helper"])?,
+    };
     // Exit 1: not set.
     if !out.success() {
         return if out.exit_code == Some(1) {
@@ -282,13 +286,25 @@ mod tests {
         let repo = Repository::open(fx.path(), &GitEnv::detect().unwrap()).unwrap();
         // Whatever the machine sets, a repo-level empty value clears it.
         fx.git(&["config", "credential.helper", ""]);
-        assert_eq!(repo.credential_helper().unwrap(), None);
+        assert_eq!(repo.credential_helper(None).unwrap(), None);
         let file = fx.path().with_extension("creds");
         let _ = std::fs::remove_file(&file);
         let helper = format!("store --file={}", file.display());
         fx.git(&["config", "--add", "credential.helper", &helper]);
         assert_eq!(
-            repo.credential_helper().unwrap().as_deref(),
+            repo.credential_helper(None).unwrap().as_deref(),
+            Some(helper.as_str())
+        );
+        // One set for a URL wins for that URL only.
+        fx.git(&[
+            "config",
+            "credential.https://scoped.example.helper",
+            "scoped",
+        ]);
+        let for_url = |url| repo.credential_helper(Some(url)).unwrap();
+        assert_eq!(for_url("https://scoped.example").as_deref(), Some("scoped"));
+        assert_eq!(
+            for_url("https://other.example").as_deref(),
             Some(helper.as_str())
         );
         let login = Login {

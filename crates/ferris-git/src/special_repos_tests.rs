@@ -352,7 +352,7 @@ fn signed_commits_read_cleanly_with_log_show_signature_on() {
     let history = repo.file_log(Path::new("signed.txt")).unwrap();
     assert_eq!(history.len(), 2);
     let found = repo
-        .search(ferris_core::SearchMode::Message, "Signed")
+        .search(ferris_core::SearchMode::Message, "Signed", true)
         .unwrap();
     assert_eq!(found.len(), 2);
     let base = ferris_core::Oid::from_hex(base.as_bytes()).unwrap();

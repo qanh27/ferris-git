@@ -488,6 +488,18 @@ fn errors_and_quoting() {
         build_patch(&d, &Selection::all(&d), Rule::KeepUnselectedOld),
         Err(PatchError::Binary)
     );
+    // A regular file that became a symlink: whole file only.
+    d.binary = false;
+    d.old_mode = Some(0o100644);
+    d.new_mode = Some(0o120000);
+    assert!(!d.line_stageable());
+    assert_eq!(
+        build_patch(&d, &Selection::all(&d), Rule::KeepUnselectedOld),
+        Err(PatchError::TypeChanged)
+    );
+    // Only the executable bit: still by line.
+    d.new_mode = Some(0o100755);
+    assert!(d.line_stageable());
 }
 
 #[test]

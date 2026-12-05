@@ -199,12 +199,33 @@ impl AppState {
         n
     }
 
-    /// Point a recent entry somewhere else (after "Locate…").
+    /// Point a recent entry and any bookmark somewhere else (after
+    /// "Locate…").
     pub fn relocate(&mut self, from: &Path, to: &Path) {
         if let Some(p) = self.recents.iter_mut().find(|p| *p == from) {
             *p = to.to_path_buf();
         }
+        for group in &mut self.groups {
+            for p in group.repos.iter_mut().filter(|p| *p == from) {
+                *p = to.to_path_buf();
+            }
+            // Already bookmarked there too: once is enough.
+            let mut seen = std::collections::HashSet::new();
+            group.repos.retain(|p| seen.insert(p.clone()));
+        }
         self.touch_recent(to);
+    }
+
+    /// Keep `path` among the recents without moving it to the front: a
+    /// tab that didn't reopen (a drive not mounted yet) stays findable.
+    pub fn keep_recent(&mut self, path: &Path) {
+        if !self.recents.iter().any(|p| p == path) {
+            self.recents.push(path.to_path_buf());
+            if self.recents.len() > MAX_RECENTS {
+                // Make room by dropping the oldest other entry.
+                self.recents.remove(MAX_RECENTS - 1);
+            }
+        }
     }
 }
 
@@ -261,7 +282,9 @@ pub fn save(path: &Path, state: &AppState) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // Per process: two copies of the app saving at once would otherwise
+    // write one temporary file, and the rename could land half of it.
+    let tmp = path.with_extension(format!("json.tmp-{}", std::process::id()));
     let mut file = std::fs::File::create(&tmp)?;
     file.write_all(&serde_json::to_vec_pretty(state)?)?;
     file.sync_all()?;
@@ -497,5 +520,34 @@ mod tests {
         s.forget_discarded(&PathBuf::from("/repo"), &restored);
         assert_eq!(s.discarded.len(), MAX_DISCARDED - 1);
         assert!(!s.discarded.iter().any(|d| d.backup == restored));
+    }
+
+    /// Locate… fixes a missing bookmark too, not just the recent entry.
+    #[test]
+    fn relocating_moves_bookmarks_and_recents() {
+        let mut s = AppState::default();
+        let (old, new) = (PathBuf::from("/gone/r"), PathBuf::from("/here/r"));
+        s.touch_recent(&old);
+        s.bookmark(&old);
+        s.relocate(&old, &new);
+        assert_eq!(s.recents, std::slice::from_ref(&new));
+        assert!(s.is_bookmarked(&new) && !s.is_bookmarked(&old));
+    }
+
+    /// A tab that didn't reopen is kept in a full recents list.
+    #[test]
+    fn a_tab_that_failed_to_reopen_stays_in_recents() {
+        let mut s = AppState::default();
+        for i in 0..MAX_RECENTS {
+            s.touch_recent(&PathBuf::from(format!("/r{i}")));
+        }
+        let failed = PathBuf::from("/volume/r");
+        s.keep_recent(&failed);
+        assert_eq!(s.recents.len(), MAX_RECENTS);
+        assert_eq!(s.recents.last(), Some(&failed));
+        assert_eq!(
+            s.recents[0],
+            PathBuf::from(format!("/r{}", MAX_RECENTS - 1))
+        );
     }
 }

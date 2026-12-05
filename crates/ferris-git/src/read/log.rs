@@ -151,21 +151,21 @@ fn summarize(
 
 /// The subject line, as `git log --format=%s` gives it.
 pub(crate) fn summary_of(commit: &gix::Commit<'_>) -> String {
-    match latin1_message(commit) {
-        Some(text) => text
-            .trim_start()
-            .split("\n\n")
-            .next()
-            .unwrap_or_default()
-            .lines()
-            .map(str::trim)
-            .collect::<Vec<_>>()
-            .join(" "),
-        None => commit
-            .message()
-            .map(|m| m.summary().to_string())
-            .unwrap_or_default(),
-    }
+    subject(&message_of(commit))
+}
+
+/// git's subject: leading blank lines skipped, then the lines up to the
+/// first blank one (whitespace only counts as blank), each with trailing
+/// whitespace cut, joined by spaces. Leading spaces stay.
+fn subject(message: &str) -> String {
+    let blank = |l: &&str| l.trim().is_empty();
+    message
+        .lines()
+        .skip_while(blank)
+        .take_while(|l| !blank(l))
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The whole message as text. Like git, a message in Latin-1 (the
@@ -332,6 +332,46 @@ mod smallvec_compat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Subjects of messages git didn't tidy (`--cleanup=verbatim`, as
+    /// imported history has): the same as `git log --format=%s`.
+    #[test]
+    fn subjects_match_git_on_untidy_messages() {
+        let fx = ferris_testutil::fixture("linear");
+        let messages = [
+            "\n\n  Lead\nmore\n",
+            "a\n \nb\n",
+            "one\ntwo  \n\nbody\n",
+            "  \t\n",
+        ];
+        for m in messages {
+            fx.git(&[
+                "commit",
+                "-q",
+                "--allow-empty",
+                "--cleanup=verbatim",
+                "-m",
+                m,
+            ]);
+            let repo =
+                crate::Repository::open(fx.path(), &crate::GitEnv::detect().unwrap()).unwrap();
+            let local = repo.local();
+            let head = local.head_commit().unwrap();
+            // `fx.git` trims its output, so compare git's raw bytes.
+            let want = std::process::Command::new("git")
+                .args(["log", "-1", "--format=%s"])
+                .current_dir(fx.path())
+                .output()
+                .unwrap()
+                .stdout;
+            let want = String::from_utf8(want).unwrap();
+            assert_eq!(
+                super::summary_of(&head),
+                want.trim_end_matches('\n'),
+                "{m:?}"
+            );
+        }
+    }
 
     /// After a rebase many commits share one second; git lists those in the
     /// order it queued them, and so must we. Checked against `git log` with

@@ -256,7 +256,7 @@ fn worktree_op(
             "{branch} is checked out in a worktree already"
         )));
     }
-    if !exists && let Some(why) = name_problem(branch, &[], "branch") {
+    if !exists && let Some(why) = name_problem(branch, branches, "branch") {
         return Err(Some(why));
     }
     let path = match folder.trim() {
@@ -446,13 +446,25 @@ fn name_problem(name: &str, existing: &[String], noun: &str) -> Option<String> {
         || name
             .chars()
             .any(|c| c.is_control() || "~^:?*[\\".contains(c));
-    if bad {
+    if bad || name == "@" || name == "HEAD" {
         return Some("That name isn't allowed in Git".to_owned());
     }
-    existing
-        .iter()
-        .any(|b| b == name)
-        .then(|| format!("A {noun} named {name} already exists"))
+    // The same name in other letters' case is the same file on macOS's
+    // disk; `a` and `a/b` can't both exist (one would be a folder).
+    let lower = name.to_lowercase();
+    let folder_of = |a: &str, b: &str| a.strip_prefix(b).is_some_and(|r| r.starts_with('/'));
+    existing.iter().find_map(|b| {
+        let other = b.to_lowercase();
+        if other == lower {
+            Some(format!("A {noun} named {b} already exists"))
+        } else if folder_of(&lower, &other) || folder_of(&other, &lower) {
+            Some(format!(
+                "A {noun} named {b} is in the way: Git can't have both"
+            ))
+        } else {
+            None
+        }
+    })
 }
 
 /// What the dialog would run: `Ok(op)`, or `Err(message)` when the action
@@ -1537,7 +1549,6 @@ mod tests {
             "feature/.wip",
             ".hidden",
             "foo.lock/bar",
-            "@",
             "a//b",
             "/a",
             "a.",
@@ -1555,6 +1566,20 @@ mod tests {
                 .unwrap()
                 .success();
             assert_eq!(name_problem(name, &[], "branch").is_none(), ok, "{name}");
+        }
+        // Valid ref names `git branch` still refuses.
+        for name in ["HEAD", "@"] {
+            assert!(name_problem(name, &[], "branch").is_some(), "{name}");
+        }
+        let existing = ["main".to_owned(), "feature".to_owned(), "fix/a".to_owned()];
+        for clash in ["Main", "feature/x", "fix", "FIX"] {
+            assert!(
+                name_problem(clash, &existing, "branch").is_some(),
+                "{clash}"
+            );
+        }
+        for fine in ["mainline", "features", "fix-a", "fix/b"] {
+            assert_eq!(name_problem(fine, &existing, "branch"), None, "{fine}");
         }
         assert_eq!(
             build(&kind, " feature/login ", &opts, 0),

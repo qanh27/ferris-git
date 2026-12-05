@@ -33,16 +33,12 @@ impl Repository {
     pub fn diff(&self, spec: &DiffSpec, opts: &DiffOptions) -> Result<Vec<FileDiff>> {
         let repo = self.local();
         let described: Vec<Described> = match spec {
-            DiffSpec::Commit(_) | DiffSpec::Range { .. } => self
-                .changes(&repo, spec)?
-                .into_iter()
-                .filter_map(describe)
-                .collect(),
+            DiffSpec::Commit(_) | DiffSpec::Range { .. } => self.described_changes(&repo, spec)?,
             DiffSpec::Stash {
                 commit,
                 include_untracked,
             } => {
-                let mut changes = self.changes(&repo, &DiffSpec::Commit(*commit))?;
+                let mut changes = self.described_changes(&repo, &DiffSpec::Commit(*commit))?;
                 if *include_untracked {
                     // A stash made with untracked files has them as a
                     // parentless third parent.
@@ -55,12 +51,15 @@ impl Repository {
                         .nth(2)
                         .map(|p| p.detach());
                     if let Some(third) = third {
-                        changes.extend(self.changes(&repo, &DiffSpec::Commit(third))?);
+                        changes.extend(self.described_changes(&repo, &DiffSpec::Commit(third))?);
                     }
                 }
-                changes.into_iter().filter_map(describe).collect()
+                changes
             }
-            DiffSpec::Staged { path } => working::staged(&repo, path.as_deref())?,
+            // gix can't diff an index with sparse entries (a sparse index,
+            // as Scalar clones use): ask git then.
+            DiffSpec::Staged { path } => working::staged(&repo, path.as_deref())
+                .or_else(|_| self.staged_cli(path.as_deref()))?,
             DiffSpec::Unstaged { path } => working::unstaged(&repo, path.as_deref())?,
         };
         self.fetch_missing(
@@ -77,12 +76,132 @@ impl Repository {
         )?;
         let mut files = Vec::with_capacity(described.len());
         let mut filters = None;
+        let mut no_diff = NoDiffAttr::new(&repo);
         for d in described {
-            files.push(file_diff(&repo, &mut filters, d, opts)?);
+            let forced_binary = no_diff.check(&d.path());
+            files.push(file_diff(&repo, &mut filters, d, opts, forced_binary)?);
         }
         files.sort_by(|a, b| a.path().cmp(&b.path()));
         Ok(files)
     }
+}
+
+impl Repository {
+    /// A commit's or range's changed files. In a partial clone without
+    /// trees (`--filter=tree:0`) gix can't walk trees it doesn't have; git
+    /// fetches them as it goes, so it is asked then.
+    pub(crate) fn described_changes(
+        &self,
+        repo: &gix::Repository,
+        spec: &DiffSpec,
+    ) -> Result<Vec<Described>> {
+        match self.changes(repo, spec) {
+            Ok(changes) => Ok(changes.into_iter().filter_map(describe).collect()),
+            Err(err) if crate::read::promisor::promisor_remote(repo).is_none() => Err(err),
+            Err(_) => self.tree_diff_cli(repo, spec),
+        }
+    }
+
+    fn tree_diff_cli(&self, repo: &gix::Repository, spec: &DiffSpec) -> Result<Vec<Described>> {
+        let mut args: Vec<String> = ["diff-tree", "-r", "-z", "--raw", "--no-abbrev", "-M"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        match spec {
+            DiffSpec::Commit(id) => {
+                let commit = crate::repository::find_commit(repo, *id)?;
+                match crate::repository::parent_ids(repo, &commit).first() {
+                    Some(parent) => args.push(parent.to_string()),
+                    None => args.push("--root".to_owned()),
+                }
+                args.push(id.to_string());
+            }
+            DiffSpec::Range { from, to } => {
+                args.push(from.to_string());
+                args.push(to.to_string());
+            }
+            _ => return Err(other("diff trees", "not a commit or range diff")),
+        }
+        let out = self.cli.run_with(crate::cli::Request::new(args))?;
+        if !out.success() {
+            return Err(crate::errors::classify(&out));
+        }
+        Ok(parse_raw(&out.stdout))
+    }
+
+    /// HEAD → index from `git diff --cached --raw`, for an index gix can't
+    /// diff. Conflicted and intent-to-add entries are left out, as in
+    /// `working::staged`.
+    fn staged_cli(&self, limit: Option<&Path>) -> Result<Vec<Described>> {
+        let mut args: Vec<std::ffi::OsString> =
+            ["diff", "--cached", "--raw", "-z", "-M", "--no-abbrev"]
+                .into_iter()
+                .map(Into::into)
+                .collect();
+        if let Some(path) = limit {
+            args.push("--".into());
+            let mut spec = std::ffi::OsString::from(":(literal)");
+            spec.push(path.as_os_str());
+            args.push(spec);
+        }
+        let out = self.cli.run_with(crate::cli::Request::new(args))?;
+        if !out.success() {
+            return Err(crate::errors::classify(&out));
+        }
+        Ok(parse_raw(&out.stdout))
+    }
+}
+
+/// `git diff --raw -z --no-abbrev` records: `:<mode> <mode> <id> <id>
+/// <status>`, then one path, or two for a rename or copy.
+fn parse_raw(stdout: &[u8]) -> Vec<Described> {
+    use std::os::unix::ffi::OsStrExt as _;
+    let side = |mode: &str, id: &str| {
+        let mode = u32::from_str_radix(mode, 8).ok().filter(|m| *m != 0)?;
+        let mode = gix::object::tree::EntryMode::try_from(mode).ok()?;
+        let id = Oid::from_hex(id.as_bytes())
+            .ok()
+            .filter(|id| !id.is_null())?;
+        Some(Side::object(mode, id))
+    };
+    let mut out = Vec::new();
+    let mut fields = stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+    while let Some(meta) = fields.next() {
+        let meta = String::from_utf8_lossy(meta);
+        let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+        let [old_mode, new_mode, old_id, new_id, status] = parts[..] else {
+            continue;
+        };
+        let to_path = |b: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(b));
+        let first = fields.next().map(to_path);
+        let letter = status.chars().next().unwrap_or(' ');
+        let second = matches!(letter, 'R' | 'C')
+            .then(|| fields.next().map(to_path))
+            .flatten();
+        let (old, new) = (side(old_mode, old_id), side(new_mode, new_id));
+        let (old_path, new_path, status) = match (letter, first, second) {
+            ('A', Some(p), _) if new.is_some() => (None, Some(p), ChangeKind::Added),
+            ('D', Some(p), _) => (Some(p), None, ChangeKind::Deleted),
+            ('M', Some(p), _) if new.is_some() => (Some(p.clone()), Some(p), ChangeKind::Modified),
+            ('T', Some(p), _) => (Some(p.clone()), Some(p), ChangeKind::TypeChanged),
+            ('R', Some(from), Some(to)) => {
+                (Some(from.clone()), Some(to), ChangeKind::Renamed { from })
+            }
+            ('C', Some(from), Some(to)) => {
+                (Some(from.clone()), Some(to), ChangeKind::Copied { from })
+            }
+            // Unmerged, intent-to-add (no staged blob), or unknown.
+            _ => continue,
+        };
+        out.push(Described {
+            old_path,
+            new_path,
+            status,
+            old,
+            new,
+        });
+    }
+    out
 }
 
 /// Tree-level changes for a commit or range, with rename detection as the
@@ -294,11 +413,51 @@ fn disk_as_git<'r>(
     Ok(out)
 }
 
+/// Files whose `diff` attribute is unset (`-diff`, or the `binary` macro):
+/// git shows them as binary whatever their bytes.
+struct NoDiffAttr<'r> {
+    /// `None` when the attributes couldn't be read: bytes decide then.
+    lookup: Option<(gix::AttributeStack<'r>, gix::attrs::search::Outcome)>,
+}
+
+impl<'r> NoDiffAttr<'r> {
+    fn new(repo: &'r gix::Repository) -> Self {
+        use gix::worktree::stack::state::attributes::Source;
+        // As `git diff` does: the working tree's .gitattributes first.
+        let source = if repo.workdir().is_some() {
+            Source::WorktreeThenIdMapping
+        } else {
+            Source::IdMapping
+        };
+        let lookup = repo.index_or_empty().ok().and_then(|index| {
+            let stack = repo.attributes_only(&index, source).ok()?;
+            let outcome = stack.selected_attribute_matches(["diff"]);
+            Some((stack, outcome))
+        });
+        Self { lookup }
+    }
+
+    fn check(&mut self, path: &Path) -> bool {
+        let Some((stack, outcome)) = &mut self.lookup else {
+            return false;
+        };
+        let Ok(platform) = stack.at_path(path, None) else {
+            return false;
+        };
+        outcome.reset();
+        platform.matching_attributes(outcome);
+        outcome
+            .iter_selected()
+            .any(|m| m.assignment.name.as_str() == "diff" && m.assignment.state.is_unset())
+    }
+}
+
 fn file_diff<'r>(
     repo: &'r gix::Repository,
     filters: &mut Filters<'r>,
     d: Described,
     opts: &DiffOptions,
+    forced_binary: bool,
 ) -> Result<FileDiff> {
     let mut bytes = |side: &Option<Side>| -> Result<Vec<u8>> {
         let Some(side) = side else {
@@ -325,7 +484,7 @@ fn file_diff<'r>(
     };
     let old = bytes(&d.old)?;
     let new = bytes(&d.new)?;
-    let binary = is_binary(&old) || is_binary(&new);
+    let binary = forced_binary || is_binary(&old) || is_binary(&new);
     let mode = |s: &Option<Side>| s.as_ref().map(|s| u32::from(s.mode.value()));
     // Only stored blobs have ids; a working-tree file is not in the database.
     let blob_id = |s: &Option<Side>| match s {

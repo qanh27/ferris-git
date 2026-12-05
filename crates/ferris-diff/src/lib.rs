@@ -79,6 +79,10 @@ impl Selection {
 pub enum PatchError {
     #[error("binary files can't be staged by line")]
     Binary,
+    #[error(
+        "a file that became a symlink, or a symlink that became a file, can't be staged by line"
+    )]
+    TypeChanged,
     #[error("no changed lines are selected")]
     NothingSelected,
 }
@@ -92,6 +96,9 @@ pub fn build_patch(
 ) -> Result<Patch, PatchError> {
     if diff.binary {
         return Err(PatchError::Binary);
+    }
+    if diff.type_changed() {
+        return Err(PatchError::TypeChanged);
     }
     let changed =
         |h: usize, i: usize, l: &DiffLine| l.kind != LineKind::Context && selection.contains(h, i);

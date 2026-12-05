@@ -11,6 +11,11 @@ use ferris_git::{GitEnv, Repository};
 /// moves one, and moves and edits another (a rename found by content), and the fixture it was cloned from (kept alive: it is
 /// the promisor remote).
 fn blobless() -> (ferris_testutil::Fixture, ferris_testutil::TempDir, Oid) {
+    filtered("blob:none")
+}
+
+/// The same, cloned with `--filter=<filter>`.
+fn filtered(filter: &str) -> (ferris_testutil::Fixture, ferris_testutil::TempDir, Oid) {
     let fx = ferris_testutil::fixture("linear");
     let long: String = (1..=20).map(|i| format!("line {i}\n")).collect();
     std::fs::write(fx.path().join("long.txt"), &long).unwrap();
@@ -29,7 +34,7 @@ fn blobless() -> (ferris_testutil::Fixture, ferris_testutil::TempDir, Oid) {
         "clone",
         "-q",
         "--no-checkout",
-        "--filter=blob:none",
+        &format!("--filter={filter}"),
         &source,
         clone.to_str().unwrap(),
     ]);
@@ -69,4 +74,26 @@ fn commit_details_and_diffs_of_a_blobless_clone() {
     // Whole files, for highlighting.
     let id = file1.old_id.unwrap();
     assert_eq!(repo.blob(id).unwrap(), b"content 1\n");
+}
+
+/// A treeless clone (`--filter=tree:0`): older commits' trees are fetched
+/// on demand too, so their details and diffs show as git shows them.
+#[test]
+fn older_commits_of_a_treeless_clone() {
+    let (fx, dir, _) = filtered("tree:0");
+    let clone = dir.path().join("clone");
+    let repo = Repository::open(&clone, &GitEnv::detect().unwrap()).unwrap();
+    let older = Oid::from_hex(fx.git(&["rev-parse", "HEAD~1"]).as_bytes()).unwrap();
+    let detail = repo.commit(older).unwrap();
+    let shown: Vec<_> = detail
+        .changes
+        .iter()
+        .map(|c| c.path.display().to_string())
+        .collect();
+    assert_eq!(shown, ["long.txt"]);
+    let files = repo
+        .diff(&DiffSpec::Commit(older), &DiffOptions::default())
+        .unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].additions(), 20);
 }
