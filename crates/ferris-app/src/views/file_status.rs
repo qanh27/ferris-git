@@ -377,10 +377,12 @@ impl FileStatusView {
         }
     }
 
+    /// A write failed: the commit form and the diff can be used again.
     pub fn commit_failed(&mut self, cx: &mut Context<Self>) {
         if let Some((form, _)) = &self.commit {
             form.update(cx, |f, cx| f.failed(cx));
         }
+        self.diff.update(cx, |d, _| d.op_failed());
     }
 
     /// Number of changed files (a file in both lists counts once).

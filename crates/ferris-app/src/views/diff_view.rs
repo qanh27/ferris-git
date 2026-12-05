@@ -243,6 +243,10 @@ pub struct DiffView {
     selection: BTreeSet<At>,
     /// The row shift-click and drags extend from.
     anchor: Option<usize>,
+    /// Lines were staged or unstaged from this diff and it hasn't been
+    /// replaced yet. Acting again would build a patch from stale lines,
+    /// which `git apply` can land on an identical block elsewhere.
+    acted: bool,
     /// The row the keys move from: the last line pressed or moved to.
     cursor: Option<usize>,
     dragging: bool,
@@ -280,6 +284,7 @@ impl DiffView {
             stage: None,
             selection: BTreeSet::new(),
             anchor: None,
+            acted: false,
             cursor: None,
             dragging: false,
             focus: cx.focus_handle(),
@@ -310,6 +315,7 @@ impl DiffView {
         let words = self.words;
         self.rows = Arc::new(file.as_deref().map(|f| rows(f, words)).unwrap_or_default());
         self.file = file;
+        self.acted = false;
         self.clear_selection(cx);
         if let (Some(_), Some((a, b))) = (self.stage, dev_select()) {
             self.selection = span(&self.rows, a, b);
@@ -442,6 +448,9 @@ impl DiffView {
         let (Some(file), Some(side)) = (self.file.clone(), self.stage) else {
             return;
         };
+        if self.acted {
+            return;
+        }
         let event = match (side, act) {
             (StageSide::Unstaged, Act::Move) => build_patch(&file, &lines, Rule::KeepUnselectedOld)
                 .map(|patch| DiffEvent::Apply {
@@ -459,10 +468,20 @@ impl DiffView {
             (StageSide::Staged, Act::Discard) => return,
         };
         match event {
-            Ok(event) => cx.emit(event),
+            Ok(event) => {
+                // A discard asks first, and that dialog is modal; stage and
+                // unstage run at once, so wait for the new diff.
+                self.acted = matches!(event, DiffEvent::Apply { .. });
+                cx.emit(event)
+            }
             Err(e) => tracing::warn!("no patch: {e}"),
         }
         self.clear_selection(cx);
+    }
+
+    /// The op from the last action failed, so this diff is still current.
+    pub fn op_failed(&mut self) {
+        self.acted = false;
     }
 
     fn act_on_selection(&mut self, act: Act, cx: &mut Context<Self>) {
@@ -1499,6 +1518,11 @@ pub(crate) mod tests {
             v.read_with(cx, |v, _| v.selection.is_empty()),
             "cleared after"
         );
+        // Until the diff is replaced it is stale: a second action is ignored.
+        v.update(cx, |v, cx| v.act_on_hunk(super::Act::Move, 1, cx));
+        assert!(events.borrow_mut().is_empty(), "stale diff");
+        // The op failed, so the diff is still what's on disk.
+        v.update(cx, |v, _| v.op_failed());
 
         // Discard hunk 1 from the working tree.
         v.update(cx, |v, cx| v.act_on_hunk(super::Act::Discard, 1, cx));
