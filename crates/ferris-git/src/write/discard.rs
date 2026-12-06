@@ -739,7 +739,12 @@ mod tests {
         let lock = |mode| {
             for entry in std::fs::read_dir(&objects).unwrap() {
                 let p = entry.unwrap().path();
-                std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)).unwrap();
+                // Git may remove a temporary file here between the listing
+                // and the chmod (seen on CI); a file that's gone needs no lock.
+                match std::fs::set_permissions(&p, std::fs::Permissions::from_mode(mode)) {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    r => r.unwrap(),
+                }
             }
             std::fs::set_permissions(&objects, std::fs::Permissions::from_mode(mode)).unwrap();
         };
