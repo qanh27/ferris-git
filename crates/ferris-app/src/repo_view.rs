@@ -1221,6 +1221,30 @@ impl RepoView {
                 GitOp::DeleteBranch { name, force: false },
                 cx,
             ),
+            SideAction::DeleteRemoteBranch(full) => {
+                let remotes = self.service.remotes();
+                let Some((remote, name)) = ferris_core::split_remote_branch(&full, &remotes) else {
+                    return;
+                };
+                let tip = self
+                    .refs
+                    .iter()
+                    .find(|r| {
+                        matches!(r.kind, RefKind::RemoteBranch { .. }) && r.short_name == full
+                    })
+                    .map(|r| r.target.to_hex_with_len(7).to_string());
+                let back = tip.map_or(String::new(), |id| {
+                    format!(" Its commits stay here at {id}, so pushing that puts it back.")
+                });
+                let (remote, name) = (remote.to_owned(), name.to_owned());
+                self.ask(
+                    format!("Delete {name} from {remote}?"),
+                    format!("The branch goes for everyone who uses {remote}.{back}"),
+                    "Delete from remote",
+                    GitOp::DeleteRemoteBranch { remote, name },
+                    cx,
+                );
+            }
             SideAction::FetchRemote(name) => self.start(
                 GitOp::Fetch {
                     remote: Some(name),
@@ -1521,6 +1545,12 @@ impl RepoView {
                 let name = other.trim_start_matches("side-merge:").to_owned();
                 window.focus(&self.sidebar_focus, cx);
                 window.dispatch_action(Box::new(crate::actions::MergeBranch { name }), cx);
+                return;
+            }
+            Ok(other) if other.starts_with("side-delete-remote:") => {
+                let name = other.trim_start_matches("side-delete-remote:").to_owned();
+                window.focus(&self.sidebar_focus, cx);
+                window.dispatch_action(Box::new(crate::actions::DeleteRemoteBranch { name }), cx);
                 return;
             }
             Ok(other) if other.starts_with("side-branch-from:") => {
@@ -2400,7 +2430,13 @@ impl RepoView {
                 if !std::mem::replace(&mut self.locks_asked, true) {
                     self.load_lfs_locks(cx);
                 }
-                self.head = self.service.head();
+                let head = self.service.head();
+                if let Some(Head::Branch { name, .. }) = &head
+                    && !matches!(&self.head, Some(Head::Branch { name: was, .. }) if was == name)
+                {
+                    sidebar::open_folders_of(name, &mut self.toggled);
+                }
+                self.head = head;
                 // Undo only makes sense while HEAD is where the reset left it.
                 let head_at = match &self.head {
                     Some(Head::Branch { target, .. } | Head::Detached { target }) => Some(*target),
@@ -2809,6 +2845,8 @@ pub enum SideAction {
     BranchFrom(String),
     Copy(String),
     DeleteBranch(String),
+    /// A remote branch's short name, `origin/feat`.
+    DeleteRemoteBranch(String),
     FetchRemote(String),
     PushTag {
         remote: String,

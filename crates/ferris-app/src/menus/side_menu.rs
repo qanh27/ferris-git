@@ -5,9 +5,10 @@ use gpui_kit::component::native_menu::NativeMenu;
 use gpui_kit::{Action, App, Pixels, Point, Window};
 
 use crate::actions::{
-    ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteTag, DropStash,
-    FetchRemote, ForceUnlockFile, LockFile, MergeBranch, OpenInNewTab, PopStash, PruneWorktrees,
-    Push, PushTag, RebaseOnto, RemoveWorktree, SyncSubmodule, TrackBranch, UpdateSubmodule,
+    ApplyStash, BranchFrom, CheckoutBranch, CopyText, DeleteBranch, DeleteRemoteBranch, DeleteTag,
+    DropStash, FetchRemote, ForceUnlockFile, LockFile, MergeBranch, OpenInNewTab, PopStash,
+    PruneWorktrees, Push, PushTag, RebaseOnto, RemoveWorktree, SyncSubmodule, TrackBranch,
+    UpdateSubmodule,
 };
 use crate::views::sidebar::Open;
 
@@ -157,6 +158,11 @@ pub fn entries(target: &Target) -> Vec<Entry> {
                 rebase(name),
                 Entry::Separator,
                 copy(name),
+                Entry::Separator,
+                item(
+                    format!("Delete {name}…"),
+                    DeleteRemoteBranch { name: name.clone() },
+                ),
             ]
         }
         Target::RemoteName { name } => vec![

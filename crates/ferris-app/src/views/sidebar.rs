@@ -126,6 +126,24 @@ fn starts_open(key: &str) -> bool {
     !key.starts_with("b/")
 }
 
+/// Open the branch folders holding `branch`, so the current branch is never
+/// hidden in a closed folder. Done when the current branch changes, so the
+/// user can still close them afterwards.
+pub fn open_folders_of(branch: &str, toggled: &mut HashSet<String>) {
+    let mut key = String::from("b");
+    let mut parts = branch.split('/');
+    parts.next_back();
+    for folder in parts {
+        key.push('/');
+        key.push_str(folder);
+        if starts_open(&key) {
+            toggled.remove(&key);
+        } else {
+            toggled.insert(key.clone());
+        }
+    }
+}
+
 /// Fold `(name, ref)` pairs into folders by `/` prefix, appending rows.
 /// Names arrive sorted, so each folder's members are contiguous.
 fn fold<'r>(
@@ -290,7 +308,7 @@ pub fn worktree_note(w: &WorktreeInfo) -> String {
 mod tests {
     use std::collections::HashSet;
 
-    use super::{Refs, Row, rows};
+    use super::{Refs, Row, open_folders_of, rows};
     use ferris_core::{Oid, RefInfo, RefKind, StashInfo, SubmoduleInfo, SubmoduleState, Upstream};
 
     fn oid(b: u8) -> Oid {
@@ -448,6 +466,19 @@ mod tests {
                 "vendor/lib [Moved]",
             ]
         );
+    }
+
+    #[test]
+    fn the_current_branchs_folders_are_opened() {
+        let mut toggled = HashSet::new();
+        open_folders_of("feature/ui/tabs", &mut toggled);
+        let mut keys: Vec<_> = toggled.iter().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["b/feature", "b/feature/ui"]);
+        // Already open stays open; a branch in no folder opens nothing.
+        open_folders_of("feature/done", &mut toggled);
+        open_folders_of("main", &mut toggled);
+        assert_eq!(toggled.len(), 2);
     }
 
     #[test]

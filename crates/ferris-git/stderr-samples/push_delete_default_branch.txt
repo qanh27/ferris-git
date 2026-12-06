@@ -1,0 +1,12 @@
+remote: error: By default, deleting the current branch is denied, because the next        
+remote: 'git clone' won't result in any file checked out, causing confusion.        
+remote: 
+remote: You can set 'receive.denyDeleteCurrent' configuration variable to        
+remote: 'warn' or 'ignore' in the remote repository to allow deleting the        
+remote: current branch, with or without a warning message.        
+remote: 
+remote: To squelch this message, you can set it to 'refuse'.        
+remote: error: refusing to delete the current branch: refs/heads/main        
+To /tmp/sample/origin.git
+ ! [remote rejected] main (deletion of the current branch prohibited)
+error: failed to push some refs to '/tmp/sample/origin.git'

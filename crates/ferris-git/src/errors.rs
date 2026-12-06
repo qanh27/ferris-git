@@ -46,6 +46,20 @@ pub fn classify(out: &Output) -> GitError {
             tag: tag.to_owned(),
         };
     }
+    // ` ! [remote rejected] main (deletion of the current branch prohibited)`
+    // from git's receive-pack; GitHub says "(refusing to delete the current
+    // branch: refs/heads/main)".
+    if let Some(branch) = lines().find_map(|l| {
+        let rest = l.strip_prefix(" ! [remote rejected]")?;
+        let (branch, why) = rest.trim_start().split_once(" (")?;
+        (why.starts_with("deletion of the current branch prohibited")
+            || why.starts_with("refusing to delete the current branch"))
+        .then_some(branch)
+    }) {
+        return GitError::DefaultBranchOnRemote {
+            branch: branch.to_owned(),
+        };
+    }
     if rejected(&["(non-fast-forward)", "(fetch first)"]) {
         return GitError::NonFastForward;
     }
@@ -255,6 +269,11 @@ fn not_found(stderr: &str) -> Option<String> {
             .and_then(|r| r.strip_suffix(" not found in upstream origin"))
         {
             return Some(format!("branch '{b}' on the remote"));
+        }
+        // `push --delete` of a branch the remote doesn't have.
+        if l.starts_with("error: unable to delete '") && l.ends_with("': remote ref does not exist")
+        {
+            return quoted(l).map(|b| format!("branch '{b}' on the remote"));
         }
         if l.starts_with("error: branch '") && l.ends_with("' not found") {
             return quoted(l).map(|b| format!("branch '{b}'"));
@@ -571,6 +590,35 @@ mod tests {
             out("clone", sample!("clone_branch_not_found"), ""),
             NotFound {
                 what: "branch 'no-such-branch' on the remote".into(),
+            },
+        ));
+        cases.push((
+            "deleting the remote's default branch",
+            out("push", sample!("push_delete_default_branch"), ""),
+            DefaultBranchOnRemote {
+                branch: "main".into(),
+            },
+        ));
+        cases.push((
+            "deleting the remote's default branch, as GitHub says it",
+            out(
+                "push",
+                "To https://github.com/o/r.git\n ! [remote rejected] main (refusing to delete the current branch: refs/heads/main)\nerror: failed to push some refs to 'https://github.com/o/r.git'\n",
+                "",
+            ),
+            DefaultBranchOnRemote {
+                branch: "main".into(),
+            },
+        ));
+        cases.push((
+            "deleting a branch the remote doesn't have",
+            out(
+                "push",
+                "error: unable to delete 'gone': remote ref does not exist\nerror: failed to push some refs to 'https://github.com/o/r.git'\n",
+                "",
+            ),
+            NotFound {
+                what: "branch 'gone' on the remote".into(),
             },
         ));
         cases.push((
