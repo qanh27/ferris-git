@@ -43,6 +43,11 @@ pub enum GitError {
         "the remote already has a tag named '{tag}' on another commit. Delete it there first, or use another name"
     )]
     TagOnRemote { tag: String },
+    /// Deleting the branch the remote's HEAD points at, which it refuses.
+    #[error(
+        "'{branch}' is the remote's default branch, so it can't be deleted. Make another branch the default there first"
+    )]
+    DefaultBranchOnRemote { branch: String },
     /// The message names the host, what went wrong and how to fix it, on
     /// one line (the error banner shows the first line).
     #[error("{}", auth_message(remote, *problem))]

@@ -122,6 +122,12 @@ pub enum GitOp {
         remote: String,
         name: String,
     },
+    /// Delete branch `name` on `remote`, and its remote-tracking branch
+    /// here. The app asks first.
+    DeleteRemoteBranch {
+        remote: String,
+        name: String,
+    },
     AddRemote {
         name: String,
         url: String,
@@ -723,6 +729,9 @@ impl GitOp {
             GitOp::DeleteRemoteTag { remote, name } => {
                 format!("Delete tag {name} from {remote}")
             }
+            GitOp::DeleteRemoteBranch { remote, name } => {
+                format!("Delete branch {name} from {remote}")
+            }
             GitOp::AddRemote { name, url } => format!("Add remote {name} ({url})"),
             GitOp::SetRemoteUrl { name, url } => format!("Point remote {name} at {url}"),
             GitOp::RemoveRemote { name } => format!("Remove remote {name}"),
@@ -959,6 +968,7 @@ impl GitOp {
                 | GitOp::Push { .. }
                 | GitOp::PushTag { .. }
                 | GitOp::DeleteRemoteTag { .. }
+                | GitOp::DeleteRemoteBranch { .. }
                 | GitOp::SubmoduleAdd { .. }
                 | GitOp::SubmoduleUpdate { .. }
                 | GitOp::LfsPull
@@ -1016,9 +1026,9 @@ impl GitOp {
                 .chain(target.as_deref())
                 .collect(),
             GitOp::DeleteTag { name } | GitOp::RemoveRemote { name } => vec![name],
-            GitOp::PushTag { remote, name } | GitOp::DeleteRemoteTag { remote, name } => {
-                vec![remote, name]
-            }
+            GitOp::PushTag { remote, name }
+            | GitOp::DeleteRemoteTag { remote, name }
+            | GitOp::DeleteRemoteBranch { remote, name } => vec![remote, name],
             GitOp::AddRemote { name, url } | GitOp::SetRemoteUrl { name, url } => vec![name, url],
             GitOp::Fetch {
                 remote: Some(remote),
@@ -1205,6 +1215,16 @@ impl GitOp {
                     remote.into(),
                     "--delete".into(),
                     format!("refs/tags/{name}").into(),
+                ],
+                None,
+            ),
+            // The full ref name, so a tag of the same name is never deleted.
+            GitOp::DeleteRemoteBranch { remote, name } => (
+                vec![
+                    "push".into(),
+                    remote.into(),
+                    "--delete".into(),
+                    format!("refs/heads/{name}").into(),
                 ],
                 None,
             ),
@@ -5392,6 +5412,62 @@ done
         assert_eq!(
             fx.git(&["rev-parse", "--abbrev-ref", "topic@{upstream}"]),
             "origin/topic"
+        );
+        let _ = std::fs::remove_dir_all(&bare);
+    }
+
+    #[test]
+    fn a_remote_branch_is_deleted_there_and_here_and_can_be_pushed_back() {
+        let fx = ferris_testutil::fixture("linear");
+        let repo = open(&fx);
+        let bare = with_origin(&fx, "delete-branch.git");
+        let main = current(&fx);
+        fx.git(&["branch", "feat", "HEAD~1"]);
+        fx.git(&["push", "-q", "origin", "feat"]);
+        // A tag of the same name must survive the branch's delete.
+        fx.git(&["tag", "feat", "HEAD"]);
+        fx.git(&["push", "-q", "origin", "refs/tags/feat"]);
+        fx.git(&["fetch", "-q", "origin"]);
+        let tip = fx.git(&["rev-parse", "origin/feat"]);
+        let delete = |name: &str| GitOp::DeleteRemoteBranch {
+            remote: "origin".into(),
+            name: name.into(),
+        };
+        assert!(delete("feat").is_network());
+        assert_eq!(
+            delete("feat").description(),
+            "Delete branch feat from origin"
+        );
+
+        run(&repo, delete("feat"));
+        let heads = git_in(&bare, &["for-each-ref", "--format=%(refname)"]);
+        assert!(!heads.contains("refs/heads/feat"), "{heads}");
+        assert!(heads.contains("refs/tags/feat"), "tag kept: {heads}");
+        assert!(
+            !fx.git_try(&["rev-parse", "--verify", "-q", "refs/remotes/origin/feat"]),
+            "remote-tracking branch gone"
+        );
+        assert_eq!(fx.git(&["rev-parse", "refs/heads/feat"]), tip, "local kept");
+
+        // Recovery: the commits are still here, so pushing puts it back.
+        fx.git(&["push", "-q", "origin", &format!("{tip}:refs/heads/feat")]);
+        assert_eq!(git_in(&bare, &["rev-parse", "refs/heads/feat"]), tip);
+
+        // The remote's default branch is refused, by name.
+        let err = repo
+            .run_op(&delete(&main), &OpContext::default())
+            .unwrap_err();
+        assert!(
+            matches!(&err, GitError::DefaultBranchOnRemote { branch } if *branch == main),
+            "{err:?}"
+        );
+        assert!(
+            git_in(&bare, &["rev-parse", &main]).len() >= 40,
+            "untouched"
+        );
+        assert!(
+            repo.run_op(&delete("--all"), &OpContext::default())
+                .is_err()
         );
         let _ = std::fs::remove_dir_all(&bare);
     }

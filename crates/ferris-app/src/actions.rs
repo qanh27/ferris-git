@@ -89,6 +89,13 @@ pub struct DeleteBranch {
     pub name: String,
 }
 
+/// Ask, then delete a branch on its remote (`origin/feat`).
+#[derive(Clone, Debug, PartialEq, Action)]
+#[action(namespace = ferris, no_json)]
+pub struct DeleteRemoteBranch {
+    pub name: String,
+}
+
 /// Open the Merge dialog with this branch chosen.
 #[derive(Clone, Debug, PartialEq, Action)]
 #[action(namespace = ferris, no_json)]

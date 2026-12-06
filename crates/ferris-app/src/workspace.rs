@@ -11,9 +11,9 @@ use gpui_kit::*;
 use crate::actions;
 use crate::actions::{
     ApplyStash, BranchFrom, CheckoutBranch, CloneRepo, CloseTab, Commit, CopyText, DeleteBranch,
-    DeleteTag, DropStash, Fetch, FetchRemote, FocusNext, FocusPrev, Merge, NewBranch, NewTab,
-    OpenInEditor, OpenRepo, OpenTerminal, PopStash, Pull, Push, PushTag, Refresh, RevealInFinder,
-    Stash, TrackBranch, repo_command,
+    DeleteRemoteBranch, DeleteTag, DropStash, Fetch, FetchRemote, FocusNext, FocusPrev, Merge,
+    NewBranch, NewTab, OpenInEditor, OpenRepo, OpenTerminal, PopStash, Pull, Push, PushTag,
+    Refresh, RevealInFinder, Stash, TrackBranch, repo_command,
 };
 use crate::assets::icon;
 use crate::dialogs::clone_dialog::{CloneDialog, CloneDialogEvent};
@@ -742,6 +742,9 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, a: &DeleteBranch, w, cx| {
                 this.side(SideAction::DeleteBranch(a.name.clone()), w, cx)
+            }))
+            .on_action(cx.listener(|this, a: &DeleteRemoteBranch, w, cx| {
+                this.side(SideAction::DeleteRemoteBranch(a.name.clone()), w, cx)
             }))
             .on_action(cx.listener(|this, a: &FetchRemote, w, cx| {
                 this.side(SideAction::FetchRemote(a.name.clone()), w, cx)
